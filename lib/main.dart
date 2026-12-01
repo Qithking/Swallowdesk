@@ -1,0 +1,232 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import 'data.dart';
+import 'icons.dart';
+import 'pages/device_page.dart';
+import 'pages/groups_page.dart';
+import 'pages/home_page.dart';
+import 'pages/settings_page.dart';
+import 'pages/stats_page.dart';
+import 'pages/transfer_page.dart';
+import 'theme.dart';
+import 'widgets.dart';
+
+/// 应用全局状态（内存态，本切片静态演示用；后续切片替换为基座事件流）
+class AppState extends ChangeNotifier {
+  int page = 0; // 0 首页 … 5 设置
+  int dtab = 0, gtab = 0, stab = 0; // 设备 / 分组 / 统计 页双子页签
+  final Set<String> openShares = {}; // 设备树展开态（原型口径：默认收起）
+  final Set<String> openGrants = {};
+  String? chatTarget; // 传输页当前会话（null → 取首个）
+  bool emoOpen = false; // 表情面板
+  // 设置开关（对应基座：接受传入连接 / 局域网发现默认关）
+  bool allowConn = true, autoStart = false, notify = true, discover = false;
+  int theme = 0; // 0 亮色 1 深色 2 跟随系统（静态演示，仅亮色实现）
+  String? fixedPwd; // 本机固定口令（null = 未设置）
+  void commit() => notifyListeners();
+}
+
+const _navItems = [
+  (label: '首页', icon: 'monitor'),
+  (label: '传输', icon: 'folder'),
+  (label: '设备', icon: 'key'),
+  (label: '分组', icon: 'users'),
+  (label: '统计', icon: 'chart'),
+  (label: '设置', icon: 'gear'),
+];
+
+void main() {
+  runApp(const SwallowdeskApp());
+}
+
+class SwallowdeskApp extends StatelessWidget {
+  const SwallowdeskApp({super.key});
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Swallowdesk',
+      debugShowCheckedModeBanner: false,
+      theme: appTheme(),
+      home: const AppShell(),
+    );
+  }
+}
+
+class AppShell extends StatefulWidget {
+  const AppShell({super.key});
+  @override
+  State<AppShell> createState() => _AppShellState();
+}
+
+class _AppShellState extends State<AppShell> {
+  final AppState state = AppState();
+
+  /// 数字键 1-6 切页（对应原型）；正在输入文本时不拦截
+  bool _typing() {
+    final ctx = FocusManager.instance.primaryFocus?.context;
+    if (ctx == null) return false;
+    var found = false;
+    ctx.visitAncestorElements((e) {
+      if (e.widget is EditableText) {
+        found = true;
+        return false;
+      }
+      return true;
+    });
+    return found;
+  }
+
+  KeyEventResult _onKey(FocusNode node, KeyEvent ev) {
+    if (ev is! KeyDownEvent && ev is! KeyRepeatEvent) return KeyEventResult.ignored;
+    if (_typing()) return KeyEventResult.ignored;
+    if (ev.logicalKey.keyLabel == 'Escape') {
+      if (state.emoOpen) {
+        state.emoOpen = false;
+        state.commit();
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+    final idx = int.tryParse(ev.logicalKey.keyLabel);
+    if (idx != null && idx >= 1 && idx <= 6) {
+      state.page = idx - 1;
+      state.emoOpen = false;
+      state.commit();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Focus(
+      autofocus: true,
+      onKeyEvent: _onKey,
+      child: AnimatedBuilder(
+        animation: state,
+        builder: (context, _) {
+          final chat = state.chatTarget ?? chatMsgs.keys.first;
+          final page = switch (state.page) {
+            0 => HomePage(state: state),
+            1 => TransferPage(state: state, current: chat),
+            2 => DevicePage(state: state),
+            3 => GroupsPage(state: state),
+            4 => StatsPage(state: state),
+            _ => SettingsPage(state: state),
+          };
+          return Scaffold(
+            body: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _buildRail(context, chat),
+                Expanded(child: page),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  /// 左侧导航 rail（168px 微灰底，与原型一致）
+  Widget _buildRail(BuildContext context, String chat) {
+    return Container(
+      width: 168,
+      decoration: const BoxDecoration(
+        color: AppColors.navBg,
+        border: Border(right: BorderSide(color: AppColors.line)),
+      ),
+      padding: const EdgeInsets.all(10),
+      child: Column(children: [
+        // 本机信息卡（me）
+        Container(
+          margin: const EdgeInsets.only(bottom: 10),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(color: AppColors.panel2, borderRadius: BorderRadius.circular(12)),
+          child: Row(children: [
+            Container(
+              width: 34, height: 34,
+              decoration: const BoxDecoration(
+                gradient: LinearGradient(colors: [AppColors.accent, Color(0xFF5a8dff)]),
+                borderRadius: BorderRadius.all(Radius.circular(999)),
+              ),
+              alignment: Alignment.center,
+              child: const Text('我', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 14)),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(Me.name, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, height: 1.3), maxLines: 1, overflow: TextOverflow.ellipsis),
+                const SizedBox(height: 1),
+                Row(children: [
+                  Container(width: 6, height: 6, decoration: const BoxDecoration(color: AppColors.ok, shape: BoxShape.circle)),
+                  const SizedBox(width: 4),
+                  // Flexible：rail 窄时状态文字省略号，防溢出
+                  Flexible(child: Text('fabric 节点在线', style: mono(10, color: AppColors.ok), maxLines: 1, overflow: TextOverflow.ellipsis)),
+                ]),
+              ]),
+            ),
+          ]),
+        ),
+        // 六页导航
+        for (var i = 0; i < _navItems.length; i++) _navBtn(context, i),
+        const Spacer(),
+        // 关于（占位演示）
+        MouseRegion(
+          cursor: SystemMouseCursors.click,
+          child: GestureDetector(
+            onTap: () => showAppToast(context, 'Swallowdesk · 基于 PeerFabric 基座（原型演示）'),
+            child: Container(
+              height: 40,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              decoration: BoxDecoration(borderRadius: BorderRadius.circular(10), color: state.page == 99 ? AppColors.accentBg : Colors.transparent),
+              child: const Row(children: [
+                LineIcon('shield', size: 17, color: AppColors.dim),
+                SizedBox(width: 10),
+                Text('关于', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: AppColors.dim)),
+              ]),
+            ),
+          ),
+        ),
+      ]),
+    );
+  }
+
+  Widget _navBtn(BuildContext context, int i) {
+    final it = _navItems[i];
+    final on = state.page == i;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        onTap: () {
+          state.page = i;
+          state.emoOpen = false;
+          state.commit();
+        },
+        child: Container(
+          height: 40,
+          margin: const EdgeInsets.symmetric(vertical: 2),
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          decoration: BoxDecoration(
+            color: on ? AppColors.accentBg : Colors.transparent,
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Row(children: [
+            LineIcon(it.icon, size: 17, color: on ? AppColors.accent : AppColors.dim),
+            const SizedBox(width: 10),
+            Text(it.label, style: TextStyle(
+              fontSize: 13,
+              fontWeight: on ? FontWeight.w600 : FontWeight.w500,
+              color: on ? AppColors.accent : AppColors.dim,
+            )),
+            if (i == 1) ...[
+              const Spacer(),
+              Text('${chatMsgs.length}', style: mono(10, color: on ? AppColors.accent : AppColors.faint)),
+            ],
+          ]),
+        ),
+      ),
+    );
+  }
+}

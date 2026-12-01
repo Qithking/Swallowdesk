@@ -1,0 +1,166 @@
+import 'package:flutter/material.dart';
+
+import '../icons.dart';
+import '../main.dart' show AppState;
+import '../theme.dart';
+import '../widgets.dart';
+
+/// 设置页：卡片分节（通用 / 启动 / 提醒 / 文件 / 快捷键 / 连接与发现）
+/// 开关收口在 AppState —— "接受传入连接"与首页是同一状态，天然同步
+class SettingsPage extends StatefulWidget {
+  final AppState state;
+  const SettingsPage({super.key, required this.state});
+  @override
+  State<SettingsPage> createState() => _SettingsPageState();
+}
+
+class _SettingsPageState extends State<SettingsPage> {
+  String lang = '简体中文'; // 语言选择（本地态演示）
+
+  /// 次级说明文字样式（set-row .d）
+  static const _dStyle = TextStyle(fontSize: 11, color: AppColors.dim, height: 1.5);
+
+  @override
+  Widget build(BuildContext context) {
+    final state = widget.state;
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        const PageHeader('设置', sub: '应用自身设置（基座配置映射 fabric.toml / allow.toml / tokens.toml）'),
+        const SizedBox(height: 14),
+        _card('brush', '通用', [
+          _setRow('主题', const Text('浅色 / 深色 / 跟随系统（原型仅浅色实色，深色为视觉探索占位）', style: _dStyle),
+              _themeSeg(state)),
+          _setRow('语言', const Text('界面显示语言', style: _dStyle),
+              AppSelect<String>(
+                value: lang,
+                items: const [('简体中文', '简体中文'), ('English', 'English')],
+                onChanged: (v) => setState(() => lang = v ?? lang),
+              ), last: true),
+        ]),
+        const SizedBox(height: 14),
+        _card('rocket', '启动', [
+          _setRow('开机自启动', const Text('登录系统后自动启动并最小化到托盘', style: _dStyle),
+              AppSwitch(on: state.autoStart, onChanged: (v) { state.autoStart = v; state.commit(); }),
+              last: true),
+        ]),
+        const SizedBox(height: 14),
+        _card('bell', '提醒', [
+          _setRow('设备上下线提醒', const Text('好友/最近设备上线或离线时弹出系统通知', style: _dStyle),
+              AppSwitch(on: state.notify, onChanged: (v) { state.notify = v; state.commit(); }),
+              last: true),
+        ]),
+        const SizedBox(height: 14),
+        _card('folder', '文件', [
+          _setRow('默认接受文件目录',
+              _dCode('~/Downloads/Swallowdesk', ' · 传输的文件自动保存至此，可按设备建子目录'),
+              ActButton('更改', onTap: () => showAppToast(context, '选择目录（原型演示）'))),
+          _setRow('日志保存目录',
+              _dCode('~/Library/Logs/Swallowdesk', ' · 运行日志与会话事件，便于排查'),
+              ActButton('打开', onTap: () => showAppToast(context, '打开日志目录（原型演示）')), last: true),
+        ]),
+        const SizedBox(height: 14),
+        _card('chev', '快捷键', [
+          AppTable(
+            headers: const ['快捷键', '功能', ''],
+            flexes: const [1, 3, 1],
+            rows: [
+              for (final (k, d) in const [
+                ('1 - 6', '切换页面：首页 / 传输 / 设备 / 分组 / 统计 / 设置'),
+                ('Esc', '断开当前会话 / 关闭对话框'),
+                ('Enter', '发送消息（传输页输入框内）'),
+              ])
+                [
+                  _code(k),
+                  Text(d, style: const TextStyle(fontSize: 12)),
+                  ActButton('修改', onTap: () => showAppToast(context, '修改快捷键（原型演示）')),
+                ],
+            ],
+          ),
+        ]),
+        const SizedBox(height: 14),
+        _card('antenna', '连接与发现（基座）', [
+          _setRow('接受传入连接', const Text('首页"本机代码"卡的开关与此同步（同一开关）', style: _dStyle),
+              AppSwitch(on: state.allowConn, onChanged: (v) { state.allowConn = v; state.commit(); })),
+          _setRow('局域网自动发现',
+              _dCode('[discovery].mdns', ' —— 默认关闭，显式开启生效；应答仅含 PeerId + 地址（连接一律凭口令）'),
+              AppSwitch(on: state.discover, onChanged: (v) { state.discover = v; state.commit(); })),
+          _setRow('登记点 rendezvous', _dCode('relay.example.com:4001', ''),
+              ActButton('编辑', onTap: () => showAppToast(context, '编辑（原型演示）')), last: true),
+        ]),
+      ]),
+    );
+  }
+
+  /// 白卡 + 卡头（icon + 标题）
+  Widget _card(String icon, String title, List<Widget> children) => PanelCard(
+        padding: const EdgeInsets.fromLTRB(18, 12, 18, 6),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            LineIcon(icon, size: 16, color: AppColors.fg),
+            const SizedBox(width: 8),
+            Text(title, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),
+          ]),
+          const SizedBox(height: 4),
+          ...children,
+        ]),
+      );
+
+  /// 设置行（set-row：label 200px + 说明 + 右侧控件；底线分隔，last 无线）
+  Widget _setRow(String t, Widget d, Widget act, {bool last = false}) => Container(
+        padding: const EdgeInsets.symmetric(vertical: 13),
+        decoration: last ? null : const BoxDecoration(border: Border(bottom: BorderSide(color: AppColors.line))),
+        child: Row(children: [
+          SizedBox(width: 200, child: Text(t, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600))),
+          const SizedBox(width: 12),
+          Expanded(child: d),
+          const SizedBox(width: 12),
+          act,
+        ]),
+      );
+
+  /// 说明文字中的 code 片段（mono 10px + panel2 底）
+  Widget _dCode(String code, String rest) => Text.rich(TextSpan(children: [
+        WidgetSpan(
+          alignment: PlaceholderAlignment.middle,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+            decoration: BoxDecoration(color: AppColors.panel2, borderRadius: BorderRadius.circular(4)),
+            child: Text(code, style: mono(10, color: AppColors.dim)),
+          ),
+        ),
+        if (rest.isNotEmpty) TextSpan(text: rest, style: _dStyle),
+      ]));
+
+  /// 快捷键表内的 code 单元格
+  Widget _code(String k) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+        decoration: BoxDecoration(color: AppColors.panel2, borderRadius: BorderRadius.circular(4)),
+        child: Text(k, style: mono(10, color: AppColors.dim)),
+      );
+
+  /// 主题三选胶囊组（seg：浅色 / 深色 / 跟随系统；深色为视觉探索占位）
+  Widget _themeSeg(AppState state) => Container(
+        padding: const EdgeInsets.all(3),
+        decoration: BoxDecoration(color: AppColors.panel, borderRadius: BorderRadius.circular(9),
+            border: Border.all(color: AppColors.line)),
+        child: Row(mainAxisSize: MainAxisSize.min, children: [
+          for (final (lb, v) in const [('浅色', 0), ('深色', 1), ('跟随系统', 2)])
+            GestureDetector(
+              onTap: () { setState(() => state.theme = v); state.commit(); },
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                decoration: BoxDecoration(
+                  color: state.theme == v ? AppColors.accentBg : Colors.transparent,
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Text(lb, style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: state.theme == v ? FontWeight.w700 : FontWeight.w500,
+                  color: state.theme == v ? AppColors.accent : AppColors.dim,
+                )),
+              ),
+            ),
+        ]),
+      );
+}
