@@ -32,7 +32,7 @@ class DevicePage extends StatelessWidget {
           _buildTreeMine(context),
           const SizedBox(height: 10),
           Text('回收 = 条目下线 + 断开在建会话 · 到点硬断（使用有效期）· 条目自动回收（共享有效期）',
-              style: const TextStyle(fontSize: 11, color: AppColors.faint, height: 1.6)),
+              style: TextStyle(fontSize: 11, color: AppColors.faint, height: 1.6)),
         ] else ...[
           const SizedBox(height: 16),
           SectionHeader('我连接的设备（树：设备 → 使用权限）',
@@ -55,7 +55,7 @@ class DevicePage extends StatelessWidget {
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 30),
             child: Text('尚无开放权限 —— 点击右上角"添加权限"（Gate 默认拒绝未登记请求）',
-                style: const TextStyle(fontSize: 12, color: AppColors.faint)),
+                style: TextStyle(fontSize: 12, color: AppColors.faint)),
           ),
         for (final s in myShares) ...[
           _lvl1(
@@ -159,7 +159,7 @@ class DevicePage extends StatelessWidget {
             child: AnimatedRotation(
               turns: open ? .25 : 0,
               duration: const Duration(milliseconds: 120),
-              child: const LineIcon('chev', size: 15, color: AppColors.faint),
+              child: LineIcon('chev', size: 15, color: AppColors.faint),
             ),
           ),
         ),
@@ -173,7 +173,7 @@ class DevicePage extends StatelessWidget {
               if (badge != null) ...[const SizedBox(width: 8), Badge(badge.$1, kind: badge.$2)],
             ]),
             const SizedBox(height: 3),
-            Text(desc, style: const TextStyle(fontSize: 11, color: AppColors.dim), maxLines: 1, overflow: TextOverflow.ellipsis),
+            Text(desc, style: TextStyle(fontSize: 11, color: AppColors.dim), maxLines: 1, overflow: TextOverflow.ellipsis),
           ]),
         ),
         const SizedBox(width: 10),
@@ -181,7 +181,7 @@ class DevicePage extends StatelessWidget {
           width: 62,
           child: Column(children: [
             Text('$count', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
-            Text(countLabel, style: const TextStyle(fontSize: 9, color: AppColors.faint)),
+            Text(countLabel, style: TextStyle(fontSize: 9, color: AppColors.faint)),
           ]),
         ),
         const SizedBox(width: 8),
@@ -210,7 +210,7 @@ class DevicePage extends StatelessWidget {
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text(title, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
             const SizedBox(height: 2),
-            Text(desc, style: const TextStyle(fontSize: 11, color: AppColors.dim)),
+            Text(desc, style: TextStyle(fontSize: 11, color: AppColors.dim)),
           ]),
         ),
         MiniBar(pct, warn: pct > 60),

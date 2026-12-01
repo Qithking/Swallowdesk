@@ -55,7 +55,7 @@ class StatsPage extends StatelessWidget {
               Text(outStats[i].proto, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
               Text('${outStats[i].users.length}', style: const TextStyle(fontSize: 12)),
               Text('${totals[i]}', style: const TextStyle(fontSize: 12)),
-              Text(outStats[i].metric, style: const TextStyle(fontSize: 12, color: AppColors.dim)),
+              Text(outStats[i].metric, style: TextStyle(fontSize: 12, color: AppColors.dim)),
               _Bar(maxN == 0 ? 0 : totals[i] * 100 ~/ maxN),
             ],
           ],
@@ -72,8 +72,8 @@ class StatsPage extends StatelessWidget {
               for (final u in s.users) [
                 Text(u.$1, style: const TextStyle(fontSize: 12)),
                 Text('${u.$2}', style: const TextStyle(fontSize: 12)),
-                Text(u.$3, style: const TextStyle(fontSize: 12, color: AppColors.dim)),
-                Text(s.metric, style: const TextStyle(fontSize: 12, color: AppColors.dim)),
+                Text(u.$3, style: TextStyle(fontSize: 12, color: AppColors.dim)),
+                Text(s.metric, style: TextStyle(fontSize: 12, color: AppColors.dim)),
               ],
             ],
           ),
@@ -95,14 +95,14 @@ class StatsPage extends StatelessWidget {
           padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Row(children: [
-              const LineIcon('monitor', size: 16, color: AppColors.fg),
+              LineIcon('monitor', size: 16, color: AppColors.fg),
               const SizedBox(width: 8),
               Text(g.peer, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),
               const SizedBox(width: 8),
               Badge('${g.rows.length} 项权限'),
               const Spacer(),
               Text('我用 ${g.rows.fold(0, (a, r) => a + r.n)} 次',
-                  style: const TextStyle(fontSize: 11, color: AppColors.faint)),
+                  style: TextStyle(fontSize: 11, color: AppColors.faint)),
             ]),
             const SizedBox(height: 12),
             AppTable(
@@ -112,8 +112,8 @@ class StatsPage extends StatelessWidget {
                 for (final r in g.rows) [
                   Text(r.proto, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
                   Text('${r.n}', style: const TextStyle(fontSize: 12)),
-                  Text(r.files, style: const TextStyle(fontSize: 12, color: AppColors.dim)),
-                  Text(r.last, style: const TextStyle(fontSize: 12, color: AppColors.dim)),
+                  Text(r.files, style: TextStyle(fontSize: 12, color: AppColors.dim)),
+                  Text(r.last, style: TextStyle(fontSize: 12, color: AppColors.dim)),
                   ActButton('明细', kind: 'blue',
                       onTap: () => showAppToast(context, '用量明细：时长 · 字节 · 事件（原型演示）')),
                 ],

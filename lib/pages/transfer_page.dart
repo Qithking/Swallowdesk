@@ -64,7 +64,7 @@ class _TransferPageState extends State<TransferPage> {
       _buildSide(context),
       Expanded(
         child: Container(
-          decoration: const BoxDecoration(
+          decoration: BoxDecoration(
             color: AppColors.panel,
             border: Border(left: BorderSide(color: AppColors.line)),
           ),
@@ -82,7 +82,7 @@ class _TransferPageState extends State<TransferPage> {
   Widget _buildSide(BuildContext context) {
     return Container(
       width: 248,
-      decoration: const BoxDecoration(
+      decoration: BoxDecoration(
         color: AppColors.panel,
         border: Border(right: BorderSide(color: AppColors.line)),
       ),
@@ -93,7 +93,7 @@ class _TransferPageState extends State<TransferPage> {
             padding: const EdgeInsets.symmetric(horizontal: 10),
             decoration: BoxDecoration(color: AppColors.panel2, borderRadius: BorderRadius.circular(8)),
             child: Row(children: [
-              const LineIcon('search', size: 13, color: AppColors.faint),
+              LineIcon('search', size: 13, color: AppColors.faint),
               const SizedBox(width: 6),
               Expanded(
                 child: TextField(
@@ -158,7 +158,7 @@ class _TransferPageState extends State<TransferPage> {
                 const SizedBox(height: 3),
                 Row(children: [
                   Expanded(
-                    child: Text(preview, style: const TextStyle(fontSize: 11, color: AppColors.faint), maxLines: 1, overflow: TextOverflow.ellipsis),
+                    child: Text(preview, style: TextStyle(fontSize: 11, color: AppColors.faint), maxLines: 1, overflow: TextOverflow.ellipsis),
                   ),
                   const SizedBox(width: 4),
                   Container(width: 7, height: 7, decoration: BoxDecoration(
@@ -181,7 +181,7 @@ class _TransferPageState extends State<TransferPage> {
     return Container(
       height: 44,
       padding: const EdgeInsets.symmetric(horizontal: 14),
-      decoration: const BoxDecoration(
+      decoration: BoxDecoration(
         color: AppColors.panel,
         border: Border(bottom: BorderSide(color: AppColors.line)),
       ),
@@ -230,7 +230,7 @@ class _TransferPageState extends State<TransferPage> {
           if (!out && (m.who != null || target.startsWith('g:')))
             Padding(
               padding: const EdgeInsets.only(left: 4, bottom: 3),
-              child: Text(m.who ?? meta.name, style: const TextStyle(fontSize: 10, color: AppColors.faint)),
+              child: Text(m.who ?? meta.name, style: TextStyle(fontSize: 10, color: AppColors.faint)),
             ),
           Row(
             mainAxisAlignment: out ? MainAxisAlignment.end : MainAxisAlignment.start,
@@ -338,7 +338,7 @@ class _TransferPageState extends State<TransferPage> {
   Widget _buildInput(BuildContext context, bool online) {
     final st = widget.state;
     return Container(
-      decoration: const BoxDecoration(
+      decoration: BoxDecoration(
         color: AppColors.panel,
         border: Border(top: BorderSide(color: AppColors.line)),
       ),
@@ -362,7 +362,7 @@ class _TransferPageState extends State<TransferPage> {
               enabled: online,
               maxLines: 2,
               style: const TextStyle(fontSize: 13, height: 1.45),
-              decoration: const InputDecoration(
+              decoration: InputDecoration(
                 border: InputBorder.none,
                 isDense: true,
                 hintText: '输入消息，Enter 发送 · 支持剪贴板同步',
@@ -374,7 +374,7 @@ class _TransferPageState extends State<TransferPage> {
               const Spacer(),
               // Flexible：窄窗时提示文字省略号，防溢出
               Flexible(child: Text(online ? 'Enter 发送 · 文件走断点续传 · 剪贴板自动同步' : '设备离线，会话暂不可用',
-                  style: const TextStyle(fontSize: 10, color: AppColors.faint), maxLines: 1, overflow: TextOverflow.ellipsis)),
+                  style: TextStyle(fontSize: 10, color: AppColors.faint), maxLines: 1, overflow: TextOverflow.ellipsis)),
               const SizedBox(width: 10),
               MouseRegion(
                 cursor: online ? SystemMouseCursors.click : MouseCursor.defer,

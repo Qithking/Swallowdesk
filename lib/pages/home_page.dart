@@ -65,7 +65,7 @@ class _HomePageState extends State<HomePage> {
     return Row(children: [
       LineIcon(icon, size: 17, color: AppColors.accent),
       const SizedBox(width: 8),
-      Text(title, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: AppColors.dim, letterSpacing: .3)),
+      Text(title, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: AppColors.dim, letterSpacing: .3)),
     ]);
   }
 
@@ -101,11 +101,11 @@ class _HomePageState extends State<HomePage> {
         // 固定口令行：状态 pill + 设置/清除
         Container(
           padding: const EdgeInsets.only(top: 12),
-          decoration: const BoxDecoration(
+          decoration: BoxDecoration(
             border: Border(top: BorderSide(color: AppColors.line)),
           ),
           child: Row(children: [
-            const Text('固定口令', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppColors.dim)),
+            Text('固定口令', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppColors.dim)),
             const SizedBox(width: 10),
             if (state.fixedPwd != null)
               Container(
@@ -130,7 +130,7 @@ class _HomePageState extends State<HomePage> {
         const SizedBox(height: 10),
         // 接受传入连接开关（基座语义：默认拒绝，开关 = 允许 AUTH 请求进来）
         Row(children: [
-          const Text('接受传入连接', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppColors.dim)),
+          Text('接受传入连接', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppColors.dim)),
           const SizedBox(width: 10),
           AppSwitch(on: state.allowConn, onChanged: (v) {
             state.allowConn = v;
@@ -138,10 +138,10 @@ class _HomePageState extends State<HomePage> {
           }),
           const SizedBox(width: 10),
           Expanded(child: Text(state.allowConn ? '关闭后本机拒绝一切 AUTH 请求' : '本机当前拒绝一切传入连接（默认拒绝）',
-              style: const TextStyle(fontSize: 11, color: AppColors.faint))),
+              style: TextStyle(fontSize: 11, color: AppColors.faint))),
         ]),
         const SizedBox(height: 12),
-        Text('口令准入 · 双有效期 · 经 Gate 白名单放行；PeerId ${Me.peerId}', style: const TextStyle(fontSize: 11, color: AppColors.faint, height: 1.6)),
+        Text('口令准入 · 双有效期 · 经 Gate 白名单放行；PeerId ${Me.peerId}', style: TextStyle(fontSize: 11, color: AppColors.faint, height: 1.6)),
       ]),
     );
   }
@@ -155,7 +155,7 @@ class _HomePageState extends State<HomePage> {
         const SizedBox(height: 14),
         _cnInput(idCtl, hint: '对方设备代码 xxxx-xxxx-xxxx-xxxx', obscure: false),
         const SizedBox(height: 12),
-        Text('对端口令（明文仅签发时可见）', style: const TextStyle(fontSize: 11, color: AppColors.faint)),
+        Text('对端口令（明文仅签发时可见）', style: TextStyle(fontSize: 11, color: AppColors.faint)),
         const SizedBox(height: 6),
         _cnInput(pwdCtl, hint: '口令', obscure: true),
         const Spacer(),
@@ -197,7 +197,7 @@ class _HomePageState extends State<HomePage> {
           border: InputBorder.none,
           isDense: true,
           hintText: hint,
-          hintStyle: const TextStyle(fontSize: 14, color: AppColors.faint, letterSpacing: 0, fontFamily: '-apple-system'),
+          hintStyle: TextStyle(fontSize: 14, color: AppColors.faint, letterSpacing: 0, fontFamily: '-apple-system'),
         ),
       ),
     );
@@ -269,7 +269,7 @@ class _HomePageState extends State<HomePage> {
             onChanged: (v) => setD(() => idCtl.text = v ?? ''),
           )),
           DlgField('对端口令', DlgInput(pwdCtl, hint: '对方签发的口令（明文仅签发时可见）', obscure: true)),
-          const Text('会话类型', style: TextStyle(fontSize: 11, color: AppColors.faint)),
+          Text('会话类型', style: TextStyle(fontSize: 11, color: AppColors.faint)),
           const SizedBox(height: 6),
           Row(children: [
             for (var i = 0; i < 3; i++)
@@ -362,7 +362,7 @@ class _IconAct extends StatelessWidget {
           child: Row(mainAxisSize: MainAxisSize.min, children: [
             LineIcon(icon, size: 13, color: AppColors.dim),
             const SizedBox(width: 5),
-            Text(label, style: const TextStyle(fontSize: 12, color: AppColors.dim)),
+            Text(label, style: TextStyle(fontSize: 12, color: AppColors.dim)),
           ]),
         ),
       ),

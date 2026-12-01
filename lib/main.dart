@@ -22,7 +22,7 @@ class AppState extends ChangeNotifier {
   bool emoOpen = false; // 表情面板
   // 设置开关（对应基座：接受传入连接 / 局域网发现默认关）
   bool allowConn = true, autoStart = false, notify = true, discover = false;
-  int theme = 0; // 0 亮色 1 深色 2 跟随系统（静态演示，仅亮色实现）
+  int theme = 0; // 0 亮色 1 深色 2 跟随系统（驱动 MaterialApp themeMode + AppColors 双色板）
   String? fixedPwd; // 本机固定口令（null = 未设置）
   void commit() => notifyListeners();
 }
@@ -40,27 +40,67 @@ void main() {
   runApp(const SwallowdeskApp());
 }
 
-class SwallowdeskApp extends StatelessWidget {
+class SwallowdeskApp extends StatefulWidget {
   const SwallowdeskApp({super.key});
   @override
+  State<SwallowdeskApp> createState() => _SwallowdeskAppState();
+}
+
+class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObserver {
+  final AppState state = AppState();
+
+  @override
+  void initState() {
+    super.initState();
+    // 监听系统深浅色切换：主题为"跟随系统"时重建取色
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangePlatformBrightness() => state.commit();
+
+  @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Swallowdesk',
-      debugShowCheckedModeBanner: false,
-      theme: appTheme(),
-      home: const AppShell(),
+    return AnimatedBuilder(
+      animation: state,
+      builder: (context, _) {
+        // 生效深色 = 设置值（0 亮 / 1 深 / 2 跟随系统）；先定 AppColors 色板再建树，保证同帧取色一致
+        final sysDark = WidgetsBinding
+            .instance.platformDispatcher.platformBrightness == Brightness.dark;
+        AppColors.dark = switch (state.theme) { 0 => false, 1 => true, _ => sysDark };
+        return MaterialApp(
+          title: 'Swallowdesk',
+          debugShowCheckedModeBanner: false,
+          theme: appTheme(false),
+          darkTheme: appTheme(true),
+          themeMode: switch (state.theme) {
+            0 => ThemeMode.light,
+            1 => ThemeMode.dark,
+            _ => ThemeMode.system,
+          },
+          home: AppShell(state: state),
+        );
+      },
     );
   }
 }
 
 class AppShell extends StatefulWidget {
-  const AppShell({super.key});
+  final AppState state;
+  const AppShell({super.key, required this.state});
   @override
   State<AppShell> createState() => _AppShellState();
 }
 
 class _AppShellState extends State<AppShell> {
-  final AppState state = AppState();
+  // 全局状态由 SwallowdeskApp 持有（主题切换需在其层重建 MaterialApp）
+  AppState get state => widget.state;
 
   /// 数字键 1-6 切页（对应原型）；正在输入文本时不拦截
   bool _typing() {
@@ -133,7 +173,7 @@ class _AppShellState extends State<AppShell> {
   Widget _buildRail(BuildContext context, String chat) {
     return Container(
       width: 168,
-      decoration: const BoxDecoration(
+      decoration: BoxDecoration(
         color: AppColors.navBg,
         border: Border(right: BorderSide(color: AppColors.line)),
       ),
@@ -147,7 +187,7 @@ class _AppShellState extends State<AppShell> {
           child: Row(children: [
             Container(
               width: 34, height: 34,
-              decoration: const BoxDecoration(
+              decoration: BoxDecoration(
                 gradient: LinearGradient(colors: [AppColors.accent, Color(0xFF5a8dff)]),
                 borderRadius: BorderRadius.all(Radius.circular(999)),
               ),
@@ -160,7 +200,7 @@ class _AppShellState extends State<AppShell> {
                 Text(Me.name, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, height: 1.3), maxLines: 1, overflow: TextOverflow.ellipsis),
                 const SizedBox(height: 1),
                 Row(children: [
-                  Container(width: 6, height: 6, decoration: const BoxDecoration(color: AppColors.ok, shape: BoxShape.circle)),
+                  Container(width: 6, height: 6, decoration: BoxDecoration(color: AppColors.ok, shape: BoxShape.circle)),
                   const SizedBox(width: 4),
                   // Flexible：rail 窄时状态文字省略号，防溢出
                   Flexible(child: Text('fabric 节点在线', style: mono(10, color: AppColors.ok), maxLines: 1, overflow: TextOverflow.ellipsis)),
@@ -181,7 +221,7 @@ class _AppShellState extends State<AppShell> {
               height: 40,
               padding: const EdgeInsets.symmetric(horizontal: 12),
               decoration: BoxDecoration(borderRadius: BorderRadius.circular(10), color: state.page == 99 ? AppColors.accentBg : Colors.transparent),
-              child: const Row(children: [
+              child: Row(children: [
                 LineIcon('shield', size: 17, color: AppColors.dim),
                 SizedBox(width: 10),
                 Text('关于', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: AppColors.dim)),

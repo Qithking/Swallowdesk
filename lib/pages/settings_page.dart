@@ -17,8 +17,8 @@ class SettingsPage extends StatefulWidget {
 class _SettingsPageState extends State<SettingsPage> {
   String lang = '简体中文'; // 语言选择（本地态演示）
 
-  /// 次级说明文字样式（set-row .d）
-  static const _dStyle = TextStyle(fontSize: 11, color: AppColors.dim, height: 1.5);
+  /// 次级说明文字样式（set-row .d）—— AppColors 为运行时取色，须为实例 getter
+  TextStyle get _dStyle => TextStyle(fontSize: 11, color: AppColors.dim, height: 1.5);
 
   @override
   Widget build(BuildContext context) {
@@ -29,9 +29,9 @@ class _SettingsPageState extends State<SettingsPage> {
         const PageHeader('设置', sub: '应用自身设置（基座配置映射 fabric.toml / allow.toml / tokens.toml）'),
         const SizedBox(height: 14),
         _card('brush', '通用', [
-          _setRow('主题', const Text('浅色 / 深色 / 跟随系统（原型仅浅色实色，深色为视觉探索占位）', style: _dStyle),
+          _setRow('主题', Text('浅色 / 深色 / 跟随系统（切换立即生效，深色下全套界面取色联动）', style: _dStyle),
               _themeSeg(state)),
-          _setRow('语言', const Text('界面显示语言', style: _dStyle),
+          _setRow('语言', Text('界面显示语言', style: _dStyle),
               AppSelect<String>(
                 value: lang,
                 items: const [('简体中文', '简体中文'), ('English', 'English')],
@@ -40,13 +40,13 @@ class _SettingsPageState extends State<SettingsPage> {
         ]),
         const SizedBox(height: 14),
         _card('rocket', '启动', [
-          _setRow('开机自启动', const Text('登录系统后自动启动并最小化到托盘', style: _dStyle),
+          _setRow('开机自启动', Text('登录系统后自动启动并最小化到托盘', style: _dStyle),
               AppSwitch(on: state.autoStart, onChanged: (v) { state.autoStart = v; state.commit(); }),
               last: true),
         ]),
         const SizedBox(height: 14),
         _card('bell', '提醒', [
-          _setRow('设备上下线提醒', const Text('好友/最近设备上线或离线时弹出系统通知', style: _dStyle),
+          _setRow('设备上下线提醒', Text('好友/最近设备上线或离线时弹出系统通知', style: _dStyle),
               AppSwitch(on: state.notify, onChanged: (v) { state.notify = v; state.commit(); }),
               last: true),
         ]),
@@ -80,7 +80,7 @@ class _SettingsPageState extends State<SettingsPage> {
         ]),
         const SizedBox(height: 14),
         _card('antenna', '连接与发现（基座）', [
-          _setRow('接受传入连接', const Text('首页"本机代码"卡的开关与此同步（同一开关）', style: _dStyle),
+          _setRow('接受传入连接', Text('首页"本机代码"卡的开关与此同步（同一开关）', style: _dStyle),
               AppSwitch(on: state.allowConn, onChanged: (v) { state.allowConn = v; state.commit(); })),
           _setRow('局域网自动发现',
               _dCode('[discovery].mdns', ' —— 默认关闭，显式开启生效；应答仅含 PeerId + 地址（连接一律凭口令）'),
@@ -109,7 +109,7 @@ class _SettingsPageState extends State<SettingsPage> {
   /// 设置行（set-row：label 200px + 说明 + 右侧控件；底线分隔，last 无线）
   Widget _setRow(String t, Widget d, Widget act, {bool last = false}) => Container(
         padding: const EdgeInsets.symmetric(vertical: 13),
-        decoration: last ? null : const BoxDecoration(border: Border(bottom: BorderSide(color: AppColors.line))),
+        decoration: last ? null : BoxDecoration(border: Border(bottom: BorderSide(color: AppColors.line))),
         child: Row(children: [
           SizedBox(width: 200, child: Text(t, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600))),
           const SizedBox(width: 12),
@@ -139,7 +139,7 @@ class _SettingsPageState extends State<SettingsPage> {
         child: Text(k, style: mono(10, color: AppColors.dim)),
       );
 
-  /// 主题三选胶囊组（seg：浅色 / 深色 / 跟随系统；深色为视觉探索占位）
+  /// 主题三选胶囊组（seg：浅色 / 深色 / 跟随系统；写 state.theme 全局生效）
   Widget _themeSeg(AppState state) => Container(
         padding: const EdgeInsets.all(3),
         decoration: BoxDecoration(color: AppColors.panel, borderRadius: BorderRadius.circular(9),

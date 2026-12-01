@@ -118,15 +118,16 @@ class GhostBtn extends StatelessWidget {
   final String label;
   final VoidCallback? onTap;
   final String? icon;
-  final Color color;
-  const GhostBtn(this.label, {super.key, this.onTap, this.icon, this.color = AppColors.dim});
+  final Color? color; // null 时取运行时 AppColors.dim（默认值不能放 const 构造）
+  const GhostBtn(this.label, {super.key, this.onTap, this.icon, this.color});
   @override
   Widget build(BuildContext context) {
+    final c = color ?? AppColors.dim;
     return _MiniBtn(
       onTap: onTap,
       child: Row(mainAxisSize: MainAxisSize.min, children: [
-        if (icon != null) ...[LineIcon(icon!, size: 14, color: color), const SizedBox(width: 5)],
-        Text(label, style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: color)),
+        if (icon != null) ...[LineIcon(icon!, size: 14, color: c), const SizedBox(width: 5)],
+        Text(label, style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: c)),
       ]),
       border: Border.all(color: AppColors.line2),
     );
@@ -206,7 +207,7 @@ class SectionHeader extends StatelessWidget {
         const SizedBox(width: 8),
         Expanded(child: Container(height: 1, color: AppColors.line)),
         const SizedBox(width: 8),
-        Text(note!, style: const TextStyle(fontSize: 11, color: AppColors.faint)),
+        Text(note!, style: TextStyle(fontSize: 11, color: AppColors.faint)),
       ] else
         const Expanded(child: SizedBox()),
       ...trailing,
@@ -224,7 +225,7 @@ class PageHeader extends StatelessWidget {
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Text(title, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
       const SizedBox(height: 4),
-      Text(sub, style: const TextStyle(fontSize: 12, color: AppColors.dim)),
+      Text(sub, style: TextStyle(fontSize: 12, color: AppColors.dim)),
     ]);
   }
 }
@@ -312,7 +313,7 @@ class KpiCard extends StatelessWidget {
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Text(value, style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w700)),
         const SizedBox(height: 4),
-        Text(label, style: const TextStyle(fontSize: 11, color: AppColors.dim)),
+        Text(label, style: TextStyle(fontSize: 11, color: AppColors.dim)),
       ]),
     );
   }
@@ -340,7 +341,7 @@ class AppSelect<T> extends StatelessWidget {
         isDense: true,
         padding: const EdgeInsets.symmetric(vertical: 7),
         style: TextStyle(fontSize: fontSize, color: AppColors.fg),
-        icon: const LineIcon('chev', size: 13, color: AppColors.faint),
+        icon: LineIcon('chev', size: 13, color: AppColors.faint),
         dropdownColor: AppColors.panel,
         items: [for (final (v, lb) in items) DropdownMenuItem<T>(value: v, child: Text(lb))],
         onChanged: onChanged,
@@ -376,13 +377,13 @@ class DlgHead extends StatelessWidget {
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Text(title, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
       const SizedBox(height: 8),
-      Text(desc, style: const TextStyle(fontSize: 11.5, color: AppColors.dim, height: 1.5)),
+      Text(desc, style: TextStyle(fontSize: 11.5, color: AppColors.dim, height: 1.5)),
       if (deny != null) ...[
         const SizedBox(height: 10),
         Container(
           padding: const EdgeInsets.all(10),
           decoration: BoxDecoration(color: onColor(AppColors.warn, .11), borderRadius: BorderRadius.circular(10)),
-          child: Text(deny!, style: const TextStyle(fontSize: 11, color: AppColors.warn, height: 1.5)),
+          child: Text(deny!, style: TextStyle(fontSize: 11, color: AppColors.warn, height: 1.5)),
         ),
       ],
       const SizedBox(height: 14),
@@ -398,7 +399,7 @@ class DlgField extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Text(label, style: const TextStyle(fontSize: 11, color: AppColors.faint)),
+      Text(label, style: TextStyle(fontSize: 11, color: AppColors.faint)),
       const SizedBox(height: 6),
       child,
       const SizedBox(height: 12),
@@ -422,11 +423,11 @@ class DlgInput extends StatelessWidget {
       style: TextStyle(fontSize: 13.5, color: AppColors.fg, fontFamily: obscure ? null : monoFamily),
       decoration: InputDecoration(
         hintText: hint,
-        hintStyle: const TextStyle(fontSize: 12, color: AppColors.faint),
+        hintStyle: TextStyle(fontSize: 12, color: AppColors.faint),
         isDense: true,
         contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-        enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: AppColors.line2, width: 1.5)),
-        focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: const BorderSide(color: AppColors.accent, width: 1.5)),
+        enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide(color: AppColors.line2, width: 1.5)),
+        focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide(color: AppColors.accent, width: 1.5)),
       ),
     );
   }
@@ -526,16 +527,16 @@ class AppTable extends StatelessWidget {
   Widget build(BuildContext context) {
     return Column(children: [
       Container(
-        decoration: const BoxDecoration(border: Border(bottom: BorderSide(color: AppColors.line))),
+        decoration: BoxDecoration(border: Border(bottom: BorderSide(color: AppColors.line))),
         child: Row(children: _row([
-          for (final h in headers) Text(h, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w500, color: AppColors.faint)),
+          for (final h in headers) Text(h, style: TextStyle(fontSize: 11, fontWeight: FontWeight.w500, color: AppColors.faint)),
         ], head: true)),
       ),
       for (var r = 0; r < rows.length; r++)
         Container(
           decoration: r == rows.length - 1
               ? null
-              : const BoxDecoration(border: Border(bottom: BorderSide(color: AppColors.line))),
+              : BoxDecoration(border: Border(bottom: BorderSide(color: AppColors.line))),
           child: Row(children: _row(rows[r])),
         ),
     ]);

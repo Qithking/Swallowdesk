@@ -45,7 +45,7 @@ class GroupsPage extends StatelessWidget {
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         // 卡头：users 图标 + 名称 + 身份徽章 + 成员数 + 组 id + 操作
         Row(children: [
-          const LineIcon('users', size: 16, color: AppColors.fg),
+          LineIcon('users', size: 16, color: AppColors.fg),
           const SizedBox(width: 8),
           Flexible(child: Text(g.name, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
               maxLines: 1, overflow: TextOverflow.ellipsis)),
@@ -80,7 +80,7 @@ class GroupsPage extends StatelessWidget {
 
   Widget _gsec(String t) => Padding(
         padding: const EdgeInsets.only(top: 10, bottom: 6),
-        child: Text(t, style: const TextStyle(fontSize: 11, color: AppColors.faint)),
+        child: Text(t, style: TextStyle(fontSize: 11, color: AppColors.faint)),
       );
 
   /// 成员 chip：在线状态点 + 名称（"我"用 accent 高亮样式）
@@ -122,9 +122,9 @@ class GroupsPage extends StatelessWidget {
       child: Row(mainAxisSize: MainAxisSize.min, children: [
         LineIcon(protoIcon(pp.proto), size: 13, color: AppColors.dim),
         const SizedBox(width: 5),
-        Text(pp.proto, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.fg)),
+        Text(pp.proto, style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.fg)),
         const SizedBox(width: 5),
-        Text('来自 ${pp.from}', style: const TextStyle(fontSize: 10, color: AppColors.dim)),
+        Text('来自 ${pp.from}', style: TextStyle(fontSize: 10, color: AppColors.dim)),
         if (mineTag) ...[
           const SizedBox(width: 6),
           const Badge('我共享的', kind: 'relay'),
