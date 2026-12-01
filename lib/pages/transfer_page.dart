@@ -59,7 +59,8 @@ class _TransferPageState extends State<TransferPage> {
   @override
   Widget build(BuildContext context) {
     final meta = chatPeerMeta(target);
-    final online = meta.online;
+    // 批次②接真：在线态经 state.peerOnline（Fabric 查实时快照 / demo 沿用常量）
+    final online = widget.state.peerOnline(target, meta.online);
     return Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       _buildSide(context),
       Expanded(
@@ -163,7 +164,8 @@ class _TransferPageState extends State<TransferPage> {
                   const SizedBox(width: 4),
                   Container(width: 7, height: 7, decoration: BoxDecoration(
                     shape: BoxShape.circle,
-                    color: meta.online ? AppColors.ok : AppColors.offDot,
+                    // 批次②接真：会话列表在线点（demo 沿用演示常量）
+                    color: widget.state.peerOnline(key, meta.online) ? AppColors.ok : AppColors.offDot,
                   )),
                 ]),
               ]),
@@ -176,7 +178,8 @@ class _TransferPageState extends State<TransferPage> {
 
   /// 会话头：名称 + 徽章 + 等宽 sid
   Widget _buildHeader(BuildContext context, meta) {
-    final online = meta.online;
+    // 批次②接真：头部在线徽章（demo 沿用演示常量）
+    final online = widget.state.peerOnline(target, meta.online);
     final isGroup = target.startsWith('g:');
     return Container(
       height: 44,

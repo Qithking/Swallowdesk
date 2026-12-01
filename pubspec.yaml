@@ -35,6 +35,8 @@ dependencies:
   # 基座绑定包（FRB 生成 + 手写注解层；path 依赖同仓 SwallowP2p）
   fabric_flutter:
     path: ../SwallowP2p/packages/fabric_flutter
+  # repository.dart 直接 import frb 的 ExternalLibrary 加载面（import 即显式依赖）
+  flutter_rust_bridge: 2.13.0
 
   # The following adds the Cupertino Icons font to your application.
   # Use with the CupertinoIcons class for iOS style icons.

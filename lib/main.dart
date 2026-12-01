@@ -30,7 +30,19 @@ class AppState extends ChangeNotifier {
   bool demoMode = true;
   String shortId = Me.shortId;
   String peerId = Me.peerId;
+  // 实时对端快照（批次② AC-6）：事件只驱动重拉此快照，不携带状态（触发器原则）
+  List<PeerSnapshot> peers = const [];
+
   void commit() => notifyListeners();
+
+  /// 会话在线态（批次② AC-6 接真）：Fabric 模式查实时快照；演示模式沿用演示
+  /// 常量（demoOnline 为 chatPeerMeta 现状口径）；分组会话（g: 前缀）在线态
+  /// 批次⑤接真，恒按在线呈现
+  bool peerOnline(String key, bool demoOnline) {
+    if (demoMode) return demoOnline;
+    if (key.startsWith('g:')) return true;
+    return peers.any((p) => p.shortId == key);
+  }
 }
 
 const _navItems = [
@@ -73,6 +85,8 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
       state.shortId = id.shortId;
       state.peerId = id.peerId;
       debugPrint('[backend] 基座数据源就绪 shortId=${id.shortId}');
+      // 批次②：事件桥只接基座源（演示源空流会立即 onDone，禁止订阅）
+      await _bridgeEvents(repo);
     } catch (e) {
       // 基座拉起异常 → 显式回退演示数据源（禁止静默混用），原因落日志可观测
       debugPrint('[backend] 基座未就绪，回退演示数据源：$e');
@@ -84,6 +98,34 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
     }
     state.demoMode = state.repo is DemoRepository;
     state.commit();
+  }
+
+  /// 事件桥（批次②步骤2-3，AC-6）：订阅基座事件流，任何事件只触发
+  /// "重拉 peers 快照 + commit"，不在事件里解析状态（触发器原则）。
+  /// 订阅后立即拉一次全量快照兜底（broadcast lag 容错）；流断开延时重订阅。
+  Future<void> _bridgeEvents(AppRepository repo) async {
+    await _refreshPeers(repo);
+    repo.events().listen(
+      (_) => _refreshPeers(repo),
+      onDone: () {
+        debugPrint('[backend] 事件流断开，5s 后重订阅');
+        Future.delayed(const Duration(seconds: 5), () => _bridgeEvents(repo));
+      },
+      onError: (Object e) => debugPrint('[backend] 事件流错误：$e'),
+    );
+  }
+
+  /// 重拉实时对端快照并刷新 UI
+  Future<void> _refreshPeers(AppRepository repo) async {
+    try {
+      state.peers = await repo.peers();
+      // 联调可观测：快照摘要落日志（AC-6 在线态翻转证据链）
+      debugPrint('[backend] peers 快照刷新 ${state.peers.length}: '
+          '${state.peers.map((p) => '${p.shortId}/${p.direction}').join(" ")}');
+      state.commit();
+    } catch (e) {
+      debugPrint('[backend] peers 快照拉取失败：$e');
+    }
   }
 
   @override
