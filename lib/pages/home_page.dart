@@ -71,7 +71,7 @@ class _HomePageState extends State<HomePage> {
 
   /// 左栏：本机设备代码 / 临时口令 / 固定口令 / 接受传入连接
   Widget _paneMe(BuildContext context) {
-    final sid = formatSid(Me.shortId);
+    final sid = formatSid(state.shortId);
     return Padding(
       padding: const EdgeInsets.fromLTRB(22, 18, 22, 16),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -95,7 +95,7 @@ class _HomePageState extends State<HomePage> {
             child: Text(tempPwd, style: mono(16, w: FontWeight.w600, color: AppColors.accent).copyWith(letterSpacing: 1.5)),
           ),
           _IconAct(icon: 'refresh', label: '刷新', onTap: () => showAppToast(context, '临时口令由基座签发（原型固定演示值）')),
-          _IconAct(icon: 'copy', label: '复制', onTap: () => copyText(context, Me.shortId, '设备代码已复制')),
+          _IconAct(icon: 'copy', label: '复制', onTap: () => copyText(context, state.shortId, '设备代码已复制')),
         ]),
         const SizedBox(height: 12),
         // 固定口令行：状态 pill + 设置/清除
@@ -141,7 +141,7 @@ class _HomePageState extends State<HomePage> {
               style: TextStyle(fontSize: 11, color: AppColors.faint))),
         ]),
         const SizedBox(height: 12),
-        Text('口令准入 · 双有效期 · 经 Gate 白名单放行；PeerId ${Me.peerId}', style: TextStyle(fontSize: 11, color: AppColors.faint, height: 1.6)),
+        Text('口令准入 · 双有效期 · 经 Gate 白名单放行；PeerId ${state.peerId}', style: TextStyle(fontSize: 11, color: AppColors.faint, height: 1.6)),
       ]),
     );
   }
@@ -209,7 +209,7 @@ class _HomePageState extends State<HomePage> {
     if (rawId.trim().isEmpty) return showAppToast(context, '请输入对方设备代码');
     if (!rawId.contains('-')) return showAppToast(context, '设备代码格式为 xxxx-xxxx-xxxx-xxxx');
     if (pwd.isEmpty) return showAppToast(context, '请输入对端口令');
-    if (id == Me.shortId) return showAppToast(context, '不能连接自己');
+    if (id == state.shortId) return showAppToast(context, '不能连接自己');
     final p = peerBy(id);
     if (p == null) return showAppToast(context, '设备代码不存在');
     if (!p.online) return showAppToast(context, '该设备当前离线');

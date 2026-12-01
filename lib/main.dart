@@ -9,10 +9,11 @@ import 'pages/home_page.dart';
 import 'pages/settings_page.dart';
 import 'pages/stats_page.dart';
 import 'pages/transfer_page.dart';
+import 'repository.dart';
 import 'theme.dart';
 import 'widgets.dart';
 
-/// 应用全局状态（内存态，本切片静态演示用；后续切片替换为基座事件流）
+/// 应用全局状态（内存态；批次①起身份面接基座，其余页面仍为演示数据）
 class AppState extends ChangeNotifier {
   int page = 0; // 0 首页 … 5 设置
   int dtab = 0, gtab = 0, stab = 0; // 设备 / 分组 / 统计 页双子页签
@@ -24,6 +25,11 @@ class AppState extends ChangeNotifier {
   bool allowConn = true, autoStart = false, notify = true, discover = false;
   int theme = 0; // 0 亮色 1 深色 2 跟随系统（驱动 MaterialApp themeMode + AppColors 双色板）
   String? fixedPwd; // 本机固定口令（null = 未设置）
+  // 身份面（批次①）：数据源探测后填充；demoMode=true 时页面显示演示标注
+  AppRepository repo = DemoRepository();
+  bool demoMode = true;
+  String shortId = Me.shortId;
+  String peerId = Me.peerId;
   void commit() => notifyListeners();
 }
 
@@ -54,6 +60,30 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
     super.initState();
     // 监听系统深浅色切换：主题为"跟随系统"时重建取色
     WidgetsBinding.instance.addObserver(this);
+    // 批次①：启动即探测基座数据源（优先 Fabric，失败回退演示数据）
+    _initBackend();
+  }
+
+  /// 基座数据源探测 + 身份拉取（首页设备代码 / rail 状态显示）
+  Future<void> _initBackend() async {
+    try {
+      final repo = await AppRepository.detect();
+      final id = await repo.init();
+      state.repo = repo;
+      state.shortId = id.shortId;
+      state.peerId = id.peerId;
+      debugPrint('[backend] 基座数据源就绪 shortId=${id.shortId}');
+    } catch (e) {
+      // 基座拉起异常 → 显式回退演示数据源（禁止静默混用），原因落日志可观测
+      debugPrint('[backend] 基座未就绪，回退演示数据源：$e');
+      final repo = DemoRepository();
+      final id = await repo.init();
+      state.repo = repo;
+      state.shortId = id.shortId;
+      state.peerId = id.peerId;
+    }
+    state.demoMode = state.repo is DemoRepository;
+    state.commit();
   }
 
   @override
@@ -200,10 +230,10 @@ class _AppShellState extends State<AppShell> {
                 Text(Me.name, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, height: 1.3), maxLines: 1, overflow: TextOverflow.ellipsis),
                 const SizedBox(height: 1),
                 Row(children: [
-                  Container(width: 6, height: 6, decoration: BoxDecoration(color: AppColors.ok, shape: BoxShape.circle)),
+                  Container(width: 6, height: 6, decoration: BoxDecoration(color: state.demoMode ? AppColors.dim : AppColors.ok, shape: BoxShape.circle)),
                   const SizedBox(width: 4),
                   // Flexible：rail 窄时状态文字省略号，防溢出
-                  Flexible(child: Text('fabric 节点在线', style: mono(10, color: AppColors.ok), maxLines: 1, overflow: TextOverflow.ellipsis)),
+                  Flexible(child: Text(state.demoMode ? '演示数据 · 基座未接入' : 'fabric 节点在线', style: mono(10, color: state.demoMode ? AppColors.dim : AppColors.ok), maxLines: 1, overflow: TextOverflow.ellipsis)),
                 ]),
               ]),
             ),
