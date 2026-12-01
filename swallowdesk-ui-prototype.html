@@ -1,0 +1,1180 @@
+<!DOCTYPE html>
+<!--
+  Swallowdesk UI 原型（PROTOTYPE，一次性探索代码，禁止直接用于生产）· v4
+  问题：Swallowdesk（基于 SwallowP2p/PeerFabric 基座的上层远程桌面与权限共享应用）主界面应该长什么样？
+  v4 结论（用户给出六页信息架构，v3 在此基础上重构）：
+    - 导航六页：首页 / 传输 / 设备 / 分组 / 统计 / 设置（数字键 1-6 切换）；
+    - 首页极简：仅保留"本机设备代码 + 连接其他设备"合并卡（新增固定口令设置入口）+ 最近连接列表，
+      移除 v3 设备缩略图网格；
+    - 传输页：聊天式，会话列表含单节点与分组（群聊），消息支持 文字/表情/语音/文件/剪贴板同步；
+    - 设备页双子 tab：我的设备（权限→设备 两级树，操作：添加/续期/回收）
+      与 连接设备（设备→权限 两级树，操作：使用）；
+    - 分组页双子 tab：我的分组（我创建，邀请/管理）与 连接分组（我加入，我共享的权限打标签，可退出）；
+    - 统计页双子 tab：我的统计（我开通出去的权限被谁用：次数/页数/流量/时长）
+      与 使用统计（我使用别人权限：按设备聚合明细）；
+    - 设置页卡片分节：通用（主题/语言）/ 启动 / 提醒 / 文件目录 / 快捷键 / 连接与发现。
+  假设：目标实现形态为 Flutter 原生渲染（基座红线：不使用 WebView 系结构），本 HTML 仅为视觉/交互探索载体。
+  数据全部为内存假数据，只读演示。基座语义映射（requirement.md v0.2）：口令准入（默认拒绝）/
+  双有效期（使用 TTL + 共享 TTL）/ 使用统计（谁·几次·详情）/ 虚拟云端分组 G / 局域网发现开关。
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Swallowdesk UI 原型（PROTOTYPE · v4）</title>
+<style>
+/* ========== 全局（亮色主题，延续 v3 ToDesk/向日葵 设计语言） ========== */
+* { margin:0; padding:0; box-sizing:border-box; }
+html,body { height:100%; }
+body { font-family:-apple-system,"SF Pro SC","PingFang SC","Microsoft YaHei",sans-serif; background:#eff1f5; color:#1c2430; overflow:hidden; font-size:14px; } /* 打磨：与 --bg 统一 */
+button { font-family:inherit; cursor:pointer; border:none; background:none; color:inherit; transition:background .12s,color .12s,border-color .12s,transform .12s,box-shadow .12s; }
+button:active { transform:translateY(1px); }
+/* 打磨：键盘焦点环（Tab 导航可达性，鼠标点击不显示） */
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+input,select { font-family:inherit; outline:none; transition:border-color .12s,background .12s,box-shadow .12s; }
+/* 打磨：滚动条细化收窄（6px + 更浅），弱化大列表滚动条的存在感 */
+::-webkit-scrollbar { width:6px; height:6px; }
+::-webkit-scrollbar-thumb { background:rgba(28,36,48,.13); border-radius:999px; }
+::-webkit-scrollbar-thumb:hover { background:rgba(28,36,48,.26); }
+svg.ic { width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; vertical-align:-3px; flex:none; }
+
+/* 原型横幅（全屏态隐藏） */
+.pd-banner { position:fixed; top:0; left:0; right:0; height:26px; z-index:900; display:flex; align-items:center; justify-content:center; gap:8px;
+  background:#2b3648; color:#c9d4e6; font-size:11px; letter-spacing:.4px; }
+.pd-banner b { color:#fff; }
+body.pd-hidebanner .pd-banner { display:none; }
+
+/* 应用容器 */
+.pd-app { position:fixed; inset:26px 0 0 0; }
+
+/* 轻提示（aria-live 由 JS 设置） */
+#pdToast { position:fixed; top:40px; left:50%; transform:translateX(-50%); z-index:990; background:#1f2937; color:#f2f5f9;
+  font-size:12px; border-radius:10px; padding:9px 16px; box-shadow:0 10px 30px rgba(31,41,55,.35); animation:tin .18s ease-out; }
+@keyframes tin { from { opacity:0; transform:translateX(-50%) translateY(-6px); } }
+
+/* ============================================================ 设计变量与骨架 */
+/* 打磨：底色降蓝更中性（层次：灰底 < 导航微灰 < 白卡），--faint 加深提对比度，阴影微强补卡片边界 */
+/* 变量定义在 :root：对话框 .dl-mask 挂在 body 下不在 .va 内，放 .va 上会因作用域取不到变量（输入框描边/主按钮蓝底失效） */
+:root { --bg:#eff1f5; --panel:#ffffff; --panel2:#f4f6f9; --hover:#f0f3f8;
+      --line:#e5e8ee; --line2:#d4dbe6;
+      --fg:#1c2430; --dim:#6b7686; --faint:#8c96a8;
+      --accent:#2f6bff; --accent-d:#2258e0; --accent-bg:rgba(47,107,255,.09);
+      --ok:#18a862; --ok-bg:rgba(24,168,98,.10);
+      --warn:#d98a1f; --warn-bg:rgba(217,138,31,.11);
+      --danger:#e04b4b; --danger-bg:rgba(224,75,75,.10);
+      --purple:#7d5bd6; --purple-bg:rgba(125,91,214,.10);
+      --shadow:0 1px 2px rgba(28,36,48,.06),0 5px 16px rgba(28,36,48,.06);
+      --shadow-h:0 2px 6px rgba(28,36,48,.07),0 12px 28px rgba(28,36,48,.10); }
+.va { background:var(--bg); color:var(--fg); display:flex; flex-direction:column; }
+
+/* 窗口标题栏 */
+.va-title { height:36px; flex:none; display:flex; align-items:center; gap:8px; padding:0 14px; background:#fafbfd; border-bottom:1px solid var(--line); user-select:none; } /* 打磨：与左导航同底色，一体感 */
+.va-dot { width:11px; height:11px; border-radius:999px; }
+.va-title .name { font-size:12px; font-weight:700; margin-left:4px; color:var(--fg); }
+.va-title .tag { font-size:10px; color:var(--dim); background:var(--panel2); border:1px solid var(--line); border-radius:5px; padding:1px 7px; }
+
+/* 主体：左侧导航 + 主区 */
+.va-body { flex:1; display:flex; min-height:0; }
+.va-rail { width:168px; flex:none; background:#fafbfd; border-right:1px solid var(--line); display:flex; flex-direction:column; padding:12px 10px; gap:4px; } /* 打磨：微灰底，与白色会话列表/卡片拉开层次 */
+.va-rail button { display:flex; align-items:center; gap:10px; width:100%; height:40px; border-radius:10px; padding:0 12px; color:var(--dim); font-size:13px; font-weight:500; }
+.va-rail button svg.ic { width:17px; height:17px; }
+.va-rail button:hover { background:var(--hover); color:var(--fg); }
+.va-rail button.on { background:var(--accent-bg); color:var(--accent); font-weight:600; }
+.va-rail .spring { flex:1; }
+.va-rail .me { margin-bottom:10px; padding:10px 12px; background:var(--panel2); border-radius:12px; display:flex; align-items:center; gap:10px; }
+.va-rail .me .av { width:34px; height:34px; border-radius:999px; background:linear-gradient(135deg,#2f6bff,#5a8dff); color:#fff; display:flex; align-items:center; justify-content:center; font-weight:700; font-size:14px; flex:none; }
+.va-rail .me .nm { font-size:12px; font-weight:700; line-height:1.3; }
+.va-rail .me .st { font-size:10px; color:var(--ok); display:flex; align-items:center; gap:4px; }
+.va-rail .me .st::before { content:""; width:6px; height:6px; border-radius:999px; background:var(--ok); display:block; }
+.va-main { flex:1; padding:0; overflow:auto; min-width:0; } /* 右侧主内容区默认无内边距（v4.1 用户要求） */
+/* v4.1 贴边内容区 · 卡片自适：页头带自带留白；卡片类区块自带左右边距；聊天等满宽工作区真正贴边 */
+.va-main > .va-h { padding:16px 20px 0; margin-bottom:2px; }
+.va-main > .va-sub { padding:0 20px; margin-bottom:14px; }
+.va-main > .hg { margin:16px 20px; }
+.va-main > .va-sect, .va-main > .rc-list, .va-main > .tree, .va-main > .gcard, .va-main > .va-card, .va-main > .va-kpis, .va-main > .ptabs { margin-left:20px; margin-right:20px; }
+.va-main > .va-btn { margin-left:20px; }
+.va-main > .hp-note { margin:6px 24px 0; }
+
+/* 通用排版 */
+.va-h { font-size:18px; font-weight:700; margin-bottom:4px; }
+.va-sub { font-size:12px; color:var(--dim); margin-bottom:16px; }
+.va-sect { display:flex; align-items:center; gap:8px; margin:20px 0 12px; }
+.va-sect:first-of-type { margin-top:0; }
+.va-sect .st { font-size:13px; font-weight:700; }
+.va-sect .sn2 { font-size:11px; color:var(--faint); }
+.va-sect .spring { flex:1; }
+.va-sect .ln { flex:1; height:1px; background:var(--line); }
+
+/* ---------- 首页合并卡（v3 保留）+ 固定口令 + 最近连接 ---------- */
+.hg { margin-bottom:16px; }
+.hcard { background:#fff; border-radius:16px; box-shadow:var(--shadow); padding:18px 20px; }
+.hcard.split { display:grid; grid-template-columns:1.12fr 1fr; gap:0; padding:0; overflow:hidden; }
+.hpane { padding:18px 22px 16px; min-width:0; }
+.hpane + .hpane { border-left:1px solid var(--line); }
+.hcard .hc-h { display:flex; align-items:center; gap:8px; font-size:13px; font-weight:700; color:var(--dim); letter-spacing:.3px; margin-bottom:14px; }
+.hcard .hc-h svg.ic { color:var(--accent); width:17px; height:17px; }
+@media (max-width: 900px) { .hcard.split { grid-template-columns:1fr; } .hpane + .hpane { border-left:none; border-top:1px solid var(--line); } }
+.hsid { font-family:ui-monospace,Menlo,monospace; font-size:27px; font-weight:700; letter-spacing:2.5px; color:var(--fg); line-height:1.15; }
+.hsid .seg { color:var(--accent); }
+.hpwd { display:flex; align-items:center; gap:10px; margin-top:12px; flex-wrap:wrap; }
+.hpwd .pw { font-family:ui-monospace,Menlo,monospace; font-size:16px; font-weight:600; color:var(--accent); background:var(--accent-bg); border-radius:9px; padding:6px 14px; letter-spacing:1.5px; }
+.hp-btn { display:inline-flex; align-items:center; gap:5px; font-size:12px; color:var(--dim); border:1px solid var(--line2); border-radius:9px; padding:7px 12px; background:#fff; }
+.hp-btn:hover { color:var(--accent); border-color:var(--accent); background:var(--accent-bg); }
+.hp-note { font-size:11px; color:var(--faint); margin-top:12px; line-height:1.6; }
+/* 固定口令行：pill 展示状态 + 设置/清除 */
+.hfixed { display:flex; align-items:center; gap:10px; margin-top:10px; padding-top:12px; border-top:1px dashed var(--line); }
+.hfixed .t { font-size:12px; color:var(--dim); font-weight:600; }
+.hfixed .pw2 { font-family:ui-monospace,Menlo,monospace; font-size:12px; font-weight:600; color:var(--fg); background:var(--panel2); border:1px solid var(--line); border-radius:7px; padding:4px 10px; letter-spacing:1px; }
+.hfixed .d { font-size:11px; color:var(--faint); flex:1; }
+/* 开关（button 实现，键盘可达） */
+.va-switch { position:relative; width:38px; height:21px; border-radius:999px; background:#c8d2df; flex:none; transition:background .15s; cursor:pointer; padding:0; }
+.va-switch.on { background:var(--accent); }
+.va-switch::after { content:""; position:absolute; top:2px; left:2px; width:17px; height:17px; border-radius:999px; background:#fff; transition:left .15s; box-shadow:0 1px 3px rgba(0,0,0,.2); }
+.va-switch.on::after { left:19px; }
+.va-switch:hover { background:#b4c0d0; }
+.va-switch.on:hover { background:var(--accent-d); }
+/* 连接他机卡 */
+.cn-in { width:100%; background:var(--panel2); border:1.5px solid var(--line2); border-radius:12px; padding:12px 14px; color:var(--fg); font-size:16px; font-family:ui-monospace,Menlo,monospace; letter-spacing:1.5px; }
+.cn-in::placeholder { color:var(--faint); font-size:14px; letter-spacing:0; font-family:inherit; }
+.cn-in:focus { border-color:var(--accent); background:#fff; box-shadow:0 0 0 3px var(--accent-bg); }
+.cn-lbl { font-size:11px; color:var(--faint); margin:12px 0 6px; }
+.cn-go { width:100%; margin-top:14px; background:var(--accent); color:#fff; font-size:15px; font-weight:700; border-radius:12px; padding:12px 0; box-shadow:0 4px 14px rgba(47,107,255,.30); display:flex; align-items:center; justify-content:center; gap:8px; }
+.cn-go:hover { background:var(--accent-d); }
+.cn-go:disabled { opacity:.65; cursor:default; transform:none; }
+/* 最近连接列表 */
+.rc-list { background:#fff; border-radius:16px; box-shadow:var(--shadow); padding:6px 8px; }
+.rc-row { display:flex; align-items:center; gap:12px; padding:11px 12px; border-radius:12px; width:100%; text-align:left; }
+.rc-row:hover { background:var(--hover); }
+.rc-row .av { width:36px; height:36px; border-radius:999px; color:#fff; display:flex; align-items:center; justify-content:center; font-weight:700; font-size:13px; flex:none; }
+.rc-row .mid3 { flex:1; min-width:0; }
+.rc-row .nm3 { font-size:13px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.rc-row .mt { font-size:11px; color:var(--faint); margin-top:2px; font-family:ui-monospace,Menlo,monospace; font-variant-numeric:tabular-nums; } /* 打磨：时间数字等宽对齐 */
+
+/* ---------- 通用控件 ---------- */
+.va-btn { border-radius:10px; padding:9px 16px; font-size:13px; font-weight:600; display:inline-flex; align-items:center; gap:6px; }
+.va-btn.primary { background:var(--accent); color:#fff; box-shadow:0 2px 8px rgba(47,107,255,.25); }
+.va-btn.primary:hover { background:var(--accent-d); }
+.va-btn.ghost { border:1px solid var(--line2); color:var(--dim); background:#fff; }
+.va-btn.ghost:hover { color:var(--accent); border-color:var(--accent); background:var(--accent-bg); }
+.va-btn.danger { background:var(--danger); color:#fff; }
+.va-btn.danger:hover { background:#c73e3e; }
+.va-badge { font-size:10px; border-radius:6px; padding:2px 8px; flex:none; font-weight:500; }
+.va-badge.ok { color:var(--ok); background:var(--ok-bg); }
+.va-badge.offb { color:var(--dim); background:rgba(107,118,134,.12); }
+.va-badge.relay { color:var(--warn); background:var(--warn-bg); }
+.va-badge.purple { color:var(--purple); background:var(--purple-bg); }
+.va-act { font-size:12px; color:var(--dim); border:1px solid var(--line2); border-radius:8px; padding:5px 11px; display:inline-flex; gap:5px; align-items:center; background:#fff; }
+.va-act:hover { color:var(--fg); border-color:var(--line2); background:var(--hover); }
+.va-act.blue { color:var(--accent); border-color:rgba(47,107,255,.35); }
+.va-act.blue:hover { background:var(--accent-bg); }
+.va-act.danger { color:var(--danger); border-color:rgba(224,75,75,.35); }
+.va-act.danger:hover { background:var(--danger-bg); }
+
+/* 双子页 tab（设备/分组/统计 三页共用） */
+.ptabs { display:flex; gap:6px; background:#fff; border-radius:11px; padding:4px; box-shadow:var(--shadow); width:max-content; margin-bottom:14px; }
+.ptabs button { font-size:12px; color:var(--dim); border-radius:8px; padding:6px 14px; font-weight:500; }
+.ptabs button:hover { color:var(--fg); }
+.ptabs button.on { background:var(--accent-bg); color:var(--accent); font-weight:700; }
+
+/* ---------- 树形（设备页两级：权限→设备 / 设备→权限） ---------- */
+.tree { background:#fff; border-radius:14px; box-shadow:var(--shadow); padding:6px 10px; margin-bottom:14px; }
+.trow { display:flex; align-items:center; gap:9px; padding:9px 10px; border-radius:10px; }
+.trow:hover { background:var(--hover); }
+.trow.lvl1 { background:var(--panel2); border-radius:10px; margin-top:6px; }
+.trow.lvl1:hover { background:var(--hover); }
+.trow.lvl1:first-child { margin-top:2px; }
+.trow .tw { width:18px; height:18px; flex:none; display:flex; align-items:center; justify-content:center; color:var(--faint); transition:transform .15s; }
+.trow .tw.exp { transform:rotate(90deg); }
+.trow .ti { width:32px; height:32px; border-radius:9px; display:flex; align-items:center; justify-content:center; flex:none; }
+.trow .ti svg.ic { width:17px; height:17px; }
+.trow.lvl1 .ti { width:36px; height:36px; }
+.trow .tm { flex:1; min-width:0; }
+.trow .tn { font-size:13px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.trow.lvl1 .tn { font-size:13.5px; font-weight:700; }
+.trow .td2 { font-size:11px; color:var(--faint); margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.trow .td2 code { font-family:ui-monospace,Menlo,monospace; font-size:10px; background:#fff; border:1px solid var(--line); border-radius:4px; padding:0 5px; }
+.trow.lvl1 .td2 code { background:#fff; }
+.trow .sub { display:flex; align-items:center; gap:6px; flex:none; font-size:11px; color:var(--dim); }
+.trow .cnt { text-align:right; flex:none; width:58px; margin-left:6px; }
+.trow .cnt .v { font-size:15px; font-weight:700; font-variant-numeric:tabular-nums; }
+.trow .cnt .k { font-size:9px; color:var(--faint); }
+.trow .ops { display:flex; gap:6px; flex:none; margin-left:8px; }
+/* 子行缩进 */
+.tsub { padding-left:44px; }
+/* 双 TTL pill（v3 保留） */
+.va-ttls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.va-pill { display:inline-flex; align-items:center; gap:5px; font-size:11px; border-radius:7px; padding:3px 9px; background:var(--panel2); border:1px solid var(--line); color:var(--dim); }
+.va-pill b { color:var(--fg); font-weight:600; }
+.va-pill.w b { color:var(--warn); }
+.va-mini { width:64px; height:4px; border-radius:999px; background:rgba(28,36,48,.10); overflow:hidden; flex:none; }
+.va-mini i { display:block; height:100%; border-radius:999px; background:var(--accent); }
+.va-mini.w i { background:var(--warn); }
+
+/* ---------- 分组卡片 ---------- */
+.gcard { background:#fff; border-radius:14px; box-shadow:var(--shadow); padding:16px 18px; margin-bottom:14px; }
+.gcard .ch { display:flex; align-items:center; gap:8px; font-weight:700; font-size:13px; margin-bottom:12px; flex-wrap:wrap; }
+.gcard .gid { font-size:10px; color:var(--faint); font-family:ui-monospace,Menlo,monospace; }
+.gcard .gsec { font-size:11px; color:var(--faint); margin:10px 0 6px; }
+.chips { display:flex; gap:6px; flex-wrap:wrap; }
+.chip { display:inline-flex; align-items:center; gap:6px; font-size:11px; color:var(--dim); background:var(--panel2); border:1px solid var(--line); border-radius:999px; padding:4px 10px; }
+.chip .d { width:6px; height:6px; border-radius:999px; background:var(--ok); }
+.chip .d.off { background:#b9c2cf; }
+.chip.me { color:var(--accent); background:var(--accent-bg); border-color:rgba(47,107,255,.30); font-weight:600; }
+
+/* ---------- 卡片/表格/KPI/条形（v3 保留） ---------- */
+.va-card { background:#fff; border-radius:14px; box-shadow:var(--shadow); padding:16px 18px; margin-bottom:14px; }
+.va-card .ch { display:flex; align-items:center; gap:8px; font-weight:700; font-size:13px; margin-bottom:12px; }
+.va-tbl { width:100%; border-collapse:collapse; font-size:12px; }
+.va-tbl th { text-align:left; color:var(--faint); font-weight:500; font-size:11px; padding:8px 10px; border-bottom:1px solid var(--line); }
+.va-tbl td { padding:9px 10px; border-bottom:1px solid var(--line); vertical-align:middle; }
+.va-tbl tr:last-child td { border-bottom:none; }
+.va-tbl tr:hover td { background:var(--hover); }
+.va-tbl .bar { min-width:120px; }
+.va-tbl .bar .bi { height:5px; border-radius:999px; background:rgba(28,36,48,.10); overflow:hidden; }
+.va-tbl .bar .bi i { display:block; height:100%; border-radius:999px; background:linear-gradient(90deg,var(--accent),rgba(47,107,255,.55)); }
+.va-kpis { display:flex; gap:14px; margin-bottom:16px; }
+.va-kpi { flex:1; background:#fff; border-radius:14px; box-shadow:var(--shadow); padding:16px 18px; }
+.va-kpi .v { font-size:24px; font-weight:700; font-variant-numeric:tabular-nums; }
+.va-kpi .k { font-size:11px; color:var(--dim); margin-top:3px; }
+
+/* ---------- 设置页行 ---------- */
+.va-set-row { display:flex; align-items:center; gap:12px; padding:13px 0; border-bottom:1px solid var(--line); }
+.va-set-row:last-child { border-bottom:none; }
+.va-set-row .t { font-size:13px; font-weight:600; width:200px; flex:none; }
+.va-set-row .d { font-size:11px; color:var(--dim); flex:1; line-height:1.5; }
+.va-set-row .d code { font-family:ui-monospace,Menlo,monospace; color:var(--dim); font-size:10px; background:var(--panel2); padding:1px 5px; border-radius:4px; }
+/* 分段选择（主题） */
+.seg { display:inline-flex; background:var(--panel2); border:1px solid var(--line); border-radius:9px; padding:3px; gap:2px; flex:none; }
+.seg button { font-size:11px; color:var(--dim); border-radius:7px; padding:5px 12px; }
+.seg button.on { background:#fff; color:var(--accent); font-weight:600; box-shadow:0 1px 3px rgba(28,36,48,.10); }
+
+/* ---------- 传输页 · 聊天窗口形态（v3 保留 + 表情/语音扩展） ---------- */
+/* ---------- 传输页：微信式满高三栏工作台布局（导航 | 会话列表 | 聊天区 铺满贴边，无页面标题） ---------- */
+.chat-wrap { display:flex; height:calc(100vh - 62px); min-height:380px; } /* 满高：banner26 + 窗口标题栏36 → 62，无外层留白无间隙 */
+/* 左栏会话列表：顶部搜索 + 方形头像 + 名称/时间 两行（微信式），右侧分割线代替卡片间隙 */
+.chat-side { width:248px; flex:none; background:#fff; border-right:1px solid var(--line); display:flex; flex-direction:column; overflow:hidden; }
+.chat-search { flex:none; margin:10px 10px 6px; display:flex; align-items:center; gap:7px; background:var(--panel2); border-radius:8px; padding:7px 10px; color:var(--faint); font-size:12px; transition:background .12s,box-shadow .12s; }
+.chat-search:focus-within { background:#fff; box-shadow:inset 0 0 0 1.5px var(--accent); } /* 打磨：微信式聚焦变白+蓝描边 */
+.chat-search svg.ic { width:13px; height:13px; }
+.chat-search input { flex:1; min-width:0; border:none; background:none; color:var(--fg); font-size:12px; }
+.chat-search input::placeholder { color:var(--faint); }
+.chat-list { flex:1; overflow:auto; padding:0 6px 8px; }
+.chat-pe { display:flex; gap:10px; padding:10px 9px; border-radius:10px; cursor:pointer; align-items:center; width:100%; text-align:left; transition:background .12s; }
+.chat-pe:hover { background:var(--hover); }
+.chat-pe.on { background:#e4e7ec; } /* 微信式灰色选中态（非主题蓝） */
+.chat-pe .av { width:36px; height:36px; border-radius:8px; color:#fff; display:flex; align-items:center; justify-content:center; font-size:13px; font-weight:700; flex:none; }
+.chat-pe .mid2 { flex:1; min-width:0; display:block; }
+.chat-pe .top { display:flex; align-items:baseline; gap:6px; }
+.chat-pe .nm2 { font-size:13px; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; flex:1; min-width:0; }
+.chat-pe .tm2 { font-size:10px; color:var(--faint); flex:none; font-variant-numeric:tabular-nums; }
+.chat-pe .pv { font-size:11px; color:var(--faint); margin-top:2px; display:flex; align-items:center; gap:5px; min-width:0; }
+.chat-pe .pvt { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.chat-pe .dot2 { width:7px; height:7px; border-radius:999px; background:var(--ok); flex:none; }
+.chat-pe .dot2.off { background:#b9c2cf; }
+/* 右栏聊天区：无圆角贴边，内部 头部/消息流/输入区 三段 */
+.chat-main { position:relative; flex:1; min-width:0; background:#fff; display:flex; flex-direction:column; overflow:hidden; }
+.chat-hd { flex:none; display:flex; align-items:center; gap:9px; padding:12px 16px; border-bottom:1px solid var(--line); }
+.chat-hd .nm2 { font-size:13px; font-weight:700; }
+.chat-hd .sid2 { font-size:10px; color:var(--faint); font-family:ui-monospace,Menlo,monospace; }
+.chat-flow { flex:1; overflow:auto; padding:16px 18px; background:#f7f9fc; overscroll-behavior:contain; }
+.chat-sys { text-align:center; font-size:10px; color:var(--faint); margin:8px 0; }
+.chat-sys::before,.chat-sys::after { content:"· "; letter-spacing:2px; }
+.row { display:flex; margin-bottom:12px; align-items:flex-end; gap:8px; }
+.row.out { justify-content:flex-end; }
+.row .who { font-size:10px; color:var(--faint); flex:none; }
+.bub { max-width:72%; border-radius:14px; padding:9px 12px; font-size:12px; line-height:1.6; box-shadow:var(--shadow); word-break:break-all; }
+.row.in .bub { background:#fff; color:var(--fg); }
+.row.out .bub { background:var(--accent); color:#fff; }
+.bub .ktag { display:inline-flex; align-items:center; gap:4px; font-size:9px; border-radius:5px; padding:1px 6px; margin-bottom:4px; }
+.row.in .bub .ktag { color:var(--dim); background:var(--panel2); }
+.row.out .bub .ktag { color:rgba(255,255,255,.85); background:rgba(255,255,255,.18); }
+.bub .emo { font-size:22px; line-height:1.3; }
+.fmeta { display:flex; align-items:center; gap:7px; font-size:11px; font-weight:600; }
+.fmeta svg.ic { width:18px; height:18px; }
+.fsize { font-size:10px; opacity:.75; font-weight:400; }
+.fbar { height:4px; border-radius:999px; margin-top:7px; overflow:hidden; background:rgba(28,36,48,.10); }
+.row.out .fbar { background:rgba(255,255,255,.30); }
+.fbar i { display:block; height:100%; border-radius:999px; background:var(--accent); }
+.row.out .fbar i { background:#fff; }
+.fst { font-size:10px; margin-top:4px; opacity:.8; }
+/* 语音气泡：播放按钮 + 时长 + 波形条 */
+.vmeta { display:flex; align-items:center; gap:9px; min-width:150px; }
+.vplay { width:26px; height:26px; border-radius:999px; background:rgba(255,255,255,.22); display:flex; align-items:center; justify-content:center; flex:none; }
+.row.in .vplay { background:var(--accent-bg); color:var(--accent); }
+.vplay svg.ic { width:12px; height:12px; }
+.vsec { font-size:11px; font-weight:600; font-variant-numeric:tabular-nums; flex:none; }
+.vwave { display:flex; align-items:center; gap:2px; height:18px; }
+.vwave i { width:2.5px; border-radius:2px; background:rgba(255,255,255,.75); }
+.row.in .vwave i { background:rgba(47,107,255,.55); }
+/* 输入区（微信布局）：工具图标行 + 无边框输入域 + 右下角发送按钮 */
+.chat-inputbox { flex:none; border-top:1px solid var(--line); background:#fff; padding:7px 14px 10px; }
+.chat-tools { display:flex; gap:2px; margin-bottom:4px; }
+.chat-tools button { width:30px; height:30px; border-radius:7px; color:var(--dim); display:flex; align-items:center; justify-content:center; }
+.chat-tools button:hover { background:var(--hover); color:var(--fg); }
+.chat-tools button.on { color:var(--accent); background:var(--accent-bg); }
+.chat-tools button:disabled { opacity:.45; cursor:not-allowed; }
+.chat-tools svg.ic { width:17px; height:17px; }
+.chat-in { display:block; width:100%; min-height:42px; max-height:120px; border:none; background:none; resize:none; padding:2px 2px 4px; color:var(--fg); font-size:13px; line-height:1.55; outline:none; }
+.chat-in:disabled { color:var(--faint); }
+.send-row { display:flex; align-items:center; justify-content:flex-end; gap:12px; }
+.send-hint { font-size:10px; color:var(--faint); margin-right:auto; }
+.chat-sendbtn { background:var(--accent); color:#fff; border-radius:8px; padding:7px 24px; font-size:12.5px; font-weight:600; }
+.chat-sendbtn:hover { background:var(--accent-d); }
+.chat-sendbtn:disabled { opacity:.45; cursor:not-allowed; }
+/* 表情面板：弹在输入区上方（输入区高约 122px） */
+.emo-pane { position:absolute; bottom:132px; left:14px; z-index:30; background:#fff; border:1px solid var(--line); border-radius:14px; box-shadow:var(--shadow-h); padding:10px 12px; display:grid; grid-template-columns:repeat(8,1fr); gap:4px; }
+.emo-pane button { font-size:19px; border-radius:8px; padding:4px; line-height:1.3; }
+.emo-pane button:hover { background:var(--accent-bg); }
+
+/* ---------- 对话框（连接 / 开放权限 / 固定口令 共用，亮色） ---------- */
+.dl-mask { position:fixed; inset:0; z-index:850; display:none; align-items:center; justify-content:center; background:rgba(23,32,46,.45); backdrop-filter:blur(2px); overscroll-behavior:contain; }
+.dl-mask.active { display:flex; animation:fin .15s ease-out; }
+@keyframes fin { from { opacity:0; } }
+.dl { width:470px; background:#fff; border-radius:18px; padding:22px 24px; color:var(--fg); box-shadow:0 24px 70px rgba(23,32,46,.30); animation:dlin .18s ease-out; max-height:calc(100vh - 60px); overflow:auto; }
+@keyframes dlin { from { opacity:0; transform:translateY(8px) scale(.98); } }
+.dl h3 { font-size:17px; margin-bottom:4px; }
+.dl .ds { font-size:11px; color:var(--dim); margin-bottom:16px; line-height:1.6; }
+.dl .fr { margin-bottom:12px; }
+.dl label { display:block; font-size:11px; color:var(--dim); margin-bottom:5px; }
+.dl input,.dl select { width:100%; background:var(--panel2); border:1.5px solid var(--line2); border-radius:10px; padding:9px 12px; color:var(--fg); font-size:13px; }
+.dl input:focus,.dl select:focus { border-color:var(--accent); background:#fff; box-shadow:0 0 0 3px var(--accent-bg); } /* 打磨：聚焦光环与首页输入框一致 */
+.dl .deny { font-size:10px; color:var(--warn); background:var(--warn-bg); border:1px solid rgba(217,138,31,.30); border-radius:9px; padding:7px 10px; line-height:1.6; margin-bottom:14px; }
+.dl .kind { display:flex; gap:6px; margin-bottom:14px; }
+.dl .kind button { flex:1; font-size:12px; border:1.5px solid var(--line2); border-radius:10px; padding:9px 0; color:var(--dim); display:flex; align-items:center; justify-content:center; gap:5px; }
+.dl .kind button.on { color:var(--accent); border-color:var(--accent); background:var(--accent-bg); font-weight:600; }
+.dl .acts { display:flex; justify-content:flex-end; gap:8px; }
+.dl .acts button { font-size:13px; border-radius:10px; padding:9px 18px; }
+.dl .acts .cancel { color:var(--dim); border:1px solid var(--line2); }
+.dl .acts .cancel:hover { color:var(--fg); background:var(--hover); }
+.dl .acts .ok { background:var(--accent); color:#fff; font-weight:600; }
+.dl .acts .ok:hover { background:var(--accent-d); }
+.dl .acts .ok:disabled { opacity:.65; cursor:default; }
+
+/* ============================================================ 会话窗口：暗色玻璃悬浮胶囊工具栏（v3 保留） */
+.sn { position:fixed; inset:0; z-index:800; display:none; flex-direction:column; background:#0a0e14; }
+.sn.active { display:flex; }
+.sn-screen { flex:1; position:relative; overflow:hidden; background:linear-gradient(135deg,#28415e 0%,#3c6a8f 45%,#7aa5c4 100%); }
+.sn-tb { position:absolute; top:14px; left:50%; transform:translateX(-50%); z-index:20; display:flex; align-items:center; gap:6px;
+  background:rgba(16,22,32,.82); backdrop-filter:blur(10px); border:1px solid rgba(255,255,255,.10);
+  border-radius:999px; padding:7px 12px; box-shadow:0 10px 34px rgba(0,0,0,.45); max-width:calc(100vw - 24px); flex-wrap:wrap; justify-content:center; }
+.sn.full .sn-tb { opacity:.12; transition:opacity .25s; }
+.sn.full .sn-tb:hover { opacity:1; }
+.sn-peer { display:flex; align-items:center; gap:8px; padding:0 6px 0 2px; margin-right:2px; }
+.sn-peer .nm { font-size:12px; font-weight:700; color:#fff; white-space:nowrap; }
+.sn-peer .dot { width:7px; height:7px; border-radius:999px; background:#40c98a; flex:none; }
+.sn-chip { font-size:10px; color:#b7c6d9; background:rgba(255,255,255,.08); border-radius:999px; padding:3px 9px; font-family:ui-monospace,Menlo,monospace; white-space:nowrap; }
+.sn-tb .div { width:1px; height:18px; background:rgba(255,255,255,.14); margin:0 2px; }
+.sn-btn { font-size:11px; color:#c4cfdd; border-radius:999px; padding:6px 12px; display:inline-flex; gap:5px; align-items:center; white-space:nowrap; }
+.sn-btn:hover { color:#fff; background:rgba(255,255,255,.12); }
+.sn-btn.on { color:#8fb4ff; background:rgba(77,141,255,.22); }
+.sn-btn.danger { color:#ff9c9c; background:rgba(229,92,92,.18); }
+.sn-btn.danger:hover { background:rgba(229,92,92,.35); color:#fff; }
+.sn-sel { background:rgba(255,255,255,.08); border:none; border-radius:999px; color:#c4cfdd; font-size:11px; padding:6px 8px; }
+.sn-sel:hover { background:rgba(255,255,255,.14); }
+.sn-sel option { color:#1c2430; }
+/* 假远程画面元素 */
+.sn-menu { position:absolute; top:0; left:0; right:0; height:24px; background:rgba(10,14,20,.55); backdrop-filter:blur(6px); display:flex; align-items:center; gap:16px; padding:0 14px; font-size:10px; color:#dfe6ee; }
+.sn-win { position:absolute; background:rgba(245,248,252,.94); border-radius:10px; box-shadow:0 18px 50px rgba(0,0,0,.4); overflow:hidden; }
+.sn-win .wh { height:28px; background:#e7ebf1; display:flex; align-items:center; gap:5px; padding:0 10px; }
+.sn-win .wh i { width:10px; height:10px; border-radius:999px; display:block; }
+.sn-win .wb { padding:12px 14px; font-size:11px; color:#39414c; }
+.sn-dock { position:absolute; bottom:10px; left:50%; transform:translateX(-50%); display:flex; gap:8px; background:rgba(12,16,24,.5); backdrop-filter:blur(8px); border-radius:14px; padding:8px 12px; }
+.sn-dock i { width:30px; height:30px; border-radius:9px; display:block; transition:transform .15s; }
+.sn-dock i:hover { transform:translateY(-4px); }
+.sn-mark { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; pointer-events:none; }
+.sn-mark span { font-size:15px; letter-spacing:6px; color:rgba(255,255,255,.5); border:1.5px solid rgba(255,255,255,.4); border-radius:8px; padding:10px 26px; transform:rotate(-6deg); }
+/* 会话内传输队列侧板 */
+.sn-side { width:0; flex:none; background:#10151d; border-left:1px solid rgba(255,255,255,.08); overflow:hidden; transition:width .2s ease; display:flex; flex-direction:column; }
+.sn-side.open { width:320px; }
+.sn-sidehd { padding:12px 14px; font-size:12px; font-weight:700; color:#e9ebef; display:flex; align-items:center; gap:8px; border-bottom:1px solid rgba(255,255,255,.08); flex:none; }
+.sn-sidehd .x { margin-left:auto; color:#8a93a3; font-size:11px; }
+.sn-sidehd .x:hover { color:#fff; }
+.sn-qlist { flex:1; overflow:auto; padding:10px 12px; }
+.sn-qrow { background:rgba(255,255,255,.05); border:1px solid rgba(255,255,255,.09); border-radius:10px; padding:9px 11px; margin-bottom:8px; }
+.sn-qrow .qn { font-size:11px; color:#dfe4ec; display:flex; align-items:center; gap:6px; }
+.sn-qrow .qd { font-size:9px; color:#8a93a3; margin:2px 0 6px; }
+.sn-qrow .qb { height:4px; border-radius:999px; background:rgba(255,255,255,.10); overflow:hidden; }
+.sn-qrow .qb i { display:block; height:100%; border-radius:999px; background:#4d8dff; transition:width .3s; }
+.sn-qrow.done .qb i { background:#40c98a; }
+.sn-qempty { font-size:11px; color:#5c6472; text-align:center; padding:24px 0; }
+</style>
+</head>
+<body>
+
+<div class="pd-banner"><b>PROTOTYPE</b><span>Swallowdesk UI 原型 v4（六页信息架构 · 非生产代码）· 目标实现形态 Flutter 原生渲染（基座红线：不使用 WebView）· 演示假数据</span></div>
+
+<!-- ============ 主窗口 ============ -->
+<div class="pd-app va" id="appA"></div>
+
+<!-- ============ 会话窗口（悬浮胶囊工具栏 + 假远程画面 + 传输侧板） ============ -->
+<div class="sn" id="session">
+  <div class="sn-screen">
+    <div class="sn-menu"><b style="font-size:11px">Windows 11 Pro</b><span>文件</span><span>编辑</span><span>查看</span><span style="margin-left:auto">10:42 周一</span></div>
+    <div class="sn-tb" id="snTb">
+      <div class="sn-peer"><span class="dot"></span><span class="nm" id="snName">—</span></div>
+      <span class="sn-chip" id="snPlat">—</span>
+      <span class="div"></span>
+      <span class="sn-chip">延迟 23ms</span><span class="sn-chip">6.2 Mbps</span><span class="sn-chip" id="snRes">1920×1080 · 30fps</span><span class="sn-chip" id="snTime">04:12</span>
+      <span class="div"></span>
+      <button class="sn-btn" id="btnSide" data-act="toggleSide">文件传输</button>
+      <select class="sn-sel" id="snQuality" aria-label="画质">
+        <option value="自适应">画质 自适应</option><option value="高画质 8Mbps">画质 高 8Mbps</option>
+        <option value="均衡 5Mbps">画质 均衡 5Mbps</option><option value="低带宽 2Mbps">画质 低 2Mbps</option></select>
+      <button class="sn-btn" id="btnClip" data-act="toggleClip">剪贴板</button>
+      <button class="sn-btn" id="btnFull" data-act="toggleFull">全屏</button>
+      <button class="sn-btn danger" data-act="closeSession">断开</button>
+    </div>
+    <div class="sn-win" style="top:52px;left:60px;width:420px;height:200px">
+      <div class="wh"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i></div>
+      <div class="wb"><b>共享文件夹 — 设计稿</b><div style="color:#7a8494;margin-top:6px">12 个文件 · 上传中 design-v3.fig（68%）</div>
+        <div style="height:5px;background:#e2e6ea;border-radius:99px;margin-top:10px;overflow:hidden"><i style="display:block;height:100%;width:68%;background:#2f6bff"></i></div></div>
+    </div>
+    <div class="sn-win" style="top:120px;right:70px;width:360px;height:170px">
+      <div class="wh"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i></div>
+      <div class="wb"><b>终端 — ssh nas</b><pre style="font-family:ui-monospace,Menlo,monospace;font-size:10px;color:#4a5560;margin-top:8px">$ systemctl status fabric
+● fabric.service — active (running)
+  sessions: 2  peers: 3</pre></div>
+    </div>
+    <div class="sn-dock"><i style="background:#5b8def"></i><i style="background:#40c98a"></i><i style="background:#e2a23f"></i><i style="background:#a98cf2"></i><i style="background:#e55c5c"></i></div>
+    <div class="sn-mark"><span>模拟远程画面</span></div>
+  </div>
+  <aside class="sn-side" id="snSide">
+    <div class="sn-sidehd">传输队列<button class="x" data-act="toggleSide">收起 ×</button></div>
+    <div class="sn-qlist" id="snQueue"></div>
+  </aside>
+</div>
+
+<!-- ============ 连接对话框（AUTH 流程模拟，最近连接"连接"也用它） ============ -->
+<div class="dl-mask" id="dlgConnect">
+  <div class="dl">
+    <h3>发起连接</h3>
+    <div class="ds">口令认证（AUTH）→ Gate 白名单准入 → 建立加密子流。未登记的一切资源请求默认拒绝。</div>
+    <div class="fr"><label for="cnPeer">目标设备</label><select id="cnPeer"></select></div>
+    <div class="fr"><label for="cnPwd">对端口令</label><input id="cnPwd" type="password" placeholder="对方签发的口令（明文仅签发时可见）" autocomplete="off"></div>
+    <label style="font-size:11px;color:var(--dim);margin-bottom:6px;display:block">会话类型</label>
+    <div class="kind" id="cnKind">
+      <button data-k="screen" class="on" type="button">屏幕控制</button>
+      <button data-k="file" type="button">文件传输</button>
+      <button data-k="ssh" type="button">SSH 端口</button>
+    </div>
+    <div class="acts"><button class="cancel" type="button" onclick="closeDlg2()">取消</button>
+      <button class="ok" type="button" id="cnGo" onclick="doConnect()">连接</button></div>
+  </div>
+</div>
+
+<!-- ============ 开放权限对话框（设备页"添加权限"复用） ============ -->
+<div class="dl-mask" id="dlg">
+  <div class="dl">
+    <h3>开放权限</h3>
+    <div class="ds">经 Gate 白名单准入 · 默认拒绝：未登记的一切共享请求均被拒</div>
+    <div class="deny">双有效期口径：使用有效期限定"该对端可使用多久"（到点断开在建会话）；共享有效期限定"条目多久后自动回收"。不设置 = 不过期。</div>
+    <div class="fr"><label for="dlgPeer">授权对象（设备或分组）</label><select id="dlgPeer"></select></div>
+    <div class="fr"><label for="dlgProto">协议（proto）</label>
+      <select id="dlgProto">
+        <option value="屏幕共享|/peercap/cast/1.0.0">屏幕共享 /peercap/cast/1.0.0</option>
+        <option value="文件分享|/peercap/cast/1.0.0">文件分享 /peercap/cast/1.0.0</option>
+        <option value="SSH 端口|/peercap/tcp/1.0.0">SSH 端口 /peercap/tcp/1.0.0</option>
+        <option value="HTTP 网关|/peercap/httpapi/1.0.0">HTTP 网关 /peercap/httpapi/1.0.0</option>
+        <option value="打印|/peercap/print/1.0.0">打印 /peercap/print/1.0.0</option>
+        <option value="流量代理|/peercap/proxy/1.0.0">流量代理 /peercap/proxy/1.0.0</option>
+      </select></div>
+    <div class="fr"><label for="dlgTarget">资源目标 target（单星通配）</label><input id="dlgTarget" placeholder="如 127.0.0.1:22 或 本机屏幕" autocomplete="off"></div>
+    <div style="display:flex;gap:10px">
+      <div class="fr" style="flex:1"><label for="dlgUttl">使用有效期（限该对端）</label>
+        <select id="dlgUttl"><option>未设置（不过期）</option><option>30 分钟</option><option>2 小时</option><option>8 小时</option><option>24 小时</option></select></div>
+      <div class="fr" style="flex:1"><label for="dlgSttl">共享有效期（条目级）</label>
+        <select id="dlgSttl"><option>未设置（不过期）</option><option>24 小时</option><option>7 天</option><option>30 天</option></select></div>
+    </div>
+    <div class="acts"><button class="cancel" type="button" onclick="closeDlg()">取消</button><button class="ok" type="button" onclick="submitGrant()">确认开放</button></div>
+  </div>
+</div>
+
+<!-- ============ 固定口令对话框（首页本机代码栏入口） ============ -->
+<div class="dl-mask" id="dlgFixed">
+  <div class="dl">
+    <h3>设置固定口令</h3>
+    <div class="ds">固定口令长期有效、重启不变，适合常用设备反复连接；临时口令仍可继续使用，两者任一通过即放行（AUTH）。</div>
+    <div class="deny">明文仅本次展示 —— 确认后请立即复制保存（真实实现落盘 tokens.toml 哈希条目）。</div>
+    <div class="fr"><label for="fxName">备注名（可选）</label><input id="fxName" placeholder="如 家里笔记本" autocomplete="off"></div>
+    <div class="hpwd" style="margin-top:0"><span class="pw" id="fxPwd">—</span>
+      <button class="hp-btn" type="button" data-act="genFixed" aria-label="重新生成固定口令"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 10-2.3 5.6M20 12v5h-5"/></svg> 重新生成</button></div>
+    <div class="acts" style="margin-top:16px"><button class="cancel" type="button" onclick="closeDlgFixed()">取消</button>
+      <button class="ok" type="button" onclick="saveFixed()">确认启用</button></div>
+  </div>
+</div>
+
+<script>
+/* ================= 假数据（内存态，只读演示） ================= */
+const ME = { name:'我的工作站', shortId:'a1b2c3d4e5f60708', peerId:'12D3KooWSwallowFabricMainNodeX', platform:'macOS · Apple M 系列' };
+const PEERS = [
+  { shortId:'b2c3d4e5f6070910', name:'客厅-媒体机',   status:'online',  via:'LAN',   platform:'Windows 11', avc:'#5b8def' },
+  { shortId:'c3d4e5f607091011', name:'办公室-NAS',    status:'online',  via:'LAN',   platform:'Linux (Debian)', avc:'#40c98a' },
+  { shortId:'d4e5f60709101212', name:'云端-开发机',   status:'online',  via:'RELAY', platform:'Ubuntu 24.04', avc:'#e2a23f' },
+  { shortId:'f6a7b8c9d0e1f234', name:'设计部-打印机站', status:'online', via:'GROUP', platform:'Windows 10', avc:'#a98cf2' },
+  { shortId:'e5f6a7b8c9d0e1f2', name:'父母-笔记本',   status:'offline', via:null,    platform:'Windows 10', avc:'#e55c5c' },
+];
+const RECENT = [ /* 首页"最近连接"（时间标注） */
+  { id:'b2c3d4e5f6070910', t:'今天 10:42' }, { id:'d4e5f60709101212', t:'昨天 22:30' }, { id:'c3d4e5f607091011', t:'昨天 18:05' } ];
+const GROUPS = [ /* 分组：isOwner=我创建（我的分组）；perms=组内权限池；minePerms=我共享进组的权限（连接分组中打"我共享的"标签） */
+  { id:'f6a7b8c9d0e1f234', name:'设计部-共享间', isOwner:true, members:['我的工作站','设计部-打印机站','市场部-展示机'],
+    perms:[{ proto:'文件分享', from:'我的工作站' },{ proto:'屏幕共享', from:'我的工作站' },{ proto:'打印', from:'设计部-打印机站' },{ proto:'HTTP 网关', from:'市场部-展示机' }],
+    minePerms:['文件分享','屏幕共享'] },
+  { id:'9a8b7c6d5e4f3210', name:'家庭-设备间', isOwner:false, members:['我的工作站','客厅-媒体机'],
+    perms:[{ proto:'屏幕共享', from:'客厅-媒体机' },{ proto:'流量代理', from:'客厅-媒体机' }],
+    minePerms:[] },
+];
+/* 我的设备（源端）：一级=我开通的权限，二级=被哪些设备连接（双 TTL + 被用次数） */
+let MY_SHARES = [
+  { proto:'屏幕共享', protoName:'/peercap/cast/1.0.0', target:'本机屏幕', sttl:'7 天 · 剩 4 天', spct:57,
+    children:[ { peer:'客厅-媒体机', pid:'b2c3d4e5f6070910', uttl:'剩 38 分', pct:68, used:5 },
+               { peer:'设计部-打印机站', pid:'f6a7b8c9d0e1f234', uttl:'剩 1h20m', pct:22, used:2 } ] },
+  { proto:'SSH 端口', protoName:'/peercap/tcp/1.0.0', target:'127.0.0.1:22', sttl:'不过期', spct:0,
+    children:[ { peer:'云端-开发机', pid:'d4e5f60709101212', uttl:'未设置', pct:0, used:12 },
+               { peer:'办公室-NAS', pid:'c3d4e5f607091011', uttl:'未设置', pct:0, used:4 },
+               { peer:'父母-笔记本', pid:'e5f6a7b8c9d0e1f2', uttl:'未设置', pct:0, used:0 } ] },
+  { proto:'文件分享', protoName:'/peercap/cast/1.0.0', target:'设计部-共享间（分组共享）', sttl:'30 天 · 剩 21 天', spct:70,
+    children:[ { peer:'分组 · 设计部-共享间 · 3 成员', pid:null, uttl:'未设置', pct:0, used:27 } ] },
+];
+/* 连接设备（消费端）：一级=我连接的设备，二级=该设备授权我使用的权限 */
+let MY_GRANTS = [
+  { peer:'客厅-媒体机', pid:'b2c3d4e5f6070910', status:'online', children:[
+    { proto:'屏幕共享', uttl:'剩 1h20m', pct:67, used:2, last:'周一 20:15' },
+    { proto:'流量代理', uttl:'不过期', pct:0, used:8, last:'昨天 21:02' },
+    { proto:'打印', uttl:'剩 47 分钟', pct:39, used:1, last:'今天 08:30' } ] },
+  { peer:'设计部-打印机站', pid:'f6a7b8c9d0e1f234', status:'online', children:[
+    { proto:'屏幕共享', uttl:'剩 2h05m', pct:31, used:1, last:'周四 14:20' },
+    { proto:'远程控制', uttl:'剩 47 分钟', pct:39, used:3, last:'今天 09:12' },
+    { proto:'传输同步', uttl:'不过期', pct:0, used:14, last:'今天 10:01' } ] },
+  { peer:'云端-开发机', pid:'d4e5f60709101212', status:'online', children:[
+    { proto:'SSH 端口', uttl:'不过期', pct:0, used:12, last:'昨天 22:30' },
+    { proto:'HTTP 网关', uttl:'不过期', pct:0, used:1, last:'昨天 18:40' } ] },
+];
+/* 统计：OUT_STATS=我的统计（我开通出去的权限被谁使用）；USE_STATS=使用统计（我使用别人的权限） */
+const OUT_STATS = [
+  { proto:'打印',   metric:'12 页 · 4.6 MB',  users:[ ['设计部-打印机站',9,'今天 09:12'], ['客厅-媒体机',3,'昨天 16:40'] ] },
+  { proto:'流量代理', metric:'7.8 GB',          users:[ ['客厅-媒体机',18,'昨天 21:02'], ['父母-笔记本',2,'周日 11:20'] ] },
+  { proto:'屏幕共享', metric:'1.2 GB · 23 分钟', users:[ ['客厅-媒体机',5,'进行中'], ['设计部-打印机站',2,'周四 14:20'] ] },
+  { proto:'SSH 端口', metric:'46 MB · 8 次',    users:[ ['云端-开发机',12,'昨天 22:30'], ['办公室-NAS',4,'周二 09:30'] ] },
+];
+const USE_STATS = [
+  { peer:'客厅-媒体机', rows:[ { proto:'屏幕共享', n:2, files:'—', last:'周一 20:15' }, { proto:'流量代理', n:8, files:'— · 2.1 GB', last:'昨天 21:02' }, { proto:'打印', n:1, files:'3 页', last:'今天 08:30' } ] },
+  { peer:'设计部-打印机站', rows:[ { proto:'远程控制', n:3, files:'—', last:'今天 09:12' }, { proto:'传输同步', n:14, files:'9 个文件 · 236 MB', last:'今天 10:01' }, { proto:'屏幕共享', n:1, files:'—', last:'周四 14:20' } ] },
+  { peer:'云端-开发机', rows:[ { proto:'SSH 端口', n:12, files:'—', last:'昨天 22:30' }, { proto:'HTTP 网关', n:1, files:'—', last:'昨天 18:40' } ] },
+];
+const KPI_OUT = { opened:4, activePeers:5, times:59, bytes:'9.1 GB' };
+const KPI_USE = { peers:3, times:42, files:'9 个', bytes:'238 MB' };
+/* 聊天式传输页数据：key = 设备 shortId 或 'g:'+组id；k: sys/file/clip/voice/emo/text；dir: out/in */
+const FILE_POOL = [ ['需求评审纪要.pdf','3.2 MB'], ['海报-终稿.psd','122 MB'], ['B-roll-04.mp4','310 MB'], ['素材包.zip','96 MB'] ];
+let fileSeq = 0;
+/* 表情池（传输页表情面板） */
+const EMOS = ['😀','😂','🤝','👍','🎉','🔥','✅','❤️','🙏','😮','😢','🤔','🚀','💡','📦','⏰','🙏','🙌','😎','🥳','💪','👏','☕️','🌲'];
+/* 语音波形假数据生成（12-16 根条） */
+const genWave = () => Array.from({length:14}, () => (0.25 + Math.random()*0.75).toFixed(2));
+const CHAT_MSGS = {
+  'b2c3d4e5f6070910': [
+    { k:'sys', tx:'加密子流已建立 · 剪贴板同步已开启' },
+    { k:'file', dir:'in', name:'4K-片头.mp4', size:'2.1 GB', pct:100, done:true, t:'10:21' },
+    { k:'emo', dir:'in', emo:'👍', t:'10:30' },
+    { k:'clip', dir:'out', tx:'会议纪要见附件第 3 页，重点看 Q4 排期', t:'10:35' },
+    { k:'file', dir:'out', name:'design-v3.fig', size:'48 MB', pct:68, done:false, t:'10:42' },
+  ],
+  'g:f6a7b8c9d0e1f234': [ /* 分组会话（群聊） */
+    { k:'sys', tx:'分组会话 · 消息分发至 3 名在线成员' },
+    { k:'text', dir:'in', who:'设计部-打印机站', tx:'新版品牌色已更新到共享盘', t:'09:58' },
+    { k:'emo', dir:'out', emo:'🎉', t:'10:02' },
+    { k:'voice', dir:'in', who:'市场部-展示机', sec:9, wave:[.6,.3,.8,.4,.9,.5,.3,.7,.4,.6,.8,.3,.5,.7], t:'10:05' },
+    { k:'file', dir:'in', who:'设计部-打印机站', name:'logo-v4.sketch', size:'18 MB', pct:100, done:true, t:'10:11' },
+    { k:'text', dir:'out', tx:'收到，下午评审用这版', t:'10:12' },
+  ],
+  'd4e5f60709101212': [
+    { k:'sys', tx:'经 relay 密文中继 · 断点续传已恢复' },
+    { k:'clip', dir:'out', tx:'systemctl status fabric', t:'昨天 22:30' },
+    { k:'clip', dir:'in', tx:'● fabric.service — active (running) · sessions: 2 · peers: 3', t:'昨天 22:30' },
+    { k:'file', dir:'in', name:'build-logs.tar.gz', size:'86 MB', pct:100, done:true, t:'昨天 22:31' },
+    { k:'voice', dir:'out', sec:6, wave:[.4,.7,.3,.8,.5,.6,.3,.7,.9,.4,.6,.3,.7,.5], t:'昨天 22:35' },
+  ],
+  'c3d4e5f607091011': [
+    { k:'sys', tx:'加密子流已建立 · 剪贴板同步已开启' },
+    { k:'clip', dir:'in', tx:'NAS 备份窗口调整到周六 02:00', t:'昨天 18:05' },
+  ],
+};
+const TEMP_PWD = '8f3a-92c1'; /* 本机临时口令（原型固定值） */
+let FIXED_PWD = null;     /* 本机固定口令：null=未设置；设置后长期有效 */
+
+/* ================= 内联 SVG 图标 ================= */
+const IC = {
+  monitor:'<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>',
+  key:'<circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l2.5 2.5M14 9l2 2"/>',
+  users:'<circle cx="9" cy="8" r="3.5"/><path d="M3.5 19c.6-3 2.8-4.5 5.5-4.5S13.9 16 14.5 19"/><circle cx="16.5" cy="9" r="2.5"/><path d="M16 14.6c2.4.2 4 1.6 4.5 4"/>',
+  chart:'<path d="M4 20V10M10 20V4M16 20v-7M21 20H3"/>',
+  gear:'<circle cx="12" cy="12" r="3.2"/><path d="M12 3v2.4M12 18.6V21M3 12h2.4M18.6 12H21M5.6 5.6l1.7 1.7M16.7 16.7l1.7 1.7M18.4 5.6l-1.7 1.7M7.3 16.7l-1.7 1.7"/>',
+  folder:'<path d="M3 6a2 2 0 012-2h4l2 2.5h8a2 2 0 012 2V17a2 2 0 01-2 2H5a2 2 0 01-2-2z"/>',
+  term:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M12.5 15H17"/>',
+  globe:'<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.5 2.3 3.8 5.1 3.8 8.5s-1.3 6.2-3.8 8.5c-2.5-2.3-3.8-5.1-3.8-8.5s1.3-6.2 3.8-8.5z"/>',
+  printer:'<path d="M7 8V4h10v4M5 8h14a2 2 0 012 2v5h-4v4H7v-4H3v-5a2 2 0 012-2z"/><rect x="9" y="14" width="6" height="3"/>',
+  plug:'<path d="M9 3v5M15 3v5M7 8h10v3a5 5 0 01-5 5v0a5 5 0 01-5-5zM12 16v5"/>',
+  link:'<path d="M9.5 14.5l5-5M8 12l-2.8 2.8a3.5 3.5 0 005 5L13 17M16 12l2.8-2.8a3.5 3.5 0 00-5-5L11 7"/>',
+  antenna:'<path d="M12 21V11M12 11L7.5 6M12 11l4.5-5M4 4l3.5 2M20 4l-3.5 2"/>',
+  eye:'<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/>',
+  file:'<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/>',
+  shield:'<path d="M12 3l7 2.5v6c0 4.5-3 7.8-7 9.5-4-1.7-7-5-7-9.5v-6z"/>',
+  clock:'<circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3.5 2"/>',
+  refresh:'<path d="M20 12a8 8 0 10-2.3 5.6M20 12v5h-5"/>',
+  copy:'<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 00-2-2H6a2 2 0 00-2 2v8a2 2 0 002 2h2"/>',
+  send:'<path d="M21 3L10 14M21 3l-7 18-4-7-7-4z"/>',
+  power:'<path d="M12 3v8M6.2 6.5a8 8 0 1011.6 0"/>',
+  mic:'<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0014 0M12 18v3"/>',
+  emo:'<circle cx="12" cy="12" r="8.5"/><path d="M8.5 10h.01M15.5 10h.01M8.5 14.5c1 1.2 2.2 1.8 3.5 1.8s2.5-.6 3.5-1.8"/>',
+  play:'<path d="M7 5l12 7-12 7z"/>',
+  chev:'<path d="M9 6l6 6-6 6"/>',
+  plus:'<path d="M12 5v14M5 12h14"/>',
+  bell:'<path d="M6 9a6 6 0 1112 0c0 5 2 6 2 6H4s2-1 2-6M10 20a2 2 0 004 0"/>',
+  rocket:'<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 7h8M8 11h8M8 15h5"/>',
+  brush:'<path d="M12 3l1.5 5L18 9.5 13.5 11 12 16l-1.5-5L6 9.5 10.5 8z"/>',
+  search:'<circle cx="11" cy="11" r="7"/><path d="M16.5 16.5L21 21"/>',
+};
+const icon = n => `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true">${IC[n]||''}</svg>`;
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const peerBy = id => PEERS.find(p => p.shortId === id);
+const protoIcon = p => ({ '屏幕共享':'monitor','远程控制':'eye','文件分享':'folder','传输同步':'folder','SSH 端口':'term','HTTP 网关':'globe','打印':'printer','流量代理':'globe' }[p] || 'plug');
+/* ShortId 分组显示：a1b2c3d4e5f60708 → a1b2-c3d4-e5f6-0708 */
+const formatSid = id => (id||'').replace(/(.{4})(?=.)/g, '$1-');
+const viaBadge = v => v === 'LAN' ? '<span class="va-badge ok">局域网</span>'
+  : v === 'RELAY' ? '<span class="va-badge relay">经中继</span>'
+  : v === 'GROUP' ? '<span class="va-badge purple">分组协调</span>' : '';
+const chatKeyOf = p => p; /* 聊天 key：设备 shortId 或 'g:'+组id */
+const chatPeerMeta = key => { /* 聊天 key → {name, avc, online, sub} */
+  if (key.startsWith('g:')) { const g = GROUPS.find(x => 'g:'+x.id === key);
+    return g ? { name:g.name, avc:'#7d5bd6', online:true, sub:`分组 · ${g.members.length} 成员` } : { name:'未知分组', avc:'#999', online:false, sub:'' }; }
+  const p = peerBy(key);
+  return p ? { name:p.name, avc:p.avc, online:p.status==='online', sub:p.platform } : { name:'未知设备', avc:'#999', online:false, sub:'' };
+};
+
+/* ================= 全局状态 ================= */
+const state = { page:'home', dtab:'mine', discover:false, allowConn:true, clip:false, cnKind:'screen',
+  chatTarget:'b2c3d4e5f6070910', emoOpen:false, expTree:{}, treeOpen:{} };
+/* PAGES：数字键 1-6 切页（六页信息架构） */
+const PAGES = [['home','monitor','首页'],['transfer','folder','传输'],['device','key','设备'],['groups','users','分组'],['stats','chart','统计'],['settings','gear','设置']];
+/* 整页重绘前保留聊天输入框草稿与焦点（render 重建 DOM 时不丢失已输入内容） */
+function render() {
+  const inp = document.getElementById('inChat');
+  const draft = inp ? inp.value : '';
+  const hadFocus = !!(inp && document.activeElement === inp);
+  document.getElementById('appA').innerHTML = renderA();
+  const inp2 = document.getElementById('inChat');
+  if (inp2 && draft) { inp2.value = draft; if (hadFocus) inp2.focus(); }
+  scrollChat();
+}
+function scrollChat() { const f = document.getElementById('chatFlow'); if (f) f.scrollTop = f.scrollHeight; }
+</script>
+<script>
+/* ================= 主窗口渲染 ================= */
+function renderA() {
+  const page = state.page;
+  const rail = `<div class="me"><span class="av">${ME.name.slice(-2)}</span>
+      <div><div class="nm">${ME.name}</div><div class="st">在线 · 已入 2 组</div></div></div>` +
+    PAGES.map(([k,ic,lb],i) => `<button data-act="nav" data-p="${k}" class="${page===k?'on':''}" title="快捷键 ${i+1}">${icon(ic)}<span>${lb}</span></button>`).join('') +
+    `<span class="spring"></span><button data-act="fake" data-m="关于 Swallowdesk（原型演示）" title="关于">${icon('shield')}<span>关于</span></button>`;
+  let main = '';
+  if (page === 'home') main = pageHome();
+  else if (page === 'transfer') main = pageTransfer();
+  else if (page === 'device') main = pageDevice();
+  else if (page === 'groups') main = pageGroups();
+  else if (page === 'stats') main = pageStats();
+  else main = pageSettings();
+  return `<div class="va-title">
+      <i class="va-dot" style="background:#ff5f57"></i><i class="va-dot" style="background:#febc2e"></i><i class="va-dot" style="background:#28c840"></i>
+      <span class="name">Swallowdesk</span><span class="tag">v4 · 六页信息架构</span><span style="flex:1"></span><span class="tag">${ME.platform}</span></div>
+    <div class="va-body"><nav class="va-rail">${rail}</nav><main class="va-main">${main}</main></div>`;
+}
+
+/* ---------- 首页：合并连接卡（本机代码+固定口令 | 连接他机） + 最近连接 ---------- */
+function pageHome() {
+  const fixedPill = FIXED_PWD
+    ? `<span class="pw2">${FIXED_PWD}</span><button class="va-act danger" data-act="clearFixed">清除</button>`
+    : `<span class="va-badge offb">未设置</span>`;
+  /* 左栏：本机设备代码 + 临时口令（刷新/复制）+ 固定口令（设置/清除）+ 接受传入连接开关 */
+  const mePane = `<div class="hpane">
+    <div class="hc-h">${icon('monitor')} 本机设备代码</div>
+    <div class="hsid">${ME.shortId.slice(0,4)}<span class="seg">-${ME.shortId.slice(4,8)}</span>-${ME.shortId.slice(8,12)}<span class="seg">-${ME.shortId.slice(12)}</span></div>
+    <div class="hpwd"><span class="pw">${TEMP_PWD}</span>
+      <button class="hp-btn" data-act="fake" data-m="临时口令已刷新（原型演示：真实实现重置 tokens.toml 临时条目）">${icon('refresh')} 刷新</button>
+      <button class="hp-btn" data-act="copyPwd">${icon('copy')} 复制口令</button></div>
+    <div class="hfixed"><span class="t">固定口令</span>${fixedPill}
+      ${FIXED_PWD ? `<button class="va-act" data-act="copyFixed">${icon('copy')} 复制</button>` : ''}
+      <button class="va-act blue" data-act="openFixed">${icon('key')} ${FIXED_PWD ? '修改' : '设置'}</button></div>
+    <div class="hp-note">临时口令仅本会话有效；固定口令长期有效（重启不变），两者任一通过即放行。对端凭 <b>设备代码 + 口令</b> 发起连接（口令认证 AUTH）。</div>
+    <div class="hfixed" style="border-top:1px dashed var(--line)"><span class="t">接受传入连接</span>
+      <span class="d">关闭后本机不响应任何连接请求</span>
+      <button class="va-switch ${state.allowConn?'on':''}" data-act="toggleAllow" aria-label="接受传入连接" aria-pressed="${state.allowConn}"></button></div></div>`;
+  /* 右栏：连接其他设备（大输入框直连 AUTH） */
+  const cnPane = `<div class="hpane">
+    <div class="hc-h">${icon('link')} 连接其他设备</div>
+    <input class="cn-in" id="inTarget" placeholder="输入对方设备代码，如 b2c3-d4e5…" maxlength="19" aria-label="对方设备代码" autocomplete="off">
+    <div class="cn-lbl">对端口令（对方"本机代码"栏内的临时口令或固定口令）</div>
+    <input class="cn-in" id="inPwd" type="password" placeholder="口令" style="padding:9px 14px;font-size:14px" aria-label="对端口令" autocomplete="off">
+    <button class="cn-go" data-act="directConnect">${icon('link')} 连接</button></div>`;
+  const connCard = `<div class="hg"><div class="hcard split">${mePane}${cnPane}</div></div>`;
+  /* 最近连接：头像 + 名称 + 时间 + 连接按钮 */
+  const rows = RECENT.map(r => { const p = peerBy(r.id); if (!p) return '';
+    return `<button class="rc-row" data-act="cnTo" data-id="${p.shortId}">
+      <span class="av" style="background:linear-gradient(135deg,${p.avc},${p.avc}cc)">${p.name.slice(0,1)}</span>
+      <span class="mid3"><span class="nm3">${p.name}</span><span class="mt">${formatSid(p.shortId)} · ${r.t}</span></span>
+      ${p.status==='online' ? viaBadge(p.via) : '<span class="va-badge offb">离线</span>'}
+      <span class="va-act blue">${icon('monitor')} 连接</span></button>`; }).join('');
+  return connCard +
+    `<div class="va-sect"><span class="st">最近连接</span><span class="ln"></span>
+      <span class="sn2">凭口令认证 AUTH 后进入会话</span></div>
+    <div class="rc-list">${rows}</div>`;
+}
+
+/* ---------- 传输页：聊天式（单节点 + 分组会话；文字/表情/语音/文件/剪贴板） ---------- */
+function pageTransfer() {
+  const key = state.chatTarget;
+  const meta = chatPeerMeta(key);
+  const msgs = CHAT_MSGS[key] || (CHAT_MSGS[key] = [{ k:'sys', tx:'暂无消息 —— 发送文件或文本将同步到对方' }]);
+  /* 左侧会话列表：单节点 + 分组（群聊徽章），预览 = 最后一条消息摘要 */
+  const ids = [...PEERS.map(p => p.shortId), ...GROUPS.map(g => 'g:'+g.id)];
+  const prevOf = m => !m ? '暂无消息' : m.k==='sys' ? m.tx
+    : m.k==='clip' ? `[剪贴板] ${m.tx}` : m.k==='file' ? `[文件] ${m.name}`
+    : m.k==='voice' ? `[语音] ${m.sec}s` : m.k==='emo' ? m.emo : `[消息] ${m.tx||''}`;
+  const side = ids.map(id => {
+    const m2 = chatPeerMeta(id);
+    const last = (CHAT_MSGS[id] || []).slice(-1)[0];
+    /* 微信式会话项两行结构：top = 名称 + 时间，pv = 群徽章 + 预览 + 在线点 */
+    return `<button class="chat-pe ${id===key?'on':''}" data-act="chatTo" data-id="${id}" aria-label="会话 ${esc(m2.name)}">
+      <span class="av" style="background:linear-gradient(135deg,${m2.avc},${m2.avc}cc)">${m2.name.slice(0,1)}</span>
+      <span class="mid2">
+        <span class="top"><span class="nm2">${esc(m2.name)}</span><span class="tm2">${esc(last?last.t:'')}</span></span>
+        <span class="pv">${id.startsWith('g:') ? '<span class="va-badge purple">群</span>' : ''}<span class="pvt">${esc(prevOf(last))}</span><span class="dot2 ${m2.online?'':'off'}"></span></span>
+      </span></button>`;
+  }).join('');
+  /* 消息流：sys 居中 / clip 剪贴板 / emo 表情 / voice 语音 / file 文件 / text 普通文字 */
+  const flow = msgs.map((m, i) => {
+    const whoTag = m.who ? `<span class="who">${m.who} · ${m.t}</span>` : `<span class="who">${m.t}</span>`;
+    if (m.k === 'sys') return `<div class="chat-sys">${esc(m.tx)}</div>`;
+    if (m.k === 'emo') return `<div class="row ${m.dir}">${whoTag}<div class="bub"><span class="emo">${m.emo}</span></div></div>`;
+    if (m.k === 'voice') return `<div class="row ${m.dir}">${whoTag}<div class="bub">
+      <span class="ktag">${icon('mic')} 语音${m.dir==='out'?' · 已发送':' · 已接收'}</span>
+      <div class="vmeta"><button class="vplay" data-act="fake" data-m="播放语音（原型演示）" aria-label="播放语音 ${m.sec} 秒">${icon('play')}</button>
+      <span class="vsec">${m.sec}&quot;</span>
+      <span class="vwave">${m.wave.map(h => `<i style="height:${Math.round(h*18)}px"></i>`).join('')}</span></div></div></div>`;
+    if (m.k === 'clip') return `<div class="row ${m.dir}">${whoTag}
+      <div class="bub"><span class="ktag">${icon('copy')} 剪贴板${m.dir==='out'?' 同步到对方':' 收到同步'}</span><br>${esc(m.tx)}</div></div>`;
+    if (m.k === 'text') return `<div class="row ${m.dir}">${whoTag}<div class="bub">${esc(m.tx)}</div></div>`;
+    return `<div class="row ${m.dir}">${whoTag}<div class="bub">
+      <span class="ktag">${icon('file')} 文件${m.dir==='out'?' · 已发送':' · 已接收'}</span>
+      <div class="fmeta">${icon('file')}<span>${esc(m.name)}</span><span class="fsize">${m.size}</span></div>
+      ${m.done ? `<div class="fst">${m.dir==='out'?'✓ 对方已收到':'✓ 已保存至本地'}</div>`
+        : `<div class="fbar"><i data-fid="${key}-${i}" style="width:${m.pct}%"></i></div>
+           <div class="fst" data-flb="${key}-${i}">传输中 ${Math.round(m.pct)}% · 断点续传</div>`}</div></div>`;
+  }).join('');
+  const off = !meta.online;
+  /* 微信式整体布局：满高三栏贴边（左侧导航由 va-rail 承担，此处为 会话列表 | 聊天区），无页面大标题 */
+  return `<div class="chat-wrap">
+      <aside class="chat-side">
+        <div class="chat-search">${icon('search')}<input placeholder="搜索设备 / 分组" aria-label="搜索会话" autocomplete="off"></div>
+        <div class="chat-list">${side}</div></aside>
+      <section class="chat-main">
+        <div class="chat-hd"><span class="nm2">${esc(meta.name)}</span>
+          ${key.startsWith('g:') ? '<span class="va-badge purple">群聊</span>' : viaBadge(peerBy(key)?.via)}
+          ${off ? '<span class="va-badge offb">离线</span>' : ''}
+          <span style="flex:1"></span><span class="sid2">${esc(meta.sub)}${key.startsWith('g:') ? ' · 组 id '+formatSid(key.slice(2)) : ''}</span></div>
+        <div class="chat-flow" id="chatFlow">${flow}</div>
+        <div class="chat-inputbox">
+          <div class="chat-tools">
+            <button data-act="toggleEmo" class="${state.emoOpen?'on':''}" aria-label="表情" aria-expanded="${state.emoOpen}">${icon('emo')}</button>
+            <button data-act="chatFile" aria-label="发送文件" ${off?'disabled':''}>${icon('folder')}</button>
+            <button data-act="chatVoice" aria-label="发送语音" ${off?'disabled':''}>${icon('mic')}</button></div>
+          <textarea class="chat-in" id="inChat" rows="2" placeholder="${off ? '对方离线，暂不可发送' : '输入文字…'}" ${off?'disabled':''} aria-label="消息输入框"></textarea>
+          <div class="send-row"><span class="send-hint">Enter 发送 · Shift+Enter 换行 · 空发送 = 同步剪贴板</span>
+            <button class="chat-sendbtn" data-act="chatSend" ${off?'disabled':''}>发送</button></div></div>
+        ${state.emoOpen ? `<div class="emo-pane">${EMOS.map(e => `<button data-act="pickEmo" data-e="${e}" aria-label="插入表情 ${e}">${e}</button>`).join('')}</div>` : ''}
+      </section></div>`;
+}
+</script>
+<script>
+/* ---------- 设备页：双子 tab（我的设备 = 权限→设备 树 / 连接设备 = 设备→权限 树） ---------- */
+function pageDevice() {
+  const tabs = [['mine','我的设备'],['granted','连接设备']]
+    .map(([k,lb]) => `<button data-act="dtab" data-t="${k}" class="${state.dtab===k?'on':''}">${lb}</button>`).join('');
+  let body = '';
+  if (state.dtab === 'mine') {
+    /* 我的设备：一级 = 我开通的权限（添加权限 + 共享 TTL + 续期/回收），二级 = 被连接的设备（使用 TTL + 被用次数 + 续期/回收） */
+    const tree = MY_SHARES.map((s, si) => {
+      const exp = state.treeOpen['s'+si] === true; /* 默认收起，点箭头展开 */
+      const kids = s.children.map((c, ci) => `<div class="trow tsub">
+        <span class="tw"></span>
+        <span class="ti" style="background:var(--panel2);color:var(--dim)">${icon('monitor')}</span>
+        <div class="tm"><div class="tn">${esc(c.peer)}</div>
+          <div class="td2">使用 <b>${esc(c.uttl)}</b> · 被用 ${c.used} 次</div></div>
+        <span class="va-mini ${c.pct>60?'w':''}"><i style="width:${Math.max(c.pct,4)}%"></i></span>
+        <div class="ops"><button class="va-act" data-act="renewChild" data-s="${si}" data-c="${ci}">续期</button>
+          <button class="va-act danger" data-act="revokeChild" data-s="${si}" data-c="${ci}">回收</button></div></div>`).join('');
+      return `<div class="trow lvl1">
+        <button class="tw ${exp?'exp':''}" data-act="treeToggle" data-k="s${si}" aria-label="展开/收起" aria-expanded="${exp}">${icon('chev')}</button>
+        <span class="ti" style="background:var(--accent-bg);color:var(--accent)">${icon(protoIcon(s.proto))}</span>
+        <div class="tm"><div class="tn">${esc(s.proto)} <span style="font-weight:400;font-size:11px;color:var(--dim)">→ ${s.children.length} 台设备</span></div>
+          <div class="td2"><code>${esc(s.protoName)}</code> · target <code>${esc(s.target)}</code> · 共享 <b>${esc(s.sttl)}</b></div></div>
+        <div class="cnt"><div class="v">${s.children.reduce((a,c)=>a+c.used,0)}</div><div class="k">被用次数</div></div>
+        <div class="ops"><button class="va-act" data-act="renewShare" data-s="${si}">续期</button>
+          <button class="va-act danger" data-act="revokeShare" data-s="${si}">回收</button></div></div>
+        ${exp ? kids : ''}`;
+    }).join('');
+    body = `<div class="va-sect" style="margin-top:0"><span class="st">我开通的权限（树：权限 → 连接设备）</span><span class="ln"></span>
+        <span class="sn2">使用有效期 × 共享有效期 双倒计时 · 续期 = 重置墙钟起点</span><span style="flex:1"></span>
+        <button class="va-btn primary" data-act="openDlg">${icon('plus')} 添加权限</button></div>
+      <div class="tree">${tree || '<div style="padding:20px;text-align:center;font-size:12px;color:var(--faint)">暂未开放任何权限</div>'}</div>
+      <div class="hp-note">回收 = 条目下线 + 断开在建会话（默认拒绝语义：未登记的一切资源请求均被拒）。</div>`;
+  } else {
+    /* 连接设备：一级 = 我连接的设备（在线点 + 设备代码），二级 = 可使用的权限（使用 TTL + 最近使用 + 使用按钮） */
+    const tree = MY_GRANTS.map((g, gi) => {
+      const exp = state.treeOpen['g'+gi] === true; /* 默认收起，点箭头展开 */
+      const kids = g.children.map((c, ci) => `<div class="trow tsub">
+        <span class="tw"></span>
+        <span class="ti" style="background:var(--purple-bg);color:var(--purple)">${icon(protoIcon(c.proto))}</span>
+        <div class="tm"><div class="tn">${esc(c.proto)}</div>
+          <div class="td2">使用 <b>${esc(c.uttl)}</b> · 最近使用 ${esc(c.last)} · 我用 ${c.used} 次</div></div>
+        <span class="va-mini ${c.pct>60?'w':''}"><i style="width:${Math.max(c.pct,4)}%"></i></span>
+        <div class="ops"><button class="va-act blue" data-act="fake" data-m="发起使用（原型演示：AUTH → Gate → 加密子流）">使用</button></div></div>`).join('');
+      const p = peerBy(g.pid);
+      return `<div class="trow lvl1">
+        <button class="tw ${exp?'exp':''}" data-act="treeToggle" data-k="g${gi}" aria-label="展开/收起" aria-expanded="${exp}">${icon('chev')}</button>
+        <span class="ti" style="background:var(--panel2);color:var(--dim)">${icon('monitor')}</span>
+        <div class="tm"><div class="tn">${esc(g.peer)} ${p?.status==='online' ? '<span class="va-badge ok">在线</span>' : '<span class="va-badge offb">离线</span>'}</div>
+          <div class="td2"><code>${formatSid(g.pid)}</code> · ${p ? p.platform : ''} · ${g.children.length} 项可用权限</div></div>
+        <div class="cnt"><div class="v">${g.children.reduce((a,c)=>a+c.used,0)}</div><div class="k">我的次数</div></div>
+        <div class="ops">${p?.status==='online' ? `<button class="va-act blue" data-act="fake" data-m="发起会话（原型演示）">会话</button>` : ''}</div></div>
+        ${exp ? kids : ''}`;
+    }).join('');
+    body = `<div class="va-sect" style="margin-top:0"><span class="st">我连接的设备（树：设备 → 可用权限）</span><span class="ln"></span>
+        <span class="sn2">对端授权给我，同样有使用倒计时（到点硬断）</span></div>
+      <div class="tree">${tree || '<div style="padding:20px;text-align:center;font-size:12px;color:var(--faint)">尚未连接任何设备</div>'}</div>`;
+  }
+  return `<div class="va-h">设备</div><div class="va-sub">源端视角：我开通了什么、被谁在用；消费端视角：我连接了谁、可使用什么。</div>
+    <div class="ptabs">${tabs}</div>${body}`;
+}
+
+/* ---------- 分组页：双子 tab（我的分组 / 连接分组，虚拟云端分组 G） ---------- */
+function pageGroups() {
+  const tabs = [['mine','我的分组'],['joined','连接分组']]
+    .map(([k,lb]) => `<button data-act="gtab" data-t="${k}" class="${state.dtab2===k?'on':''}">${lb}</button>`).join('');
+  const list = GROUPS.filter(g => state.dtab2 === 'mine' ? g.isOwner : !g.isOwner);
+  const cards = list.map(g => {
+    /* 成员 chips（我高亮） */
+    const chips = g.members.map(m => `<span class="chip ${m===ME.name?'me':''}">
+      <span class="d ${PEERS.find(p=>p.name===m)?.status==='online'||m===ME.name?'':'off'}"></span>${esc(m)}${m===ME.name?'（我）':''}</span>`).join('');
+    /* 权限池 pills；连接分组中，我共享进组的打"我共享的"标签 */
+    const perms = g.perms.map(pp => `<span class="va-pill">${icon(protoIcon(pp.proto))} <b>${esc(pp.proto)}</b>
+      <span style="font-size:10px">来自 ${esc(pp.from)}</span>
+      ${state.dtab2==='joined' && (g.minePerms||[]).includes(pp.proto) ? '<span class="va-badge relay">我共享的</span>' : ''}</span>`).join('');
+    const acts = state.dtab2 === 'mine'
+      ? `<button class="va-act blue" data-act="fake" data-m="邀请成员：分享组 id + 组口令（原型演示）">${icon('plus')} 邀请成员</button>
+         <button class="va-act" data-act="fake" data-m="管理分组：登记权限 / 移除成员（原型演示）">管理</button>`
+      : `<button class="va-act danger" data-act="fake" data-m="退出分组：本机条目整批回收（原型演示）">退出分组</button>`;
+    return `<div class="gcard"><div class="ch">${icon('users')} ${esc(g.name)}
+        <span class="va-badge ${g.isOwner?'relay':'purple'}">${g.isOwner?'我创建 · 管理员':'成员'}</span>
+        <span class="va-badge ok">${g.members.length} 成员</span>
+        <span style="flex:1"></span>
+        <span class="gid">组 id（G 节点 ShortId）${formatSid(g.id)}</span>
+        ${acts}</div>
+      <div class="gsec">接入设备（${g.members.length}）</div><div class="chips">${chips}</div>
+      <div class="gsec">共享的权限（${g.perms.length}）</div><div class="va-ttls">${perms}</div></div>`;
+  }).join('');
+  const foot = state.dtab2 === 'mine'
+    ? `<button class="va-btn primary" data-act="fake" data-m="创建分组：生成组 id（G 节点 PeerId）+ 随机组口令（原型演示）">${icon('users')} 创建分组</button>`
+    : `<button class="va-btn ghost" data-act="fake" data-m="凭组 id + 组口令入组（原型演示）">${icon('key')} 凭 id 入组</button>`;
+  return `<div class="va-h">分组</div><div class="va-sub">虚拟云端分组 G：组 id = G 节点 PeerId（ShortId 形态）· 组口令入组 · 流量点对点直达不经 G 中转 · 创建者即管理员</div>
+    <div class="ptabs">${tabs}</div>${cards || '<div class="hp-note">暂无分组</div>'}<div style="height:6px"></div>${foot}`;
+}
+
+/* ---------- 统计页：双子 tab（我的统计 = 出向用量 / 使用统计 = 入向用量） ---------- */
+function pageStats() {
+  const tabs = [['mine','我的统计'],['use','使用统计']]
+    .map(([k,lb]) => `<button data-act="stab" data-t="${k}" class="${state.dtab3===k?'on':''}">${lb}</button>`).join('');
+  let body = '';
+  if (state.dtab3 === 'mine') {
+    /* 我的统计：KPI + 按权限聚合（使用设备数/次数/指标 + 占比条形） */
+    const kp = `<div class="va-kpis">
+      <div class="va-kpi"><div class="v">${KPI_OUT.opened}</div><div class="k">开通权限数</div></div>
+      <div class="va-kpi"><div class="v">${KPI_OUT.activePeers}</div><div class="k">使用中的设备</div></div>
+      <div class="va-kpi"><div class="v">${KPI_OUT.times}</div><div class="k">累计被用次数</div></div>
+      <div class="va-kpi"><div class="v">${KPI_OUT.bytes}</div><div class="k">累计被用流量</div></div></div>`;
+    const maxN = Math.max(...OUT_STATS.map(s => s.users.reduce((a,u)=>a+u[1],0)));
+    const rows = OUT_STATS.map(s => { const n = s.users.reduce((a,u)=>a+u[1],0);
+      return `<tr><td><b>${esc(s.proto)}</b></td><td>${s.users.length}</td><td>${n}</td><td>${esc(s.metric)}</td>
+        <td class="bar"><div class="bi"><i style="width:${Math.round(n/maxN*100)}%"></i></div></td></tr>`; }).join('');
+    const detail = OUT_STATS.map(s => `<div class="va-card"><div class="ch">${icon(protoIcon(s.proto))} ${esc(s.proto)} · 谁在使用</div>
+      <table class="va-tbl"><tr><th>设备</th><th>次数</th><th>最近使用</th><th>说明</th></tr>
+      ${s.users.map(u => `<tr><td>${esc(u[0])}</td><td>${u[1]}</td><td style="color:var(--dim)">${esc(u[2])}</td><td style="color:var(--dim)">${esc(s.metric)}</td></tr>`).join('')}</table></div>`).join('');
+    body = kp + `<div class="va-card"><div class="ch">${icon('chart')} 各权限使用次数占比（我开通出去的）</div>
+      <table class="va-tbl"><tr><th>权限</th><th>使用设备数</th><th>总次数</th><th>指标</th><th>占比</th></tr>${rows}</table></div>` + detail;
+  } else {
+    /* 使用统计：KPI + 按设备聚合（设备 → 权限明细：次数/文件数/最近使用） */
+    const kp = `<div class="va-kpis">
+      <div class="va-kpi"><div class="v">${KPI_USE.peers}</div><div class="k">使用的设备</div></div>
+      <div class="va-kpi"><div class="v">${KPI_USE.times}</div><div class="k">累计使用次数</div></div>
+      <div class="va-kpi"><div class="v">${KPI_USE.files}</div><div class="k">传输文件</div></div>
+      <div class="va-kpi"><div class="v">${KPI_USE.bytes}</div><div class="k">传输流量</div></div></div>`;
+    const cards = USE_STATS.map(g => `<div class="va-card"><div class="ch">${icon('monitor')} ${esc(g.peer)}
+        <span class="va-badge ok">${g.rows.length} 项权限</span><span style="flex:1"></span>
+        <span style="font-size:11px;color:var(--faint)">我用 ${g.rows.reduce((a,r)=>a+r.n,0)} 次</span></div>
+      <table class="va-tbl"><tr><th>权限</th><th>使用次数</th><th>文件 / 流量</th><th>最近使用</th><th></th></tr>
+      ${g.rows.map(r => `<tr><td><b>${esc(r.proto)}</b></td><td>${r.n}</td><td style="color:var(--dim)">${esc(r.files)}</td>
+        <td style="color:var(--dim)">${esc(r.last)}</td>
+        <td><button class="va-act blue" data-act="fake" data-m="用量明细：时长 · 字节 · 事件（原型演示）">明细</button></td></tr>`).join('')}</table></div>`).join('');
+    body = kp + cards;
+  }
+  return `<div class="va-h">统计</div><div class="va-sub">使用事件本地记账 + 实时上报权限登记方（双向可见）。我的统计 = 我开通出去的；使用统计 = 我使用别人的。</div>
+    <div class="ptabs">${tabs}</div>${body}`;
+}
+
+/* ---------- 设置页：卡片分节（通用/启动/提醒/文件/快捷键/连接与发现） ---------- */
+function pageSettings() {
+  const setRow = (t,d,act) => `<div class="va-set-row"><div class="t">${t}</div><div class="d">${d}</div>${act||''}</div>`;
+  const themeSeg = `<div class="seg">${[['light','浅色'],['dark','深色'],['system','跟随系统']]
+    .map(([k,lb]) => `<button data-act="theme" data-t="${k}" class="${state.theme===k?'on':''}">${lb}</button>`).join('')}</div>`;
+  return `<div class="va-h">设置</div><div class="va-sub">应用自身设置（基座配置映射 fabric.toml / allow.toml / tokens.toml）</div>
+    <div class="va-card"><div class="ch">${icon('brush')} 通用</div>
+      ${setRow('主题','浅色 / 深色 / 跟随系统（原型仅浅色实色，深色为视觉探索占位）',themeSeg)}
+      ${setRow('语言','界面显示语言','<select style="width:150px" data-act="lang" aria-label="语言"><option>简体中文</option><option>English</option></select>')}</div>
+    <div class="va-card"><div class="ch">${icon('rocket')} 启动</div>
+      ${setRow('开机自启动','登录系统后自动启动并最小化到托盘','<button class="va-switch '+(state.autostart?'on':'')+'" data-act="toggleAuto" aria-label="开机自启动" aria-pressed="'+!!state.autostart+'"></button>')}</div>
+    <div class="va-card"><div class="ch">${icon('bell')} 提醒</div>
+      ${setRow('设备上下线提醒','好友/最近设备上线或离线时弹出系统通知','<button class="va-switch '+(state.notify?'on':'')+'" data-act="toggleNotify" aria-label="上下线提醒" aria-pressed="'+!!state.notify+'"></button>')}</div>
+    <div class="va-card"><div class="ch">${icon('folder')} 文件</div>
+      ${setRow('默认接受文件目录','<code>~/Downloads/Swallowdesk</code> · 传输的文件自动保存至此，可按设备建子目录','<button class="va-act" data-act="fake" data-m="选择目录（原型演示）">更改</button>')}
+      ${setRow('日志保存目录','<code>~/Library/Logs/Swallowdesk</code> · 运行日志与会话事件，便于排查','<button class="va-act" data-act="fake" data-m="打开日志目录（原型演示）">打开</button>')}</div>
+    <div class="va-card"><div class="ch">${icon('chev')} 快捷键</div>
+      <table class="va-tbl"><tr><th>快捷键</th><th>功能</th><th></th></tr>
+      <tr><td><code>1 - 6</code></td><td>切换页面：首页 / 传输 / 设备 / 分组 / 统计 / 设置</td><td><button class="va-act" data-act="fake" data-m="修改快捷键（原型演示）">修改</button></td></tr>
+      <tr><td><code>Esc</code></td><td>断开当前会话 / 关闭对话框</td><td><button class="va-act" data-act="fake" data-m="修改快捷键（原型演示）">修改</button></td></tr>
+      <tr><td><code>Enter</code></td><td>发送消息（传输页输入框内）</td><td><button class="va-act" data-act="fake" data-m="修改快捷键（原型演示）">修改</button></td></tr></table></div>
+    <div class="va-card"><div class="ch">${icon('antenna')} 连接与发现（基座）</div>
+      ${setRow('接受传入连接','首页"本机代码"卡的开关与此同步（同一开关）','<button class="va-switch '+(state.allowConn?'on':'')+'" data-act="toggleAllow" aria-label="接受传入连接" aria-pressed="'+!!state.allowConn+'"></button>')}
+      ${setRow('局域网自动发现','<code>[discovery].mdns</code> —— 默认关闭，显式开启生效；应答仅含 PeerId + 地址（连接一律凭口令）','<button class="va-switch '+(state.discover?'on':'')+'" data-act="toggleDiscover" aria-label="局域网自动发现" aria-pressed="'+!!state.discover+'"></button>')}
+      ${setRow('登记点 rendezvous','<code>relay.example.com:4001</code>','<button class="va-act" data-act="fake" data-m="编辑（原型演示）">编辑</button>')}</div>`;
+}
+</script>
+<script>
+/* ================= 轻提示 / 对话框 ================= */
+const toast = document.createElement('div'); toast.id = 'pdToast'; toast.setAttribute('aria-live','polite'); document.body.appendChild(toast);
+let toastTm;
+function fakeToast(m) { toast.textContent = m; toast.style.display = 'block'; clearTimeout(toastTm); toastTm = setTimeout(() => toast.style.display = 'none', 2200); }
+function openDlg2() { /* 连接对话框：填充设备下拉（含分组不行——连接面向单节点） */
+  document.getElementById('cnPeer').innerHTML = PEERS.map(p =>
+    `<option value="${p.shortId}">${p.name} · ${formatSid(p.shortId)}${p.status==='offline' ? '（离线）' : ''}</option>`).join('');
+  document.getElementById('cnPwd').value = ''; document.getElementById('dlgConnect').classList.add('active');
+  document.getElementById('cnPwd').focus();
+}
+function closeDlg2() { document.getElementById('dlgConnect').classList.remove('active'); }
+function openDlg() { /* 授权对象下拉：单节点设备 + 分组（分组共享走 G 节点协调） */
+  document.getElementById('dlgPeer').innerHTML = PEERS.map(p => `<option value="${p.name}">${p.name}（设备）</option>`).join('') +
+    GROUPS.map(g => `<option value="${g.name}">${g.name}（分组）</option>`).join('');
+  document.getElementById('dlgTarget').value = '';
+  document.getElementById('dlg').classList.add('active'); }
+function closeDlg() { document.getElementById('dlg').classList.remove('active'); }
+function openDlgFixed() { /* 固定口令对话框：进入即生成一次随机口令供确认 */
+  document.getElementById('fxPwd').textContent = genPwd();
+  document.getElementById('fxName').value = '';
+  document.getElementById('dlgFixed').classList.add('active');
+}
+function closeDlgFixed() { document.getElementById('dlgFixed').classList.remove('active'); }
+function genPwd() { /* 随机 8 位十六进制口令，4-4 分组 */
+  const s = Array.from({length:8}, () => Math.floor(Math.random()*16).toString(16)).join('');
+  return s.slice(0,4) + '-' + s.slice(4);
+}
+function saveFixed() { FIXED_PWD = document.getElementById('fxPwd').textContent; closeDlgFixed(); render();
+  fakeToast('固定口令已启用 · 长期有效（真实实现落盘 tokens.toml 哈希条目）'); }
+function submitGrant() {
+  const [proto] = document.getElementById('dlgProto').value.split('|');
+  const target = document.getElementById('dlgTarget').value || '127.0.0.1:22';
+  const sttl = document.getElementById('dlgSttl').value;
+  MY_SHARES.push({ proto, protoName:'（原型演示条目）', target, sttl, spct:0, children:[] });
+  closeDlg(); state.page = 'device'; state.dtab = 'mine'; render();
+  fakeToast(`已开放 ${proto} → ${target}（共享 ${sttl}）`);
+}
+/* 连接（AUTH 流程模拟）：口令必填 → 目标不存在 toast → 离线拦截 → 1.1s AUTH → 进会话 */
+function doConnect() {
+  const id = document.getElementById('cnPeer').value;
+  const pwd = document.getElementById('cnPwd').value;
+  if (!pwd) { fakeToast('口令不能为空（默认拒绝：未提供口令一律不放行）'); return; }
+  const p = peerBy(id);
+  if (!p) { fakeToast('设备不存在'); return; }
+  if (p.status === 'offline') { fakeToast(`${p.name} 离线，无法连接`); return; }
+  closeDlg2();
+  fakeToast('AUTH 认证中…');
+  setTimeout(() => openSession(id, p.name, p.platform), 1100);
+}
+function directConnect() { /* 首页大输入框直连：解析设备代码 → 打开连接对话框并预填目标 */
+  const t = (document.getElementById('inTarget').value || '').replace(/-/g,'').trim();
+  const pwd = document.getElementById('inPwd').value.trim();
+  if (!t) { fakeToast('请输入对方设备代码'); return; }
+  if (!pwd) { fakeToast('口令不能为空（默认拒绝）'); return; }
+  if (t === ME.shortId) { fakeToast('不能连接本机'); return; }
+  if (!peerBy(t)) { fakeToast('设备不存在'); return; }
+  document.getElementById('cnPwd').value = pwd;
+  openDlg2();
+  document.getElementById('cnPeer').value = t;
+}
+
+/* ================= 会话窗口（悬浮胶囊工具栏 + 传输侧板） ================= */
+let snTimer, snFull = false;
+function openSession(id, name, plat) {
+  state.page = 'session';
+  document.getElementById('snName').textContent = name;
+  document.getElementById('snPlat').textContent = plat || '';
+  document.getElementById('session').classList.add('active');
+  renderQueue(); clearInterval(snTimer);
+  let sec = 252; /* 04:12 起算 */
+  snTimer = setInterval(() => { sec++; const el = document.getElementById('snTime');
+    if (el) el.textContent = String(Math.floor(sec/60)).padStart(2,'0') + ':' + String(sec%60).padStart(2,'0'); }, 1000);
+}
+function closeSession() { document.getElementById('session').classList.remove('active');
+  document.getElementById('snSide').classList.remove('open'); clearInterval(snTimer); state.page = 'home'; render(); }
+/* 会话传输队列侧板（与会话中传输共用 TRANSFERS 假队列） */
+const TRANSFERS = [ { n:'素材包.zip', d:'发送 · 96 MB', p:64, done:false } ];
+function renderQueue() {
+  const q = document.getElementById('snQueue'); if (!q) return;
+  q.innerHTML = TRANSFERS.length ? TRANSFERS.map((t,i) => `<div class="sn-qrow ${t.done?'done':''}">
+    <div class="qn">${icon('file')} ${esc(t.n)}</div><div class="qd">${t.d}</div>
+    <div class="qb"><i style="width:${Math.round(t.p)}%"></i></div>
+    <div class="qd" style="margin-top:4px">${t.done ? '已完成' : Math.round(t.p) + '%'}</div></div>`).join('')
+    : '<div class="sn-qempty">暂无传输任务</div>';
+}
+
+/* ================= 传输页交互（发送/文件/语音/表情/进度模拟） ================= */
+function nowT() { const d = new Date(); return String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0'); }
+function pushMsg(key, m) { (CHAT_MSGS[key] = CHAT_MSGS[key] || []).push(m); }
+function chatSend() { /* 回车/发送按钮：有输入发文字，无输入自动同步剪贴板内容（原型演示） */
+  const key = state.chatTarget, inp = document.getElementById('inChat');
+  const tx = (inp?.value || '').trim();
+  if (!tx) { pushMsg(key, { k:'clip', dir:'out', tx:'（剪贴板内容示例）https://swallowp2p.dev/release-note', t:nowT() }); }
+  else { pushMsg(key, { k:'text', dir:'out', tx, t:nowT() }); }
+  if (inp) inp.value = '';
+  state.emoOpen = false; render();
+}
+function chatFile() { /* 发送文件：取假文件池轮换 + 进度条模拟（局部推进，不整页重绘） */
+  const key = state.chatTarget;
+  const [n, sz] = FILE_POOL[fileSeq++ % FILE_POOL.length];
+  pushMsg(key, { k:'file', dir:'out', name:n, size:sz, pct:4, done:false, t:nowT() });
+  state.emoOpen = false; render(); fakeToast(`已发送文件请求：${n}（走加密子流，断点续传）`);
+}
+function chatVoice() { /* 录音模拟：按住说话 → 松开即发语音气泡（原型直接生成） */
+  pushMsg(state.chatTarget, { k:'voice', dir:'out', sec:Math.floor(3 + Math.random()*9), wave:genWave(), t:nowT() });
+  state.emoOpen = false; render(); fakeToast('语音已发送（原型演示：真实实现 MediaRecorder + 分片上传）');
+}
+/* 表情面板局部开合：不整页重绘（render() 重建 DOM 会丢输入框已输入内容） */
+function toggleEmoPane() {
+  state.emoOpen = !state.emoOpen;
+  const old = document.querySelector('.emo-pane'); if (old) old.remove();
+  const main = document.querySelector('.chat-main');
+  if (state.emoOpen && main) {
+    const pane = document.createElement('div'); pane.className = 'emo-pane';
+    pane.innerHTML = EMOS.map(e => `<button data-act="pickEmo" data-e="${e}" aria-label="插入表情 ${e}">${e}</button>`).join('');
+    main.appendChild(pane);
+  }
+  const tb = document.querySelector('[data-act="toggleEmo"]'); if (tb) { tb.setAttribute('aria-expanded', String(state.emoOpen)); tb.classList.toggle('on', state.emoOpen); }
+}
+/* 进行中的文件气泡：900ms 局部推进进度（data-fid 定位，避免整页重绘丢输入焦点） */
+setInterval(() => {
+  Object.entries(CHAT_MSGS).forEach(([key, list]) => list.forEach((m, i) => {
+    if (m.k !== 'file' || m.done) return;
+    m.pct = Math.min(100, m.pct + 4 + Math.random()*7);
+    const bar = document.querySelector(`[data-fid="${key}-${i}"]`), lb = document.querySelector(`[data-flb="${key}-${i}"]`);
+    if (m.pct >= 100) { m.done = true;
+      if (bar) bar.remove();
+      if (lb) lb.outerHTML = '<div class="fst">' + (m.dir==='out' ? '✓ 对方已收到' : '✓ 已保存至本地') + '</div>'; }
+    else { if (bar) bar.style.width = m.pct + '%'; if (lb) lb.textContent = '传输中 ' + Math.round(m.pct) + '% · 断点续传'; }
+  }));
+  /* 会话侧板队列同步推进 */
+  TRANSFERS.forEach(t => { if (!t.done) { t.p = Math.min(100, t.p + 3 + Math.random()*6); if (t.p >= 100) t.done = true; } });
+  const q = document.getElementById('snQueue');
+  if (document.getElementById('session').classList.contains('active') && q) renderQueue();
+}, 900);
+
+/* ================= 事件委托（data-act 统一分发） ================= */
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-act]'); if (!b) return;
+  const act = b.dataset.act;
+  if (b.disabled) return;
+  switch (act) {
+    case 'nav': if (state.emoOpen) state.emoOpen = false; state.page = b.dataset.p; render(); break;
+    case 'fake': fakeToast(b.dataset.m || '原型演示'); break;
+    /* 首页 */
+    case 'directConnect': directConnect(); break;
+    case 'cnTo': document.getElementById('inPwd').value = ''; openDlg2(); document.getElementById('cnPeer').value = b.dataset.id; break;
+    case 'copyPwd': navigator.clipboard?.writeText(TEMP_PWD); fakeToast('临时口令已复制'); break;
+    case 'copyFixed': navigator.clipboard?.writeText(FIXED_PWD || ''); fakeToast('固定口令已复制'); break;
+    case 'openFixed': openDlgFixed(); break;
+    case 'genFixed': document.getElementById('fxPwd').textContent = genPwd(); break;
+    case 'clearFixed': FIXED_PWD = null; render(); fakeToast('固定口令已清除（真实实现删除 tokens.toml 对应条目）'); break;
+    case 'toggleAllow': state.allowConn = !state.allowConn; render(); fakeToast(state.allowConn ? '已接受传入连接' : '已拒绝所有传入连接（默认拒绝语义）'); break;
+    /* 设备页 */
+    case 'dtab': state.dtab = b.dataset.t; render(); break;
+    case 'openDlg': openDlg(); break;
+    case 'treeToggle': state.treeOpen[b.dataset.k] = state.treeOpen[b.dataset.k] === true ? false : true; render(); break; /* 默认收起：undefined→展开、true→收起 */
+    case 'renewShare': fakeToast('续期：重置该条目共享有效期起点（原型演示）'); break;
+    case 'renewChild': fakeToast('续期：重置该设备使用 TTL 墙钟起点（原型演示）'); break;
+    case 'revokeShare': MY_SHARES.splice(+b.dataset.s, 1); render(); fakeToast('条目已回收 · 相关会话已断开'); break;
+    case 'revokeChild': { const s = MY_SHARES[+b.dataset.s]; s.children.splice(+b.dataset.c, 1);
+      if (!s.children.length) MY_SHARES.splice(+b.dataset.s, 1); render(); fakeToast('该设备的授权已回收'); break; }
+    /* 分组页 */
+    case 'gtab': state.dtab2 = b.dataset.t; render(); break;
+    /* 统计页 */
+    case 'stab': state.dtab3 = b.dataset.t; render(); break;
+    /* 设置页 */
+    case 'theme': state.theme = b.dataset.t; fakeToast(b.dataset.t==='system' ? '跟随系统（原型保持浅色）' : (b.dataset.t==='dark' ? '深色主题为视觉探索占位（原型保持浅色）' : '浅色主题')); render(); break;
+    case 'toggleAuto': state.autostart = !state.autostart; render(); break;
+    case 'toggleNotify': state.notify = !state.notify; render(); break;
+    case 'toggleDiscover': state.discover = !state.discover; render(); fakeToast(state.discover ? '局域网发现已开启（应答仅含 PeerId + 地址）' : '局域网发现已关闭（默认）'); break;
+    /* 传输页 */
+    case 'chatTo': state.chatTarget = b.dataset.id; state.emoOpen = false; render(); break;
+    case 'toggleEmo': toggleEmoPane(); break;
+    case 'pickEmo': { const inp = document.getElementById('inChat');
+      /* 只插入表情、不关面板：微信式连续点选，面板由再次点表情按钮关闭 */
+      if (inp) { inp.value += b.dataset.e; inp.focus(); }
+      break; }
+    case 'chatFile': chatFile(); break;
+    case 'chatVoice': chatVoice(); break;
+    case 'chatSend': chatSend(); break;
+    /* 会话窗口 */
+    case 'closeSession': closeSession(); break;
+    case 'toggleSide': document.getElementById('snSide').classList.toggle('open'); break;
+    case 'toggleClip': state.clip = !state.clip; document.getElementById('btnClip').classList.toggle('on', state.clip); fakeToast(state.clip ? '剪贴板同步已开启' : '剪贴板同步已关闭'); break;
+    case 'toggleFull': snFull = !snFull; document.getElementById('session').classList.toggle('full', snFull);
+      document.body.classList.toggle('pd-hidebanner', snFull);
+      document.getElementById('btnFull').classList.toggle('on', snFull); break;
+  }
+});
+/* 连接对话框：会话类型选择 */
+document.getElementById('cnKind').addEventListener('click', e => {
+  const k = e.target.closest('[data-k]'); if (!k) return;
+  document.querySelectorAll('#cnKind button').forEach(x => x.classList.remove('on'));
+  k.classList.add('on'); state.cnKind = k.dataset.k;
+});
+/* 传输页输入框：回车发送 */
+document.addEventListener('keydown', e => {
+  if (e.target?.id === 'inChat' && e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); chatSend(); return; } /* Shift+Enter 保留 textarea 默认换行 */
+  /* Esc 分层关闭：会话 > 对话框 > 表情面板 */
+  if (e.key === 'Escape') {
+    if (document.getElementById('session').classList.contains('active')) { closeSession(); return; }
+    for (const d of ['dlgConnect','dlg','dlgFixed']) if (document.getElementById(d).classList.contains('active')) { document.getElementById(d).classList.remove('active'); return; }
+    if (state.emoOpen) { state.emoOpen = false; render(); }
+    return;
+  }
+  /* 数字键 1-6 切页（输入框内除外） */
+  if (/^[1-6]$/.test(e.key) && !/INPUT|SELECT|TEXTAREA/.test(e.target?.tagName || '')) {
+    state.page = PAGES[+e.key - 1][0]; state.emoOpen = false; render();
+  }
+});
+/* 遮罩点击关闭对话框 */
+['dlgConnect','dlg','dlgFixed'].forEach(id => document.getElementById(id).addEventListener('click', e => { if (e.target.id === id) document.getElementById(id).classList.remove('active'); }));
+
+/* ================= 启动 ================= */
+Object.assign(state, { dtab2:'mine', dtab3:'mine', theme:'light', autostart:true, notify:true });
+render();
+console.info('[PROTOTYPE] Swallowdesk UI 原型 v4 — 内存假数据，仅视觉/交互探索（目标实现形态 Flutter 原生渲染）');
+</script>
+</body>
+</html>
