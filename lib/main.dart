@@ -1,5 +1,8 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'data.dart';
 import 'icons.dart';
@@ -13,6 +16,18 @@ import 'repository.dart';
 import 'theme.dart';
 import 'widgets.dart';
 
+/// 最近连接条目（批次③ AC-2：本地持久化；addr 含 `/p2p/<PeerId>` 段供下次复用）
+class RecentEntry {
+  final String shortId;
+  final String addr;
+  final int ts; // Unix 秒
+  const RecentEntry({required this.shortId, required this.addr, required this.ts});
+
+  Map<String, Object?> toJson() => {'shortId': shortId, 'addr': addr, 'ts': ts};
+  static RecentEntry fromJson(Map<String, Object?> j) => RecentEntry(
+      shortId: j['shortId'] as String, addr: j['addr'] as String, ts: j['ts'] as int);
+}
+
 /// 应用全局状态（内存态；批次①起身份面接基座，其余页面仍为演示数据）
 class AppState extends ChangeNotifier {
   int page = 0; // 0 首页 … 5 设置
@@ -24,7 +39,7 @@ class AppState extends ChangeNotifier {
   // 设置开关（对应基座：接受传入连接 / 局域网发现默认关）
   bool allowConn = true, autoStart = false, notify = true, discover = false;
   int theme = 0; // 0 亮色 1 深色 2 跟随系统（驱动 MaterialApp themeMode + AppColors 双色板）
-  String? fixedPwd; // 本机固定口令（null = 未设置）
+  String? fixedPwd; // 本机固定口令（批次③保留不启用：用户自设固定口令待基座能力）
   // 身份面（批次①）：数据源探测后填充；demoMode=true 时页面显示演示标注
   AppRepository repo = DemoRepository();
   bool demoMode = true;
@@ -32,7 +47,13 @@ class AppState extends ChangeNotifier {
   String peerId = Me.peerId;
   // 实时对端快照（批次② AC-6）：事件只驱动重拉此快照，不携带状态（触发器原则）
   List<PeerSnapshot> peers = const [];
-
+  // 批次③：本机临时口令（内存态；明文仅签发响应可见，重启重签）
+  String? tokenPlain;
+  String? tokenId;
+  // 批次③：最近连接（shared_preferences 持久化，同设备去重置顶，上限 10 条）
+  List<RecentEntry> recents = const [];
+  // 批次③：AUTH 连接进行中（事件驱动等待期间防重入）
+  bool connectBusy = false;
   void commit() => notifyListeners();
 
   /// 会话在线态（批次② AC-6 接真）：Fabric 模式查实时快照；演示模式沿用演示
@@ -42,6 +63,41 @@ class AppState extends ChangeNotifier {
     if (demoMode) return demoOnline;
     if (key.startsWith('g:')) return true;
     return peers.any((p) => p.shortId == key);
+  }
+
+  // ── 最近连接持久化（批次③ AC-2）──
+  static const _recentsKey = 'swallowdesk.recents';
+  static const _recentsLimit = 10;
+
+  /// 启动装载（Fabric 模式才调；脏数据解析失败按空处理，不阻塞启动）
+  Future<void> loadRecents() async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      final raw = sp.getStringList(_recentsKey) ?? const <String>[];
+      final list = <RecentEntry>[];
+      for (final s in raw) {
+        try {
+          list.add(RecentEntry.fromJson(jsonDecode(s) as Map<String, Object?>));
+        } catch (_) {}
+      }
+      recents = list;
+    } catch (e) {
+      debugPrint('[recents] 装载失败，按空处理：$e');
+      recents = const [];
+    }
+  }
+
+  /// 记录一次成功连接：同设备去重（更新 addr/ts）并置顶，上限 10 条
+  Future<void> addRecent(RecentEntry e) async {
+    final rest = [for (final r in recents) if (r.shortId != e.shortId) r];
+    recents = [e, ...rest];
+    if (recents.length > _recentsLimit) recents = recents.sublist(0, _recentsLimit);
+    try {
+      final sp = await SharedPreferences.getInstance();
+      await sp.setStringList(_recentsKey, [for (final r in recents) jsonEncode(r.toJson())]);
+    } catch (err) {
+      debugPrint('[recents] 持久化失败：$err');
+    }
   }
 }
 
@@ -85,6 +141,16 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
       state.shortId = id.shortId;
       state.peerId = id.peerId;
       debugPrint('[backend] 基座数据源就绪 shortId=${id.shortId}');
+      // 批次③：签发本机临时口令（明文仅本次可见，重启重签；失败不阻断身份面）
+      try {
+        final tk = await repo.tempTokenRotate('swallowdesk', 3600);
+        state.tokenPlain = tk.plaintext;
+        state.tokenId = tk.token.id;
+      } catch (e) {
+        debugPrint('[backend] 临时口令签发失败：$e');
+      }
+      // 批次③：装载最近连接（shared_preferences 持久化）
+      await state.loadRecents();
       // 批次②：事件桥只接基座源（演示源空流会立即 onDone，禁止订阅）
       await _bridgeEvents(repo);
     } catch (e) {

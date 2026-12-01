@@ -35,6 +35,33 @@ class PeerSnapshot {
   });
 }
 
+/// 口令条目视图（批次③：绑定层 TokenDto 映射；hash/role 不出绑定层）
+class TokenView {
+  final String id;
+  final String name;
+
+  /// 固定口令（批次③恒 false：用户自设固定口令属演示断层二，首页仅临时口令）
+  final bool fixed;
+
+  /// 0 = 永久；否则 Unix 秒
+  final BigInt expiresAt;
+  final BigInt createdAt;
+  const TokenView({
+    required this.id,
+    required this.name,
+    required this.fixed,
+    required this.expiresAt,
+    required this.createdAt,
+  });
+}
+
+/// 口令签发结果（明文仅本次响应可见，重签/重启后不可再取）
+class TokenIssued {
+  final TokenView token;
+  final String plaintext;
+  const TokenIssued({required this.token, required this.plaintext});
+}
+
 /// 仓库抽象：Swallowdesk 全部真实数据经此层取用，页面不直接触碰绑定包
 abstract class AppRepository {
   /// 拉起数据源，返回本机身份
@@ -45,6 +72,21 @@ abstract class AppRepository {
 
   /// 基座事件流（批次② AC-6）；演示源无事件 → 永不完成的空流
   Stream<fab.NodeEventDto> events();
+
+  /// 轮换临时口令（批次③步骤1）：撤销全部旧临时条目 + 签发新口令，
+  /// 已准入设备（allow 登记）不受影响；明文仅本次响应可见
+  Future<TokenIssued> tempTokenRotate(String name, int expiresSecs);
+
+  /// 口令条目清单（不含哈希与明文）
+  Future<List<TokenView>> tokenList();
+
+  /// 撤销口令（撤销不存在 id 返回 false）
+  Future<bool> tokenRevoke(String id);
+
+  /// 凭对端口令发起 AUTH 连接（批次③步骤2 / AC-2）：addr 须含
+  /// /p2p/<完整PeerId> 段；AUTH-001 = 口令被拒，NET-001 = 对端不可达；
+  /// 成功返回对端完整 PeerId
+  Future<String> connect(String shortId, String addr, String token, int timeoutSecs);
 
   /// 数据源探测：优先基座（绑定包动态库就绪），失败回退演示数据
   static Future<AppRepository> detect() async {
@@ -72,6 +114,23 @@ class DemoRepository implements AppRepository {
   // 演示源无事件（事件桥只接基座源，Stream.empty 立即 onDone 禁止订阅）
   @override
   Stream<fab.NodeEventDto> events() => const Stream.empty();
+
+  // 演示源无口令/连接能力（页面 demoMode 分支不触达，触达即编码错误）
+  @override
+  Future<TokenIssued> tempTokenRotate(String name, int expiresSecs) async =>
+      throw UnsupportedError('演示数据源无口令签发能力');
+
+  @override
+  Future<List<TokenView>> tokenList() async =>
+      throw UnsupportedError('演示数据源无口令清单能力');
+
+  @override
+  Future<bool> tokenRevoke(String id) async =>
+      throw UnsupportedError('演示数据源无口令撤销能力');
+
+  @override
+  Future<String> connect(String shortId, String addr, String token, int timeoutSecs) async =>
+      throw UnsupportedError('演示数据源无 AUTH 连接能力');
 }
 
 /// 基座数据源：经 fabric_flutter 绑定包，进程内自起节点（ADR Option A）
@@ -130,4 +189,38 @@ class FabricRepository implements AppRepository {
 
   @override
   Stream<fab.NodeEventDto> events() => fab.subscribeEvents();
+
+  @override
+  Future<TokenIssued> tempTokenRotate(String name, int expiresSecs) async {
+    final r = await fab.tempTokenRotate(name: name, expiresSecs: expiresSecs);
+    return TokenIssued(
+      token: TokenView(
+        id: r.token.id,
+        name: r.token.name,
+        fixed: r.token.fixed,
+        expiresAt: r.token.expiresAt,
+        createdAt: r.token.createdAt,
+      ),
+      plaintext: r.plaintext,
+    );
+  }
+
+  @override
+  Future<List<TokenView>> tokenList() async => [
+        for (final t in await fab.tokenList())
+          TokenView(
+            id: t.id,
+            name: t.name,
+            fixed: t.fixed,
+            expiresAt: t.expiresAt,
+            createdAt: t.createdAt,
+          ),
+      ];
+
+  @override
+  Future<bool> tokenRevoke(String id) => fab.tokenRevoke(id: id);
+
+  @override
+  Future<String> connect(String shortId, String addr, String token, int timeoutSecs) =>
+      fab.connect(shortId: shortId, addr: addr, token: token, timeoutSecs: timeoutSecs);
 }
