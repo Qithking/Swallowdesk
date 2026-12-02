@@ -17,7 +17,6 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> {
   final idCtl = TextEditingController();
-  final addrCtl = TextEditingController();
   final pwdCtl = TextEditingController();
 
   // 最近连接头像色板（shortId 首字节散列取色，视觉稳定）
@@ -29,7 +28,6 @@ class _HomePageState extends State<HomePage> {
   @override
   void dispose() {
     idCtl.dispose();
-    addrCtl.dispose();
     pwdCtl.dispose();
     super.dispose();
   }
@@ -138,7 +136,7 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  /// 右栏：连接他机（设备代码 + 对端地址 + 口令 → 校验 → AUTH）
+  /// 右栏：连接他机（设备代码 + 口令 → 校验 → AUTH；对端由 mDNS 自动发现，无需地址）
   Widget _paneConnect(BuildContext context) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(22, 18, 22, 16),
@@ -147,10 +145,6 @@ class _HomePageState extends State<HomePage> {
         const SizedBox(height: 14),
         _cnInput(idCtl, hint: '对方设备代码 xxxx-xxxx-xxxx-xxxx', obscure: false),
         const SizedBox(height: 12),
-        Text('对端地址（对端在其传输页可复制监听地址）', style: TextStyle(fontSize: 11, color: AppColors.faint)),
-        const SizedBox(height: 6),
-        _cnInput(addrCtl, hint: '完整 multiaddr（含 /p2p/<PeerId> 段）', obscure: false),
-        const SizedBox(height: 12),
         Text('对端口令（明文仅签发时可见）', style: TextStyle(fontSize: 11, color: AppColors.faint)),
         const SizedBox(height: 6),
         _cnInput(pwdCtl, hint: '口令', obscure: true),
@@ -158,7 +152,7 @@ class _HomePageState extends State<HomePage> {
         MouseRegion(
           cursor: SystemMouseCursors.click,
           child: GestureDetector(
-            onTap: state.connectBusy ? null : () => _directConnect(context, idCtl.text, addrCtl.text, pwdCtl.text),
+            onTap: state.connectBusy ? null : () => _directConnect(context, idCtl.text, pwdCtl.text),
             child: Container(
               width: double.infinity,
               margin: const EdgeInsets.only(top: 14),
@@ -216,19 +210,16 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  /// 直连校验（批次③ AC-2 接真）：格式/必填/自连；演示模式沿用原型假校验
-  void _directConnect(BuildContext context, String rawId, String rawAddr, String pwd) {
+  /// 直连校验（批次③ AC-2 接真；设备代码 id 为唯一对接凭证，地址由基座 mDNS 自动发现）：
+  /// 格式/必填/自连；演示模式沿用原型假校验
+  void _directConnect(BuildContext context, String rawId, String pwd) {
     if (state.demoMode) return _demoConnect(context, rawId, pwd);
     final id = rawId.trim().replaceAll('-', '');
     if (rawId.trim().isEmpty) return showAppToast(context, '请输入对方设备代码');
     if (!rawId.contains('-')) return showAppToast(context, '设备代码格式为 xxxx-xxxx-xxxx-xxxx');
-    if (rawAddr.trim().isEmpty) return showAppToast(context, '请输入对端地址');
-    if (!rawAddr.contains('/p2p/')) {
-      return showAppToast(context, '对端地址须含 /p2p/<PeerId> 段（对端可在其传输页复制）');
-    }
     if (pwd.isEmpty) return showAppToast(context, '请输入对端口令');
     if (id == state.shortId) return showAppToast(context, '不能连接自己');
-    _runConnect(context, id, rawAddr.trim(), pwd);
+    _runConnect(context, id, pwd);
   }
 
   /// 演示模式连接（原型行为保留：假校验 + AUTH 模拟）
@@ -241,20 +232,20 @@ class _HomePageState extends State<HomePage> {
     final p = peerBy(id);
     if (p == null) return showAppToast(context, '设备代码不存在');
     if (!p.online) return showAppToast(context, '该设备当前离线');
-    _openConnect(context, p.shortId, '', prePwd: pwd);
+    _openConnect(context, p.shortId, prePwd: pwd);
   }
 
-  /// 发起 AUTH 连接（批次③步骤2 接真 / AC-2）：绑定层 connect 事件驱动等待；
-  /// 错误段位 AUTH-001 口令被拒 / NET-001 对端不可达；成功写最近连接
-  Future<void> _runConnect(BuildContext context, String shortId, String addr, String token) async {
+  /// 发起 AUTH 连接（批次③步骤2 接真 / AC-2；设备代码 id 为唯一对接凭证，mDNS 自动发现）：
+  /// 错误段位 AUTH-001 口令被拒 / NET-001 未发现或不可达；成功写最近连接
+  Future<void> _runConnect(BuildContext context, String shortId, String token) async {
     if (state.connectBusy) return showAppToast(context, '已有连接请求进行中');
     state.connectBusy = true;
     state.commit();
     try {
-      await state.repo.connect(shortId, addr, token, 10);
+      await state.repo.connect(shortId, token, 15);
       if (!context.mounted) return;
       await state.addRecent(RecentEntry(
-          shortId: shortId, addr: addr, ts: DateTime.now().millisecondsSinceEpoch ~/ 1000));
+          shortId: shortId, ts: DateTime.now().millisecondsSinceEpoch ~/ 1000));
       state.commit();
       showAppToast(context, 'AUTH 通过 · ${formatSid(shortId)} 已准入（会话窗口属后续切片）');
     } catch (e) {
@@ -319,12 +310,12 @@ class _HomePageState extends State<HomePage> {
         ),
         if (p.via != null) Badge(p.via!, kind: p.via == 'RELAY' ? 'relay' : 'ok') else const Badge('离线', kind: 'offb'),
         const SizedBox(width: 10),
-        ActButton('连接', kind: 'blue', icon: 'link', onTap: p.online ? () => _openConnect(context, p.shortId, '') : null),
+        ActButton('连接', kind: 'blue', icon: 'link', onTap: p.online ? () => _openConnect(context, p.shortId) : null),
       ]),
     );
   }
 
-  /// 最近连接行（批次③接真）：shortId + addr + 实时在线态 + 复用连接入口
+  /// 最近连接行（批次③接真）：shortId + 实时在线态 + 复用连接入口
   Widget _recentRow(BuildContext context, RecentEntry rc) {
     final online = state.peerOnline(rc.shortId, false);
     return Padding(
@@ -336,13 +327,13 @@ class _HomePageState extends State<HomePage> {
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text(formatSid(rc.shortId), style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
             const SizedBox(height: 2),
-            Text('${rc.addr} · ${_recentTime(rc.ts)}',
+            Text(_recentTime(rc.ts),
                 style: mono(11, color: AppColors.faint), maxLines: 1, overflow: TextOverflow.ellipsis),
           ]),
         ),
         Badge(online ? '在线' : '离线', kind: online ? 'ok' : 'offb'),
         const SizedBox(width: 10),
-        ActButton('连接', kind: 'blue', icon: 'link', onTap: () => _openConnect(context, rc.shortId, rc.addr)),
+        ActButton('连接', kind: 'blue', icon: 'link', onTap: () => _openConnect(context, rc.shortId)),
       ]),
     );
   }
@@ -362,21 +353,19 @@ class _HomePageState extends State<HomePage> {
     };
   }
 
-  /// 连接对话框（批次③ AC-2 接真）：目标设备 + 对端地址 + 口令 → AUTH；
-  /// 最近连接行复用入口（预填设备代码与地址）；会话类型属会话窗口切片，此处保留原型形态
-  Future<void> _openConnect(BuildContext context, String preId, String preAddr, {String prePwd = ''}) async {
+  /// 连接对话框（批次③ AC-2 接真；设备代码 id 为唯一对接凭证，无需地址）：
+  /// 目标设备 + 口令 → AUTH；最近连接行复用入口（预填设备代码）
+  Future<void> _openConnect(BuildContext context, String preId, {String prePwd = ''}) async {
     final idCtl = TextEditingController(text: preId.isEmpty ? '' : formatSid(preId));
-    final addrCtl = TextEditingController(text: preAddr);
     final pwdCtl = TextEditingController(text: prePwd);
     int kind = 0;
-    final res = await showAppDialog<(String, String, String)>(
+    final res = await showAppDialog<(String, String)>(
       context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setD) => Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
           const DlgHead('发起连接',
               desc: '口令认证（AUTH）→ Gate 白名单准入 → 建立加密子流。未登记的一切资源请求默认拒绝。'),
           DlgField('目标设备', DlgInput(idCtl, hint: '对方设备代码 xxxx-xxxx-xxxx-xxxx')),
-          DlgField('对端地址', DlgInput(addrCtl, hint: '完整 multiaddr，含 /p2p/<完整PeerId> 段')),
           DlgField('对端口令', DlgInput(pwdCtl, hint: '对方签发的口令（明文仅签发时可见）', obscure: true)),
           Text('会话类型', style: TextStyle(fontSize: 11, color: AppColors.faint)),
           const SizedBox(height: 6),
@@ -394,12 +383,8 @@ class _HomePageState extends State<HomePage> {
             onOk: () {
               final id = idCtl.text.replaceAll('-', '').trim();
               if (id.isEmpty) return showAppToast(ctx, '请输入对方设备代码');
-              if (!state.demoMode) {
-                if (addrCtl.text.trim().isEmpty) return showAppToast(ctx, '请输入对端地址');
-                if (!addrCtl.text.contains('/p2p/')) return showAppToast(ctx, '对端地址须含 /p2p/<PeerId> 段');
-              }
               if (pwdCtl.text.isEmpty) return showAppToast(ctx, '请输入对端口令');
-              Navigator.pop(ctx, (id, addrCtl.text.trim(), pwdCtl.text));
+              Navigator.pop(ctx, (id, pwdCtl.text));
             },
           ),
         ]),
@@ -414,7 +399,7 @@ class _HomePageState extends State<HomePage> {
       });
       return;
     }
-    await _runConnect(context, res.$1, res.$2, res.$3);
+    await _runConnect(context, res.$1, res.$2);
   }
 }
 

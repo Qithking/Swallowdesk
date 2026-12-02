@@ -83,10 +83,10 @@ abstract class AppRepository {
   /// 撤销口令（撤销不存在 id 返回 false）
   Future<bool> tokenRevoke(String id);
 
-  /// 凭对端口令发起 AUTH 连接（批次③步骤2 / AC-2）：addr 须含
-  /// /p2p/<完整PeerId> 段；AUTH-001 = 口令被拒，NET-001 = 对端不可达；
-  /// 成功返回对端完整 PeerId
-  Future<String> connect(String shortId, String addr, String token, int timeoutSecs);
+  /// 凭设备代码 + 对端口令发起 AUTH 连接（v1 发现驱动）：对端由基座 mDNS 自动
+  /// 发现（设备代码 id 为唯一对接凭证，无需地址）；AUTH-001 = 口令被拒，
+  /// NET-001 = 未发现/不可达；成功返回对端完整 PeerId
+  Future<String> connect(String shortId, String token, int timeoutSecs);
 
   /// 数据源探测：优先基座（绑定包动态库就绪），失败回退演示数据
   static Future<AppRepository> detect() async {
@@ -129,7 +129,7 @@ class DemoRepository implements AppRepository {
       throw UnsupportedError('演示数据源无口令撤销能力');
 
   @override
-  Future<String> connect(String shortId, String addr, String token, int timeoutSecs) async =>
+  Future<String> connect(String shortId, String token, int timeoutSecs) async =>
       throw UnsupportedError('演示数据源无 AUTH 连接能力');
 }
 
@@ -221,6 +221,6 @@ class FabricRepository implements AppRepository {
   Future<bool> tokenRevoke(String id) => fab.tokenRevoke(id: id);
 
   @override
-  Future<String> connect(String shortId, String addr, String token, int timeoutSecs) =>
-      fab.connect(shortId: shortId, addr: addr, token: token, timeoutSecs: timeoutSecs);
+  Future<String> connect(String shortId, String token, int timeoutSecs) =>
+      fab.connect(shortId: shortId, token: token, timeoutSecs: timeoutSecs);
 }

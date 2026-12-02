@@ -16,16 +16,15 @@ import 'repository.dart';
 import 'theme.dart';
 import 'widgets.dart';
 
-/// 最近连接条目（批次③ AC-2：本地持久化；addr 含 `/p2p/<PeerId>` 段供下次复用）
+/// 最近连接条目（批次③ AC-2：本地持久化；设备代码 id 为唯一对接凭证，无需地址）
 class RecentEntry {
   final String shortId;
-  final String addr;
   final int ts; // Unix 秒
-  const RecentEntry({required this.shortId, required this.addr, required this.ts});
+  const RecentEntry({required this.shortId, required this.ts});
 
-  Map<String, Object?> toJson() => {'shortId': shortId, 'addr': addr, 'ts': ts};
-  static RecentEntry fromJson(Map<String, Object?> j) => RecentEntry(
-      shortId: j['shortId'] as String, addr: j['addr'] as String, ts: j['ts'] as int);
+  Map<String, Object?> toJson() => {'shortId': shortId, 'ts': ts};
+  static RecentEntry fromJson(Map<String, Object?> j) =>
+      RecentEntry(shortId: j['shortId'] as String, ts: j['ts'] as int);
 }
 
 /// 应用全局状态（内存态；批次①起身份面接基座，其余页面仍为演示数据）
@@ -87,7 +86,7 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  /// 记录一次成功连接：同设备去重（更新 addr/ts）并置顶，上限 10 条
+  /// 记录一次成功连接：同设备去重（更新 ts）并置顶，上限 10 条
   Future<void> addRecent(RecentEntry e) async {
     final rest = [for (final r in recents) if (r.shortId != e.shortId) r];
     recents = [e, ...rest];
