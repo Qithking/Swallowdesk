@@ -46,6 +46,10 @@ class AppState extends ChangeNotifier {
   String peerId = Me.peerId;
   // 实时对端快照（批次② AC-6）：事件只驱动重拉此快照，不携带状态（触发器原则）
   List<PeerSnapshot> peers = const [];
+  // 批次⑤：分组域状态（demoMode 分支用演示常量；基座模式走 repository）
+  GroupView? myGroup; // 我的分组（G 面权威视图；未创建 = null）
+  Map<String, GroupView?> joinedGroups = {}; // 连接分组（组 id → 快照；G 不可达 = null）
+  String? groupTokenPlain; // 组口令明文（签发/轮换响应缓存，重启后不可再取——邀请展示用）
   // 批次③：本机临时口令（内存态；明文仅签发响应可见，重启重签）
   String? tokenPlain;
   String? tokenId;
@@ -53,14 +57,51 @@ class AppState extends ChangeNotifier {
   List<RecentEntry> recents = const [];
   // 批次③：AUTH 连接进行中（事件驱动等待期间防重入）
   bool connectBusy = false;
+  // 批次④：设备页双树（源端权限 shares / 消费端授权 grants），事件桥联动重拉
+  List<ShareEntry> shares = const [];
+  List<GrantEntry> grants = const [];
+  // 批次⑥：统计双视图（源端「我的统计」/ 消费端「使用统计」），事件桥联动重拉
+  List<OutStatView> statsOut = const [];
+  List<UseStatView> statsUse = const [];
   void commit() => notifyListeners();
+
+  /// 分组域刷新（批次⑤）：我的分组 + 连接分组清单；演示源跳过（分组页走演示常量）
+  Future<void> refreshGroups() async {
+    final r = repo;
+    if (demoMode || r is! FabricRepository) return;
+    try {
+      myGroup = await r.groupCreated() ? await r.groupMyView() : null;
+      joinedGroups = await r.groupJoinedViews();
+      commit();
+    } catch (e) {
+      // 组域刷新失败不阻断其余页（G 离线时 joinedViews 已按 null 降级）
+      debugPrint('[backend] 分组域刷新失败：$e');
+    }
+  }
+
+  /// 统计双视图刷新（批次⑥ AC-5）：记账面是本地事实，事件驱动重拉；demoMode 跳过
+  Future<void> refreshStats() async {
+    final r = repo;
+    if (demoMode || r is! FabricRepository) return;
+    try {
+      statsOut = await r.outStats();
+      statsUse = await r.useStats();
+      commit();
+    } catch (e) {
+      debugPrint('[backend] 统计刷新失败：$e');
+    }
+  }
 
   /// 会话在线态（批次② AC-6 接真）：Fabric 模式查实时快照；演示模式沿用演示
   /// 常量（demoOnline 为 chatPeerMeta 现状口径）；分组会话（g: 前缀）在线态
-  /// 批次⑤接真，恒按在线呈现
+  /// 批次⑦精确化：我的分组（本端在组内）恒在线；连接分组按快照态（null = G 不可达离线）
   bool peerOnline(String key, bool demoOnline) {
     if (demoMode) return demoOnline;
-    if (key.startsWith('g:')) return true;
+    if (key.startsWith('g:')) {
+      final gid = key.substring(2);
+      if (myGroup?.id == gid) return true;
+      return joinedGroups[gid] != null;
+    }
     return peers.any((p) => p.shortId == key);
   }
 
@@ -97,6 +138,18 @@ class AppState extends ChangeNotifier {
     } catch (err) {
       debugPrint('[recents] 持久化失败：$err');
     }
+  }
+
+  /// 批次④：设备页双树重拉（基座源；事件桥与页面动作完成后调用）
+  Future<void> refreshDeviceTree() async {
+    if (demoMode) return;
+    try {
+      shares = await repo.shares();
+      grants = await repo.grants();
+    } catch (e) {
+      debugPrint('[backend] 设备树拉取失败：$e');
+    }
+    commit();
   }
 }
 
@@ -139,6 +192,10 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
       state.repo = repo;
       state.shortId = id.shortId;
       state.peerId = id.peerId;
+      // 批次④修复：demoMode 必须先于事件桥赋值——refreshDeviceTree 首拉
+      // 在 _bridgeEvents → _refreshPeers 内执行，赋值后置会让首拉读到
+      // 默认 true 被短路，设备树永不装载（GUI 取证确认的初始化时序缺陷）
+      state.demoMode = repo is DemoRepository;
       debugPrint('[backend] 基座数据源就绪 shortId=${id.shortId}');
       // 批次③：签发本机临时口令（明文仅本次可见，重启重签；失败不阻断身份面）
       try {
@@ -160,8 +217,8 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
       state.repo = repo;
       state.shortId = id.shortId;
       state.peerId = id.peerId;
+      state.demoMode = true;
     }
-    state.demoMode = state.repo is DemoRepository;
     state.commit();
   }
 
@@ -191,6 +248,12 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
     } catch (e) {
       debugPrint('[backend] peers 快照拉取失败：$e');
     }
+    // 批次④：设备页双树随事件联动重拉（used 计数等运行态面）
+    await state.refreshDeviceTree();
+    // 批次⑤：分组域随事件联动重拉（成员在线态比对 + 组快照可达性）
+    await state.refreshGroups();
+    // 批次⑥：统计双视图随事件联动重拉（记账在会话关闭时聚合）
+    await state.refreshStats();
   }
 
   @override
@@ -275,6 +338,14 @@ class _AppShellState extends State<AppShell> {
     return KeyEventResult.ignored;
   }
 
+  /// 会话缺省（批次⑦接真）：真实模式取 peers 首个 → 我的分组 → 连接分组，全空返回空串（传输页空态）；demo 沿用假消息键序
+  String _chatFirst(AppState state) {
+    if (state.demoMode) return chatMsgs.keys.first;
+    if (state.peers.isNotEmpty) return state.peers.first.shortId;
+    if (state.myGroup != null) return 'g:${state.myGroup!.id}';
+    return state.joinedGroups.keys.isNotEmpty ? 'g:${state.joinedGroups.keys.first}' : '';
+  }
+
   @override
   Widget build(BuildContext context) {
     return Focus(
@@ -283,7 +354,8 @@ class _AppShellState extends State<AppShell> {
       child: AnimatedBuilder(
         animation: state,
         builder: (context, _) {
-          final chat = state.chatTarget ?? chatMsgs.keys.first;
+          // 会话缺省（批次⑦接真）：用户未选择时取真实清单首个；demo 沿用假消息键序
+          final chat = state.chatTarget ?? _chatFirst(state);
           final page = switch (state.page) {
             0 => HomePage(state: state),
             1 => TransferPage(state: state, current: chat),

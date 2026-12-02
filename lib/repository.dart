@@ -62,6 +62,211 @@ class TokenIssued {
   const TokenIssued({required this.token, required this.plaintext});
 }
 
+/// 源端权限组视图（批次④ AC-3：设备页「我的设备」树；proto×target 分组 + AllowEntry 双 TTL 直传）
+class ShareEntry {
+  final String proto; // 协议号（/peercap/...）
+  final String target;
+
+  /// 共享到期 Unix 秒；null = 不过期（组内取最早非空，保守展示）
+  final BigInt? shareExpiresAt;
+  final List<ShareChildEntry> children;
+  const ShareEntry({
+    required this.proto,
+    required this.target,
+    this.shareExpiresAt,
+    required this.children,
+  });
+}
+
+/// 源端子行（按对端）：使用有效期 + 累计使用次数
+class ShareChildEntry {
+  final String peerId; // 完整 PeerId（续期/回收动作参数）
+  final String shortId; // 设备代码（展示；离线对端回退 sha 派生）
+
+  /// 使用有效期秒（自首用起）；null = 未设置（剩余倒计时为运行态，不暴露）
+  final BigInt? usageTtl;
+  final BigInt used; // 该端对我方资源累计使用次数（peer_summary as_source）
+  const ShareChildEntry({
+    required this.peerId,
+    required this.shortId,
+    this.usageTtl,
+    required this.used,
+  });
+}
+
+/// 消费端授权视图（批次④：out 方向对端 + 本端消费记账；v1 对端授权清单不可读，只展示本地事实）
+class GrantEntry {
+  final String peerId;
+  final String shortId;
+
+  /// fixed-token / temp-token；null = 未登记授权
+  final String? grant;
+  final List<GrantChildEntry> children;
+  const GrantEntry({
+    required this.peerId,
+    required this.shortId,
+    this.grant,
+    required this.children,
+  });
+}
+
+/// 消费端子行（按协议）：本端使用计数 + 最近使用时间
+class GrantChildEntry {
+  final String proto; // 协议号
+  final BigInt used; // 本端使用该端资源的次数
+  final BigInt lastAt; // 最近一次使用（Unix 秒）
+  const GrantChildEntry({required this.proto, required this.used, required this.lastAt});
+}
+
+/// 组成员视图（批次⑤ AC-4：G 面权威视图 / 成员面快照统一成员行）
+class GroupMemberView {
+  final String peerId;
+  final String shortId;
+
+  /// admin / member
+  final String role;
+
+  /// 加入时间（Unix 秒）
+  final BigInt joinedAt;
+  const GroupMemberView({
+    required this.peerId,
+    required this.shortId,
+    required this.role,
+    required this.joinedAt,
+  });
+}
+
+/// 组权限池条目视图（owner×proto×target + 双 TTL；0 = 不过期，7.4 口径）
+class GroupEntryView {
+  /// 登记方完整 PeerId（"我共享的"判定 = owner == 本端 peerId）
+  final String owner;
+  final String proto;
+  final String target;
+  final BigInt usageTtlSecs;
+  final BigInt shareTtlSecs;
+  final BigInt registeredAt;
+
+  /// 共享到期 Unix 秒；0 = 不过期
+  final BigInt shareExpiresAt;
+  const GroupEntryView({
+    required this.owner,
+    required this.proto,
+    required this.target,
+    required this.usageTtlSecs,
+    required this.shareTtlSecs,
+    required this.registeredAt,
+    required this.shareExpiresAt,
+  });
+}
+
+/// 组视图（组 id = G 短 id；组名基座无承载，展示层用组 id 不造数据）
+class GroupView {
+  final String id;
+
+  /// 本端在组内角色：admin / member
+  final String role;
+  final BigInt revision;
+  final List<GroupMemberView> members;
+  final List<GroupEntryView> entries;
+  const GroupView({
+    required this.id,
+    required this.role,
+    required this.revision,
+    required this.members,
+    required this.entries,
+  });
+}
+
+/// 统计四元组（批次⑥ AC-5；FR-STAT-03：次数/字节/时长/最近一次）
+class UsageQuadView {
+  final BigInt count;
+  final BigInt bytes;
+  final BigInt secs;
+  final BigInt lastAt;
+  const UsageQuadView({
+    required this.count,
+    required this.bytes,
+    required this.secs,
+    required this.lastAt,
+  });
+}
+
+/// 源端统计行（批次⑥ AC-5：proto 聚合四元组 + 谁在使用明细；「我的统计」数据源）
+class OutStatView {
+  final String proto;
+
+  /// 使用设备数（distinct consumer）
+  final int peers;
+  final BigInt count;
+  final BigInt bytes;
+  final BigInt secs;
+  final BigInt lastAt;
+  final List<UsageUserView> users;
+  const OutStatView({
+    required this.proto,
+    required this.peers,
+    required this.count,
+    required this.bytes,
+    required this.secs,
+    required this.lastAt,
+    required this.users,
+  });
+}
+
+/// 源端明细行：一个消费端在本权限上的用量
+class UsageUserView {
+  final String peerId;
+  final String shortId;
+  final BigInt count;
+  final BigInt bytes;
+  final BigInt secs;
+  final BigInt lastAt;
+  const UsageUserView({
+    required this.peerId,
+    required this.shortId,
+    required this.count,
+    required this.bytes,
+    required this.secs,
+    required this.lastAt,
+  });
+}
+
+/// 消费端统计卡（owner 聚合四元组 + 权限行；「使用统计」数据源）
+class UseStatView {
+  final String peerId;
+  final String shortId;
+  final BigInt count;
+  final BigInt bytes;
+  final BigInt secs;
+  final BigInt lastAt;
+  final List<UseRowView> rows;
+  const UseStatView({
+    required this.peerId,
+    required this.shortId,
+    required this.count,
+    required this.bytes,
+    required this.secs,
+    required this.lastAt,
+    required this.rows,
+  });
+}
+
+/// 消费端行：本端使用某权限的用量（proto 聚合四元组）
+class UseRowView {
+  final String proto;
+  final BigInt count;
+  final BigInt bytes;
+  final BigInt secs;
+  final BigInt lastAt;
+  const UseRowView({
+    required this.proto,
+    required this.count,
+    required this.bytes,
+    required this.secs,
+    required this.lastAt,
+  });
+}
+
 /// 仓库抽象：Swallowdesk 全部真实数据经此层取用，页面不直接触碰绑定包
 abstract class AppRepository {
   /// 拉起数据源，返回本机身份
@@ -87,6 +292,61 @@ abstract class AppRepository {
   /// 发现（设备代码 id 为唯一对接凭证，无需地址）；AUTH-001 = 口令被拒，
   /// NET-001 = 未发现/不可达；成功返回对端完整 PeerId
   Future<String> connect(String shortId, String token, int timeoutSecs);
+
+  /// 源端权限树（批次④ AC-3：allow.toml 视图 + 快照对端聚合；通配条目已扩展为全部对端）
+  Future<List<ShareEntry>> shares();
+
+  /// 消费端授权树（out 方向对端 + 本端消费记账视图）
+  Future<List<GrantEntry>> grants();
+
+  /// 添加权限：peer×proto×target + 双 TTL（秒；0 = 不过期不设置），与 CLI allow add 同落盘路径
+  Future<void> allowAdd(String peerId, String proto, String target, int usageTtlSecs, int shareTtlSecs);
+
+  /// 使用有效期续期：重置首用墙钟（peerId 传 '*' 为设备页一级行整组重置）
+  Future<void> allowRenew(String peerId, String proto, String target);
+
+  /// 回收权限：条目下线 + 断开在建会话（peerId 传 '*' 为整组跨端下线；0 命中抛错）
+  Future<void> allowRevoke(String peerId, String proto, String target);
+
+  // ---- 统计域（批次⑥ AC-5）----
+
+  /// 源端统计视图（proto 聚合四元组；记账在会话关闭时聚合，事件驱动重拉）
+  Future<List<OutStatView>> outStats();
+
+  /// 消费端统计视图（按设备聚合；UI 特化"文件数"无承载 → 行内流量·时长四元组口径）
+  Future<List<UseStatView>> useStats();
+
+  // ---- 组域（批次⑤ AC-4）----
+
+  /// 是否已创建分组（组口令记录存在 = 已创建，plan R1 口径）
+  Future<bool> groupCreated();
+
+  /// 创建分组 = 签发组口令（固定 id "group"，明文一次性；已创建抛错——轮换用 groupRotate）
+  Future<TokenIssued> groupCreate();
+
+  /// 组口令轮换（管理员；新明文一次性；基座断开全部成员连接并复位组认证态）
+  Future<TokenIssued> groupRotate();
+
+  /// 我的组视图（G 面权威视图）
+  Future<GroupView> groupMyView();
+
+  /// 凭组 id + 组口令入组（addr 空走发现驱动；AUTH 通过自动入组）→ 快照返回
+  Future<GroupView> groupJoin(String groupId, String addr, String token, int timeoutSecs);
+
+  /// 加入的组视图清单（组 id → 快照；G 不可达 = null，R4 不造数据）
+  Future<Map<String, GroupView?>> groupJoinedViews();
+
+  /// 组池登记（双 TTL 秒，0 = 不过期；同 owner×proto×target 幂等覆盖）
+  Future<BigInt> groupGrant(String groupId, String proto, String target, int usageTtlSecs, int shareTtlSecs);
+
+  /// 组池撤销（条目不存在返回 null）
+  Future<BigInt?> groupRevoke(String groupId, String proto, String target);
+
+  /// 退出分组（管理员不可退出）；成功后删除本地条目（重启不再恢复）
+  Future<BigInt> groupLeave(String groupId);
+
+  /// 移除成员（管理员；条目整批回收 + 断开其连接）
+  Future<BigInt?> groupRemoveMember(String groupId, String targetShortId);
 
   /// 数据源探测：优先基座（绑定包动态库就绪），失败回退演示数据
   static Future<AppRepository> detect() async {
@@ -131,6 +391,68 @@ class DemoRepository implements AppRepository {
   @override
   Future<String> connect(String shortId, String token, int timeoutSecs) async =>
       throw UnsupportedError('演示数据源无 AUTH 连接能力');
+
+  // 演示源无权限树/管理能力（页面 demoMode 分支用演示常量，触达即编码错误）
+  @override
+  Future<List<ShareEntry>> shares() async => const [];
+
+  @override
+  Future<List<GrantEntry>> grants() async => const [];
+
+  @override
+  Future<void> allowAdd(String peerId, String proto, String target, int usageTtlSecs, int shareTtlSecs) async =>
+      throw UnsupportedError('演示数据源无权限管理能力');
+
+  @override
+  Future<void> allowRenew(String peerId, String proto, String target) async =>
+      throw UnsupportedError('演示数据源无权限管理能力');
+
+  @override
+  Future<void> allowRevoke(String peerId, String proto, String target) async =>
+      throw UnsupportedError('演示数据源无权限管理能力');
+
+  // 演示源无统计视图（页面 demoMode 分支用演示常量，触达即编码错误）
+  @override
+  Future<List<OutStatView>> outStats() async => throw UnsupportedError('演示数据源无统计能力');
+
+  @override
+  Future<List<UseStatView>> useStats() async => throw UnsupportedError('演示数据源无统计能力');
+
+  // 演示源无组域能力（页面 demoMode 分支用演示常量，触达即编码错误）
+  @override
+  Future<bool> groupCreated() async => throw UnsupportedError('演示数据源无组域能力');
+
+  @override
+  Future<TokenIssued> groupCreate() async => throw UnsupportedError('演示数据源无组域能力');
+
+  @override
+  Future<TokenIssued> groupRotate() async => throw UnsupportedError('演示数据源无组域能力');
+
+  @override
+  Future<GroupView> groupMyView() async => throw UnsupportedError('演示数据源无组域能力');
+
+  @override
+  Future<GroupView> groupJoin(String groupId, String addr, String token, int timeoutSecs) async =>
+      throw UnsupportedError('演示数据源无组域能力');
+
+  @override
+  Future<Map<String, GroupView?>> groupJoinedViews() async =>
+      throw UnsupportedError('演示数据源无组域能力');
+
+  @override
+  Future<BigInt> groupGrant(String groupId, String proto, String target, int usageTtlSecs, int shareTtlSecs) async =>
+      throw UnsupportedError('演示数据源无组域能力');
+
+  @override
+  Future<BigInt?> groupRevoke(String groupId, String proto, String target) async =>
+      throw UnsupportedError('演示数据源无组域能力');
+
+  @override
+  Future<BigInt> groupLeave(String groupId) async => throw UnsupportedError('演示数据源无组域能力');
+
+  @override
+  Future<BigInt?> groupRemoveMember(String groupId, String targetShortId) async =>
+      throw UnsupportedError('演示数据源无组域能力');
 }
 
 /// 基座数据源：经 fabric_flutter 绑定包，进程内自起节点（ADR Option A）
@@ -223,4 +545,198 @@ class FabricRepository implements AppRepository {
   @override
   Future<String> connect(String shortId, String token, int timeoutSecs) =>
       fab.connect(shortId: shortId, token: token, timeoutSecs: timeoutSecs);
+
+  @override
+  Future<List<ShareEntry>> shares() async => [
+        for (final s in await fab.allowEntries())
+          ShareEntry(
+            proto: s.proto,
+            target: s.target,
+            shareExpiresAt: s.shareExpiresAt,
+            children: [
+              for (final c in s.children)
+                ShareChildEntry(
+                  peerId: c.peerId,
+                  shortId: c.shortId,
+                  usageTtl: c.usageTtl,
+                  used: c.used,
+                ),
+            ],
+          ),
+      ];
+
+  @override
+  Future<List<GrantEntry>> grants() async => [
+        for (final g in await fab.grants())
+          GrantEntry(
+            peerId: g.peerId,
+            shortId: g.shortId,
+            grant: g.grant,
+            children: [
+              for (final c in g.children)
+                GrantChildEntry(proto: c.proto, used: c.used, lastAt: c.lastAt),
+            ],
+          ),
+      ];
+
+  @override
+  Future<void> allowAdd(String peerId, String proto, String target, int usageTtlSecs, int shareTtlSecs) =>
+      fab.allowAdd(
+        peerId: peerId,
+        proto: proto,
+        target: target,
+        usageTtlSecs: BigInt.from(usageTtlSecs),
+        shareTtlSecs: BigInt.from(shareTtlSecs),
+      );
+
+  @override
+  Future<void> allowRenew(String peerId, String proto, String target) =>
+      fab.allowRenew(peerId: peerId, proto: proto, target: target);
+
+  @override
+  Future<void> allowRevoke(String peerId, String proto, String target) =>
+      fab.allowRevoke(peerId: peerId, proto: proto, target: target);
+
+  // ---- 统计域（批次⑥ AC-5）----
+
+  @override
+  Future<List<OutStatView>> outStats() async => [
+        for (final o in await fab.usageOutStats())
+          OutStatView(
+            proto: o.proto,
+            peers: o.peers,
+            count: o.count,
+            bytes: o.bytes,
+            secs: o.secs,
+            lastAt: o.lastAt,
+            users: [
+              for (final u in o.users)
+                UsageUserView(
+                  peerId: u.peerId,
+                  shortId: u.shortId,
+                  count: u.count,
+                  bytes: u.bytes,
+                  secs: u.secs,
+                  lastAt: u.lastAt,
+                ),
+            ],
+          ),
+      ];
+
+  @override
+  Future<List<UseStatView>> useStats() async => [
+        for (final g in await fab.usageUseStats())
+          UseStatView(
+            peerId: g.peerId,
+            shortId: g.shortId,
+            count: g.count,
+            bytes: g.bytes,
+            secs: g.secs,
+            lastAt: g.lastAt,
+            rows: [
+              for (final r in g.rows)
+                UseRowView(
+                  proto: r.proto,
+                  count: r.count,
+                  bytes: r.bytes,
+                  secs: r.secs,
+                  lastAt: r.lastAt,
+                ),
+            ],
+          ),
+      ];
+
+  // ---- 组域（批次⑤ AC-4）----
+
+  @override
+  Future<bool> groupCreated() => fab.groupCreated();
+
+  @override
+  Future<TokenIssued> groupCreate() async {
+    final r = await fab.groupCreate();
+    return _issued(r);
+  }
+
+  @override
+  Future<TokenIssued> groupRotate() async {
+    final r = await fab.groupRotate();
+    return _issued(r);
+  }
+
+  @override
+  Future<GroupView> groupMyView() async => _groupView(await fab.groupMyView());
+
+  @override
+  Future<GroupView> groupJoin(String groupId, String addr, String token, int timeoutSecs) async =>
+      _groupView(await fab.groupJoin(
+        groupId: groupId,
+        addr: addr,
+        token: token,
+        timeoutSecs: timeoutSecs,
+      ));
+
+  @override
+  Future<Map<String, GroupView?>> groupJoinedViews() async => {
+        for (final (gid, view) in await fab.groupJoinedViews())
+          gid: view == null ? null : _groupView(view),
+      };
+
+  @override
+  Future<BigInt> groupGrant(String groupId, String proto, String target, int usageTtlSecs, int shareTtlSecs) =>
+      fab.groupGrant(
+        groupId: groupId,
+        proto: proto,
+        target: target,
+        usageTtlSecs: BigInt.from(usageTtlSecs),
+        shareTtlSecs: BigInt.from(shareTtlSecs),
+      );
+
+  @override
+  Future<BigInt?> groupRevoke(String groupId, String proto, String target) =>
+      fab.groupRevoke(groupId: groupId, proto: proto, target: target);
+
+  @override
+  Future<BigInt> groupLeave(String groupId) => fab.groupLeave(groupId: groupId);
+
+  @override
+  Future<BigInt?> groupRemoveMember(String groupId, String targetShortId) =>
+      fab.groupRemoveMember(groupId: groupId, targetShortId: targetShortId);
+
+  TokenIssued _issued(fab.TokenCreated r) => TokenIssued(
+        token: TokenView(
+          id: r.token.id,
+          name: r.token.name,
+          fixed: r.token.fixed,
+          expiresAt: r.token.expiresAt,
+          createdAt: r.token.createdAt,
+        ),
+        plaintext: r.plaintext,
+      );
+
+  GroupView _groupView(fab.GroupViewDto g) => GroupView(
+        id: g.id,
+        role: g.role,
+        revision: g.revision,
+        members: [
+          for (final m in g.members)
+            GroupMemberView(
+              peerId: m.peerId,
+              shortId: m.shortId,
+              role: m.role,
+              joinedAt: m.joinedAt,
+            ),
+        ],
+        entries: [
+          for (final e in g.entries)
+            GroupEntryView(
+              owner: e.owner,
+              proto: e.proto,
+              target: e.target,
+              usageTtlSecs: e.usageTtlSecs,
+              shareTtlSecs: e.shareTtlSecs,
+              registeredAt: e.registeredAt,
+              shareExpiresAt: e.shareExpiresAt,
+            ),
+        ],
+      );
 }

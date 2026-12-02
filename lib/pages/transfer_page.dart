@@ -56,9 +56,71 @@ class _TransferPageState extends State<TransferPage> {
     if (changed && mounted) setState(() {});
   }
 
+  /// 会话清单（批次⑦接真）：demo 沿用假消息键序；Fabric 模式 = 实时对端 + 我的分组 + 连接分组
+  List<String> _convKeys() {
+    final st = widget.state;
+    if (st.demoMode) return chatMsgs.keys.toList();
+    final keys = [for (final p in st.peers) p.shortId];
+    if (st.myGroup != null) keys.add('g:${st.myGroup!.id}');
+    // 连接分组快照 null（G 不可达）也保留键位，元信息按离线呈现
+    keys.addAll([for (final gid in st.joinedGroups.keys) 'g:$gid']);
+    return keys;
+  }
+
+  /// 会话元信息（批次⑦接真）：demo 沿用 chatPeerMeta；Fabric 模式从真实快照构造。
+  /// 基座无对端名称/组名承载 → 设备名=短 id 分组格式、组名=组 id（不造数据）
+  ({String name, String avc, bool online, String sub}) _metaOf(String key) {
+    final st = widget.state;
+    if (st.demoMode) return chatPeerMeta(key);
+    if (key.startsWith('g:')) {
+      final gid = key.substring(2);
+      const gavc = '#7d5bd6';
+      if (st.myGroup?.id == gid) {
+        return (name: '组 ${formatSid(gid)}', avc: gavc, online: true, sub: '分组 · ${st.myGroup!.members.length} 成员');
+      }
+      final jv = st.joinedGroups[gid];
+      return jv != null
+          ? (name: '组 ${formatSid(gid)}', avc: gavc, online: true, sub: '分组 · ${jv.members.length} 成员')
+          : (name: '组 ${formatSid(gid)}', avc: gavc, online: false, sub: '分组 · G 不可达');
+    }
+    for (final p in st.peers) {
+      if (p.shortId == key) {
+        return (
+          name: formatSid(key),
+          avc: '#5b8df0',
+          online: true,
+          sub: '${p.direction == 'out' ? '出站' : '入站'} · ${p.viaRelay ? '经中继' : '直连'}',
+        );
+      }
+    }
+    return (name: '未知设备', avc: '#999999', online: false, sub: '');
+  }
+
   @override
   Widget build(BuildContext context) {
-    final meta = chatPeerMeta(target);
+    // Fabric 空态：真实会话清单为空（无对端无分组）→ 右栏提示
+    if (!widget.state.demoMode && _convKeys().isEmpty) {
+      return Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        _buildSide(context),
+        Expanded(
+          child: Container(
+            decoration: BoxDecoration(
+              color: AppColors.panel,
+              border: Border(left: BorderSide(color: AppColors.line)),
+            ),
+            alignment: Alignment.center,
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              LineIcon('inbox', size: 28, color: AppColors.faint),
+              const SizedBox(height: 10),
+              Text('暂无会话', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: AppColors.dim)),
+              const SizedBox(height: 4),
+              Text('连接对端或加入分组后可发起传输', style: TextStyle(fontSize: 11, color: AppColors.faint)),
+            ]),
+          ),
+        ),
+      ]);
+    }
+    final meta = _metaOf(target);
     // 批次②接真：在线态经 state.peerOnline（Fabric 查实时快照 / demo 沿用常量）
     final online = widget.state.peerOnline(target, meta.online);
     return Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -113,7 +175,7 @@ class _TransferPageState extends State<TransferPage> {
         Expanded(
           child: ListView(
             padding: const EdgeInsets.symmetric(horizontal: 6),
-            children: [for (final key in chatMsgs.keys) _chatItem(context, key)],
+            children: [for (final key in _convKeys()) _chatItem(context, key)],
           ),
         ),
       ]),
@@ -121,7 +183,7 @@ class _TransferPageState extends State<TransferPage> {
   }
 
   Widget _chatItem(BuildContext context, String key) {
-    final meta = chatPeerMeta(key);
+    final meta = _metaOf(key);
     final msgs = chatMsgs[key] ?? const [];
     final sel = key == target;
     final last = msgs.isEmpty ? null : msgs.last;
@@ -193,7 +255,9 @@ class _TransferPageState extends State<TransferPage> {
         const SizedBox(width: 8),
         Badge(isGroup ? 'GROUP' : (online ? '在线' : '离线'), kind: isGroup ? 'purple' : (online ? 'ok' : 'offb')),
         const SizedBox(width: 6),
-        Badge('RELAY', kind: 'relay'),
+        // RELAY 徽标（批次⑦接真）：demo 沿用原型恒显；Fabric 设备按 via_relay 快照，分组会话不显示
+        if (widget.state.demoMode || (!target.startsWith('g:') && widget.state.peers.any((p) => p.shortId == target && p.viaRelay)))
+          Badge('RELAY', kind: 'relay'),
         const Spacer(),
         Flexible(child: Text(target.startsWith('g:') ? target.substring(2) : target, style: mono(10.5, color: AppColors.faint), maxLines: 1, overflow: TextOverflow.ellipsis)),
       ]),
@@ -208,12 +272,27 @@ class _TransferPageState extends State<TransferPage> {
     });
     return Container(
       color: AppColors.chatFlow,
-      child: ListView.builder(
-        controller: flowCtl,
-        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
-        itemCount: msgs.length,
-        itemBuilder: (context, i) => _msgRow(context, msgs[i], meta),
-      ),
+      child: Column(children: [
+        // 演示断层一标注（AC-7）：消息面尚未接通基座，气泡内容为原型假数据
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+          decoration: BoxDecoration(color: AppColors.panel, border: Border(bottom: BorderSide(color: AppColors.line))),
+          child: Row(children: [
+            const Badge('演示', kind: 'offb'),
+            const SizedBox(width: 6),
+            Expanded(child: Text('消息收发为原型演示数据（尚未接通基座消息面）', style: TextStyle(fontSize: 10.5, color: AppColors.faint), maxLines: 1, overflow: TextOverflow.ellipsis)),
+          ]),
+        ),
+        Expanded(
+          child: ListView.builder(
+            controller: flowCtl,
+            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
+            itemCount: msgs.length,
+            itemBuilder: (context, i) => _msgRow(context, msgs[i], meta),
+          ),
+        ),
+      ]),
     );
   }
 
