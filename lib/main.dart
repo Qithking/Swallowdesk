@@ -367,6 +367,17 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
       } catch (e) {
         debugPrint('[backend] 临时口令签发失败：$e');
       }
+      // 2026-12-03 双实例实测修复：固定口令设置态回读——tokenFixedSet 仅在
+      // 内存标记 fixedPwd，重启后首页恒显"未设置"；从基座 tokenList 回读
+      // fixed 存在性补齐（明文仍不出基座，只回读"是否已设置"）
+      if (!state.demoMode) {
+        try {
+          final tokens = await repo.tokenList();
+          if (tokens.any((t) => t.fixed)) state.fixedPwd = 'set';
+        } catch (e) {
+          debugPrint('[backend] 固定口令状态回读失败：$e');
+        }
+      }
       // 批次③：装载最近连接（shared_preferences 持久化）
       await state.loadRecents();
       // 批次②：接收目录恢复（Rust 默认值 → 用户上一次选择覆盖；失败不阻断）
