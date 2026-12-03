@@ -1,0 +1,136 @@
+# 发布构建（tag v* 触发；资产命名与 release.sh download_latest 资产口径一致）
+# 资产：swallowdesk-{tag}-{triple}.zip（macOS 双架构 Flutter 应用包）
+#   菜单 1/2 = macOS Apple Silicon / Intel（aarch64 / x86_64-apple-darwin）
+#   菜单 3/4 = Linux / Windows 暂未接入：linux/ windows/ Runner 目录尚未做基座
+#   dylib 集成（仅 macOS 走 Xcode Bundle Framework phase），待平台适配后按同口径扩展
+# 构建流程（与本地一致）：
+#   1. 绑定包 dylib：cargo build -p fabric_flutter（workspace 根 Cargo.toml）。
+#      该包跨仓 path 依赖兄弟仓 SwallowP2p/crates/fabric → CI 经 checkout 到
+#      workspace 子目录后 symlink 到上级，补齐相对路径；两仓 main 同步推进。
+#   2. dylib 归位 target/release/（pbxproj "Bundle Framework" phase 按
+#      ../target/release/libfabric_flutter.dylib 引用复制嵌入 app bundle）
+#   3. Flutter 构建：macos-latest 为 ARM runner，x86_64 经 Xcode 交叉编译；
+#      目标架构经 Release.xcconfig 追加 ARCHS 覆盖（工程未显式设 ARCHS，xcconfig 生效），
+#      双架构各构建一次（Flutter 无单次多架构开关）
+# 产物未做开发者签名（runner 无证书），首次打开需右键打开或 xattr -cr 解除 Gatekeeper
+name: release
+run-name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # 基座兄弟仓（native/fabric_flutter → ../../../SwallowP2p/crates/fabric）：
+      # checkout 到 workspace 子目录，symlink 到上级补齐跨仓相对路径
+      - uses: actions/checkout@v4
+        with:
+          repository: Qithking/SwallowP2p
+          path: p2p
+      - name: 补齐基座兄弟仓相对路径
+        run: ln -sfn "$GITHUB_WORKSPACE/p2p" "$GITHUB_WORKSPACE/../SwallowP2p"
+
+      - name: 安装 Rust 工具链（含 macOS 双架构目标）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: 'aarch64-apple-darwin x86_64-apple-darwin'
+
+      - name: 缓存 cargo 依赖
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release
+
+      - name: 安装 Flutter 3.50.1（与本地开发版本一致）
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.1'
+          channel: 'stable'
+          cache: true
+
+      # 逐架构顺序构建：dylib → 归位 Bundle Framework 引用路径 → Flutter → 打包。
+      # zip 必须保留 framework 内 symlink（-y），否则 app 包结构损坏无法启动
+      - name: 构建并打包（macOS 双架构）
+        run: |
+          TAG="${{ github.ref_name }}"
+          mkdir -p release_dist target/release
+          for pair in "arm64 aarch64-apple-darwin" "x86_64 x86_64-apple-darwin"; do
+            set -- $pair
+            arch="$1"; triple="$2"
+            # Xcode 目标架构：先清上轮 ARCHS 行再追加覆盖（xcconfig 级覆盖）
+            sed -i '' '/^ARCHS =/d' macos/Runner/Configs/Release.xcconfig
+            echo "ARCHS = $arch" >> macos/Runner/Configs/Release.xcconfig
+            cargo build --release -p fabric_flutter --target "$triple"
+            cp "target/${triple}/release/libfabric_flutter.dylib" \
+               "target/release/libfabric_flutter.dylib"
+            flutter build macos --release
+            APP=build/macos/Build/Products/Release/swallowdesk.app
+            test -d "$APP"
+            zip -qry "release_dist/swallowdesk-${TAG}-${triple}.zip" "$APP"
+          done
+          sed -i '' '/^ARCHS =/d' macos/Runner/Configs/Release.xcconfig
+          ls -l release_dist
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: swallowdesk-${{ github.ref_name }}-macos
+          path: release_dist/swallowdesk-*.zip
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      # 全历史 checkout（提交清单需要上一 tag → 本次 tag 的完整 log）
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 下载全部构建产物
+        uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          pattern: swallowdesk-${{ github.ref_name }}-*
+          path: dist
+
+      # Release 描述：上一 tag → 本次 tag 的提交清单（hash 短链自动渲染 + 修改说明；
+      # 首次发布无前驱 tag 时列出全部历史；上限 50 条防超长）
+      - name: 生成提交清单（release-notes.md）
+        run: |
+          TAG="${{ github.ref_name }}"
+          PREV=$(git describe --tags --abbrev=0 "${TAG}~1" 2>/dev/null || true)
+          if [ -n "$PREV" ]; then
+            RANGE="${PREV}..HEAD"
+            HEADER="## 本版本提交（${PREV} → ${TAG}）"
+          else
+            RANGE="HEAD"
+            HEADER="## 本版本提交（${TAG} 首个版本，全部历史）"
+          fi
+          {
+            echo "$HEADER"
+            echo ""
+            git log "$RANGE" --pretty=format:'- %h %s' | head -50
+            echo ""
+            echo ""
+            echo "Full Changelog: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV:+${PREV}...}${TAG}"
+          } > release-notes.md
+          cat release-notes.md
+
+      - name: 创建 GitHub Release 并上传资产
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd dist
+          gh release create "${{ github.ref_name }}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Swallowdesk ${{ github.ref_name }}" \
+            --notes-file ../release-notes.md \
+            swallowdesk-*.zip
