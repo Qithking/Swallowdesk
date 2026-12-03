@@ -57,12 +57,18 @@ class AppState extends ChangeNotifier {
   List<RecentEntry> recents = const [];
   // 批次③：AUTH 连接进行中（事件驱动等待期间防重入）
   bool connectBusy = false;
+  // 批次②：会话域（气泡数据源 = 各会话键位下的消息列表；key = 设备 shortId）
+  Map<String, List<ChatMsg>> liveMsgs = {};
+  String recvDirPath = '~/Downloads/Swallowdesk';
+  final Set<String> _histLoaded = {}; // 会话历史懒装载标记
   // 批次④：设备页双树（源端权限 shares / 消费端授权 grants），事件桥联动重拉
   List<ShareEntry> shares = const [];
   List<GrantEntry> grants = const [];
   // 批次⑥：统计双视图（源端「我的统计」/ 消费端「使用统计」），事件桥联动重拉
   List<OutStatView> statsOut = const [];
   List<UseStatView> statsUse = const [];
+  // 批次③：屏幕共享进行中（传输页 monitor 工具按钮状态：on=再点即停止）
+  bool castSharing = false;
   void commit() => notifyListeners();
 
   /// 分组域刷新（批次⑤）：我的分组 + 连接分组清单；演示源跳过（分组页走演示常量）
@@ -140,6 +146,72 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  // ── 会话域（批次② AC-2/AC-3：消息流 + 历史持久化 + 接收目录）──
+  static const _chatHistPrefix = 'swallowdesk.chat.';
+  static const _chatHistLimit = 200; // 决议 3：聊天历史仅本地，每会话上限 200 条
+  static const _recvDirKey = 'swallowdesk.recvDir';
+
+  /// 会话消息列表（懒初始化）
+  List<ChatMsg> msgsOf(String key) => liveMsgs.putIfAbsent(key, () => []);
+
+  /// 打开会话时懒装载本地历史（决议 3：JSON 每会话一 key，脏数据按空处理不阻塞）
+  Future<void> ensureHistory(String key) async {
+    if (_histLoaded.contains(key)) return;
+    _histLoaded.add(key);
+    try {
+      final sp = await SharedPreferences.getInstance();
+      final raw = sp.getStringList('$_chatHistPrefix$key') ?? const <String>[];
+      final hist = <ChatMsg>[];
+      for (final s in raw) {
+        try {
+          hist.add(ChatMsg.fromJson(jsonDecode(s) as Map<String, Object?>));
+        } catch (_) {}
+      }
+      // 事件桥可能已先落实时消息：历史在前合并，避免丢气泡
+      final cur = liveMsgs[key];
+      liveMsgs[key] = [...hist, ...?cur];
+      if (cur != null && cur.isNotEmpty) commit();
+    } catch (e) {
+      debugPrint('[chat] 历史装载失败 $key：$e');
+    }
+  }
+
+  /// 追加一条消息（收/发共用）+ 落盘
+  Future<void> addLiveMsg(String key, ChatMsg m) async {
+    msgsOf(key).add(m);
+    commit();
+    await saveHistory(key);
+  }
+
+  /// 会话消息落盘（限 200 条，超出裁剪最旧）
+  Future<void> saveHistory(String key) async {
+    try {
+      final msgs = liveMsgs[key];
+      if (msgs == null) return;
+      final trimmed =
+          msgs.length > _chatHistLimit ? msgs.sublist(msgs.length - _chatHistLimit) : msgs;
+      final sp = await SharedPreferences.getInstance();
+      await sp.setStringList(
+          '$_chatHistPrefix$key', [for (final m in trimmed) jsonEncode(m.toJson())]);
+    } catch (e) {
+      debugPrint('[chat] 历史落盘失败 $key：$e');
+    }
+  }
+
+  /// 更改接收目录（设置页；基座运行期生效 + shared_preferences 持久化，启动时恢复）
+  Future<void> changeRecvDir(String dir) async {
+    recvDirPath = dir;
+    commit();
+    if (demoMode) return;
+    try {
+      await repo.setRecvDir(dir);
+      final sp = await SharedPreferences.getInstance();
+      await sp.setString(_recvDirKey, dir);
+    } catch (e) {
+      debugPrint('[recvDir] 更改失败：$e');
+    }
+  }
+
   /// 批次④：设备页双树重拉（基座源；事件桥与页面动作完成后调用）
   Future<void> refreshDeviceTree() async {
     if (demoMode) return;
@@ -152,6 +224,9 @@ class AppState extends ChangeNotifier {
     commit();
   }
 }
+
+/// 全局 Navigator key：事件桥回调等"树外 context"场景经此定位 Overlay 弹 toast
+final GlobalKey<NavigatorState> _navKey = GlobalKey<NavigatorState>();
 
 const _navItems = [
   (label: '首页', icon: 'monitor'),
@@ -196,7 +271,9 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
       // 在 _bridgeEvents → _refreshPeers 内执行，赋值后置会让首拉读到
       // 默认 true 被短路，设备树永不装载（GUI 取证确认的初始化时序缺陷）
       state.demoMode = repo is DemoRepository;
-      debugPrint('[backend] 基座数据源就绪 shortId=${id.shortId}');
+      debugPrint(state.demoMode
+          ? '[backend] 演示数据源就绪 shortId=${id.shortId}（基座动态库未就绪）'
+          : '[backend] 基座数据源就绪 shortId=${id.shortId}');
       // 批次③：签发本机临时口令（明文仅本次可见，重启重签；失败不阻断身份面）
       try {
         final tk = await repo.tempTokenRotate('swallowdesk', 3600);
@@ -207,6 +284,24 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
       }
       // 批次③：装载最近连接（shared_preferences 持久化）
       await state.loadRecents();
+      // 批次②：接收目录恢复（Rust 默认值 → 用户上一次选择覆盖；失败不阻断）
+      try {
+        var dir = await repo.recvDir();
+        final saved = await SharedPreferences.getInstance()
+            .then((sp) => sp.getString(AppState._recvDirKey));
+        if (saved != null && saved != dir) {
+          await repo.setRecvDir(saved);
+          dir = saved;
+        }
+        state.recvDirPath = dir;
+      } catch (e) {
+        debugPrint('[backend] 接收目录恢复失败：$e');
+      }
+      // 批次②：会话域事件桥（聊天/传输，演示源空流禁止订阅）
+      _bridgeChat(repo);
+      _bridgeTransfer(repo);
+      // 批次③：实时流域事件桥（观众接入/断开弹窗提示、采集错误引导）
+      _bridgeCast(repo);
       // 批次②：事件桥只接基座源（演示源空流会立即 onDone，禁止订阅）
       await _bridgeEvents(repo);
     } catch (e) {
@@ -226,6 +321,8 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
   /// "重拉 peers 快照 + commit"，不在事件里解析状态（触发器原则）。
   /// 订阅后立即拉一次全量快照兜底（broadcast lag 容错）；流断开延时重订阅。
   Future<void> _bridgeEvents(AppRepository repo) async {
+    // 批次②收口：演示源空流立即 onDone，禁止订阅（否则 5s 重订阅死循环）
+    if (state.demoMode) return;
     await _refreshPeers(repo);
     repo.events().listen(
       (_) => _refreshPeers(repo),
@@ -256,6 +353,138 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
     await state.refreshStats();
   }
 
+  /// 聊天流桥接（批次② AC-2）：in 消息落会话气泡 + 持久化。
+  /// 发送侧消息不经流（chat_send 不回显），由传输页发送动作直落 out 气泡
+  void _bridgeChat(AppRepository repo) {
+    if (state.demoMode) return;
+    repo.chatEvents().listen(_onChatEv,
+        onDone: () {
+          debugPrint('[chat] 流断开，5s 后重订阅');
+          Future.delayed(const Duration(seconds: 5), () => _bridgeChat(repo));
+        },
+        onError: (Object e) => debugPrint('[chat] 流错误：$e'));
+  }
+
+  void _onChatEv(ChatEvView e) {
+    final n = DateTime.fromMillisecondsSinceEpoch(e.ts);
+    final t =
+        '${n.hour.toString().padLeft(2, '0')}:${n.minute.toString().padLeft(2, '0')}';
+    state.addLiveMsg(e.from, ChatMsg(k: 'text', dir: 'in', tx: e.text, t: t));
+  }
+
+  /// 传输流桥接（批次② AC-3）：事件 → 会话气泡定位/更新。
+  /// peer 双端均为对端设备代码 → 直接作会话定位键；发送气泡的 jobId 首个事件回填
+  void _bridgeTransfer(AppRepository repo) {
+    if (state.demoMode) return;
+    repo.transferEvents().listen(_onTransferEv,
+        onDone: () {
+          debugPrint('[fs] 流断开，5s 后重订阅');
+          Future.delayed(const Duration(seconds: 5), () => _bridgeTransfer(repo));
+        },
+        onError: (Object e) => debugPrint('[fs] 流错误：$e'));
+  }
+
+  void _onTransferEv(TransferEvView e) {
+    final msgs = state.msgsOf(e.peer);
+    final outIdx = _findBubble(msgs, e, 'out');
+    final inIdx = _findBubble(msgs, e, 'in');
+    switch (e.kind) {
+      case 'progress':
+        // total>0 才算进度（失败事件 total=0），99 封顶留待 done 事件收口
+        int? pctOf() => e.total > 0 ? (e.bytes * 100 ~/ e.total).clamp(0, 99) : null;
+        if (outIdx >= 0) {
+          msgs[outIdx] = msgs[outIdx].copyWith(pct: pctOf(), jobId: e.jobId);
+        } else if (inIdx >= 0) {
+          msgs[inIdx] = msgs[inIdx].copyWith(pct: pctOf(), jobId: e.jobId);
+        } else {
+          // 纯接收视角首事件：补建 in 气泡随事件推进
+          state.addLiveMsg(
+              e.peer,
+              ChatMsg(
+                  k: 'file',
+                  dir: 'in',
+                  name: e.name,
+                  size: fmtBytes(e.total > 0 ? e.total : e.bytes),
+                  pct: pctOf() ?? 0,
+                  done: false,
+                  t: _hhmmNow(),
+                  jobId: e.jobId));
+          return;
+        }
+      case 'done':
+        if (outIdx >= 0) {
+          msgs[outIdx] =
+              msgs[outIdx].copyWith(pct: 100, done: true, jobId: e.jobId);
+        }
+        if (inIdx >= 0) {
+          msgs[inIdx] = msgs[inIdx].copyWith(pct: 100, done: true, jobId: e.jobId);
+        } else if (outIdx < 0) {
+          // 接收视角首事件即 done（无 progress 补发路径）：直接补建完成气泡
+          state.addLiveMsg(
+              e.peer,
+              ChatMsg(
+                  k: 'file',
+                  dir: 'in',
+                  name: e.name,
+                  size: fmtBytes(e.bytes),
+                  pct: 100,
+                  done: true,
+                  t: _hhmmNow(),
+                  jobId: e.jobId));
+          return;
+        }
+      case 'failed' || 'rejected':
+        // 中断收敛（断点续传口径：ResumeKey 已落盘可续传）；接收侧未落盘不补泡
+        if (outIdx >= 0) {
+          msgs[outIdx] = msgs[outIdx].copyWith(done: true, jobId: e.jobId);
+        }
+        if (inIdx >= 0) msgs[inIdx] = msgs[inIdx].copyWith(done: true, jobId: e.jobId);
+    }
+    state.commit();
+    state.saveHistory(e.peer);
+  }
+
+  /// 实时流域事件桥（批次③ AC-4 / 决议 4）：观众接入/断开 toast 提示 +
+  /// 采集错误引导。观看窗的 watchEnded 由渲染窗自行关窗，此处不重复提示。
+  void _bridgeCast(AppRepository repo) {
+    if (state.demoMode) return;
+    repo.castEvents().listen((e) {
+      // 事件回调发生在树外：直接取 Navigator 内部 OverlayState 插入
+      // （Overlay.of(Navigator.context) 向上找不到 Overlay——它在 Navigator 之下）
+      final overlay = _navKey.currentState?.overlay;
+      if (overlay == null) return;
+      switch (e.kind) {
+        case 'viewerJoined':
+          showAppToastVia(overlay, '${formatSid(e.peer)} 正在观看你的屏幕');
+        case 'viewerLeft':
+          showAppToastVia(overlay, '${formatSid(e.peer)} 已停止观看');
+        case 'providerError':
+          showAppToastVia(overlay, e.reason);
+      }
+    },
+        onDone: () {
+          debugPrint('[cast] 流断开，5s 后重订阅');
+          Future.delayed(const Duration(seconds: 5), () => _bridgeCast(repo));
+        },
+        onError: (Object e) => debugPrint('[cast] 流错误：$e'));
+  }
+
+  /// 文件气泡定位：jobId 精确匹配优先，fallback 同名未完成气泡（发送动作先造泡无 jobId）
+  int _findBubble(List<ChatMsg> msgs, TransferEvView e, String dir) {
+    for (var i = msgs.length - 1; i >= 0; i--) {
+      final m = msgs[i];
+      if (m.k != 'file' || m.dir != dir) continue;
+      if (m.jobId != null) return m.jobId == e.jobId ? i : -1;
+      if (m.name == e.name && m.done == false) return i;
+    }
+    return -1;
+  }
+
+  String _hhmmNow() {
+    final n = DateTime.now();
+    return '${n.hour.toString().padLeft(2, '0')}:${n.minute.toString().padLeft(2, '0')}';
+  }
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
@@ -277,6 +506,7 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
         return MaterialApp(
           title: 'Swallowdesk',
           debugShowCheckedModeBanner: false,
+          navigatorKey: _navKey, // 事件桥 toast 经此定位 Overlay（State.context 在 MaterialApp 之上找不到）
           theme: appTheme(false),
           darkTheme: appTheme(true),
           themeMode: switch (state.theme) {
@@ -338,9 +568,9 @@ class _AppShellState extends State<AppShell> {
     return KeyEventResult.ignored;
   }
 
-  /// 会话缺省（批次⑦接真）：真实模式取 peers 首个 → 我的分组 → 连接分组，全空返回空串（传输页空态）；demo 沿用假消息键序
+  /// 会话缺省（批次②接真）：真实模式取 peers 首个 → 我的分组 → 连接分组，全空返回空串（传输页空态）；demo 无演示会话返回空串（决议 5）
   String _chatFirst(AppState state) {
-    if (state.demoMode) return chatMsgs.keys.first;
+    if (state.demoMode) return ''; // 决议 5：demo 不展示演示会话，传输页走空态
     if (state.peers.isNotEmpty) return state.peers.first.shortId;
     if (state.myGroup != null) return 'g:${state.myGroup!.id}';
     return state.joinedGroups.keys.isNotEmpty ? 'g:${state.joinedGroups.keys.first}' : '';
@@ -471,7 +701,7 @@ class _AppShellState extends State<AppShell> {
             )),
             if (i == 1) ...[
               const Spacer(),
-              Text('${chatMsgs.length}', style: mono(10, color: on ? AppColors.accent : AppColors.faint)),
+              Text('${state.liveMsgs.length}', style: mono(10, color: on ? AppColors.accent : AppColors.faint)),
             ],
           ]),
         ),

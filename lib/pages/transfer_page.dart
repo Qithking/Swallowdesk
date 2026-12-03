@@ -1,5 +1,6 @@
-import 'dart:async';
+import 'dart:io' show File;
 
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart' hide Badge;
 import 'package:flutter/services.dart';
 
@@ -8,6 +9,7 @@ import '../icons.dart';
 import '../main.dart' show AppState;
 import '../theme.dart';
 import '../widgets.dart';
+import 'cast_watch_window.dart';
 
 /// 传输页：微信式三栏布局（会话列表 + 聊天主区），满高贴边。
 /// 消息支持 文字 / 表情 / 语音 / 文件（进度模拟）/ 剪贴板同步。
@@ -22,44 +24,20 @@ class TransferPage extends StatefulWidget {
 class _TransferPageState extends State<TransferPage> {
   final inputCtl = TextEditingController();
   final flowCtl = ScrollController();
-  Timer? _ticker;
-  int fileIdx = 0; // 发送文件池轮换游标
   late String target = widget.current;
 
   @override
-  void initState() {
-    super.initState();
-    _ticker = Timer.periodic(const Duration(milliseconds: 900), (_) => _tickFiles());
-  }
-
-  @override
   void dispose() {
-    _ticker?.cancel();
     inputCtl.dispose();
     flowCtl.dispose();
     super.dispose();
   }
 
-  /// 文件气泡进度推进（局部刷新，避免整页重绘导致输入丢失）
-  void _tickFiles() {
-    var changed = false;
-    for (final msgs in chatMsgs.values) {
-      for (var i = 0; i < msgs.length; i++) {
-        final m = msgs[i];
-        if (m.k == 'file' && m.dir == 'out' && m.done == false) {
-          final np = (m.pct! + 7).clamp(0, 100);
-          msgs[i] = ChatMsg(k: m.k, dir: m.dir, name: m.name, size: m.size, pct: np, done: np >= 100, t: m.t);
-          changed = true;
-        }
-      }
-    }
-    if (changed && mounted) setState(() {});
-  }
-
-  /// 会话清单（批次⑦接真）：demo 沿用假消息键序；Fabric 模式 = 实时对端 + 我的分组 + 连接分组
+  /// 会话清单（批次⑦接真）：Fabric 模式 = 实时对端 + 我的分组 + 连接分组；
+  /// demo 无演示会话（决议 5），返回空走空态
   List<String> _convKeys() {
     final st = widget.state;
-    if (st.demoMode) return chatMsgs.keys.toList();
+    if (st.demoMode) return const <String>[];
     final keys = [for (final p in st.peers) p.shortId];
     if (st.myGroup != null) keys.add('g:${st.myGroup!.id}');
     // 连接分组快照 null（G 不可达）也保留键位，元信息按离线呈现
@@ -67,11 +45,10 @@ class _TransferPageState extends State<TransferPage> {
     return keys;
   }
 
-  /// 会话元信息（批次⑦接真）：demo 沿用 chatPeerMeta；Fabric 模式从真实快照构造。
+  /// 会话元信息（批次⑦接真）：Fabric 模式从真实快照构造。
   /// 基座无对端名称/组名承载 → 设备名=短 id 分组格式、组名=组 id（不造数据）
   ({String name, String avc, bool online, String sub}) _metaOf(String key) {
     final st = widget.state;
-    if (st.demoMode) return chatPeerMeta(key);
     if (key.startsWith('g:')) {
       final gid = key.substring(2);
       const gavc = '#7d5bd6';
@@ -98,8 +75,9 @@ class _TransferPageState extends State<TransferPage> {
 
   @override
   Widget build(BuildContext context) {
-    // Fabric 空态：真实会话清单为空（无对端无分组）→ 右栏提示
-    if (!widget.state.demoMode && _convKeys().isEmpty) {
+    // 空态：会话清单为空（demo 撤演示会话 / Fabric 无对端无分组）→ 右栏提示
+    if (_convKeys().isEmpty) {
+      final hint = widget.state.demoMode ? '演示模式 · 基座接入后可发起传输' : '连接对端或加入分组后可发起传输';
       return Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         _buildSide(context),
         Expanded(
@@ -114,7 +92,7 @@ class _TransferPageState extends State<TransferPage> {
               const SizedBox(height: 10),
               Text('暂无会话', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: AppColors.dim)),
               const SizedBox(height: 4),
-              Text('连接对端或加入分组后可发起传输', style: TextStyle(fontSize: 11, color: AppColors.faint)),
+              Text(hint, style: TextStyle(fontSize: 11, color: AppColors.faint)),
             ]),
           ),
         ),
@@ -184,7 +162,7 @@ class _TransferPageState extends State<TransferPage> {
 
   Widget _chatItem(BuildContext context, String key) {
     final meta = _metaOf(key);
-    final msgs = chatMsgs[key] ?? const [];
+    final msgs = widget.state.liveMsgs[key] ?? const [];
     final sel = key == target;
     final last = msgs.isEmpty ? null : msgs.last;
     final preview = switch (last?.k) {
@@ -203,6 +181,7 @@ class _TransferPageState extends State<TransferPage> {
           setState(() => target = key);
           widget.state.chatTarget = key;
           widget.state.emoOpen = false;
+          widget.state.ensureHistory(key); // 批次②决议 3：懒装载本地历史
         },
         child: Container(
           margin: const EdgeInsets.symmetric(vertical: 1, horizontal: 2),
@@ -264,26 +243,17 @@ class _TransferPageState extends State<TransferPage> {
     );
   }
 
-  /// 消息流（气泡：sys/file/clip/voice/emo/text）
+  /// 消息流（气泡：sys/file/clip/voice/emo/text）；批次②接真：数据源 = liveMsgs
   Widget _buildFlow(BuildContext context, meta) {
-    final msgs = chatMsgs[target] ?? const [];
+    // 批次②决议 3：会话历史懒装载（幂等，_histLoaded 去重）
+    widget.state.ensureHistory(target);
+    final msgs = widget.state.liveMsgs[target] ?? const [];
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (flowCtl.hasClients) flowCtl.jumpTo(flowCtl.position.maxScrollExtent);
     });
     return Container(
       color: AppColors.chatFlow,
       child: Column(children: [
-        // 演示断层一标注（AC-7）：消息面尚未接通基座，气泡内容为原型假数据
-        Container(
-          width: double.infinity,
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-          decoration: BoxDecoration(color: AppColors.panel, border: Border(bottom: BorderSide(color: AppColors.line))),
-          child: Row(children: [
-            const Badge('演示', kind: 'offb'),
-            const SizedBox(width: 6),
-            Expanded(child: Text('消息收发为原型演示数据（尚未接通基座消息面）', style: TextStyle(fontSize: 10.5, color: AppColors.faint), maxLines: 1, overflow: TextOverflow.ellipsis)),
-          ]),
-        ),
         Expanded(
           child: ListView.builder(
             controller: flowCtl,
@@ -386,7 +356,12 @@ class _TransferPageState extends State<TransferPage> {
               ),
             ),
             const SizedBox(height: 5),
-            Text(m.done! ? '已完成' : '传输中 ${m.pct}% · 断点续传待命', style: TextStyle(fontSize: 10, color: sub)),
+            // 批次②接真：完成 / 中断（断点续传待命）/ 进行中三态
+            Text(
+                m.done!
+                    ? (m.pct == 100 ? '已完成' : '已中断 · 断点续传待命')
+                    : '传输中 ${m.pct}%',
+                style: TextStyle(fontSize: 10, color: sub)),
           ]),
         );
       default:
@@ -435,6 +410,14 @@ class _TransferPageState extends State<TransferPage> {
               _tool('file', enabled: online, onTap: _sendFile),
               const SizedBox(width: 6),
               _tool('mic', enabled: online, onTap: _sendVoice),
+              // 批次③：屏幕共享工具（P2P 会话专属；demoMode 不展示——决议 5）。
+              // monitor = 共享本机屏幕（on 态再点即停止）；eye = 观看对端屏幕
+              if (!target.startsWith('g:') && !st.demoMode) ...[
+                const SizedBox(width: 6),
+                _tool('monitor', on: st.castSharing, enabled: online, onTap: _toggleCast),
+                const SizedBox(width: 6),
+                _tool('eye', enabled: online, onTap: _watchPeer),
+              ],
               const Spacer(),
               if (!online) const Badge('离线 · 不可用', kind: 'offb'),
             ]),
@@ -532,32 +515,137 @@ class _TransferPageState extends State<TransferPage> {
     );
   }
 
-  /// 发送文件（假池轮取）+ 语音（随机波形）
-  void _sendFile() {
-    final f = filePool[fileIdx++ % filePool.length];
-    _append(ChatMsg(k: 'file', dir: 'out', name: f.$1, size: f.$2, pct: 8, done: false, t: _now()));
+  /// 发送文件（批次② AC-3）：file_selector 选择 → 气泡先建 → sendFile await 收敛。
+  /// fsSend 阻塞至传输完成才返回，进度/完成经事件流回填（jobId 首事件绑定）
+  Future<void> _sendFile() async {
+    final st = widget.state;
+    final file = await openFile();
+    if (file == null || !mounted) return;
+    final path = file.path;
+    final name = path.split('/').last;
+    try {
+      final size = fmtBytes(await File(path).length());
+      await st.addLiveMsg(
+          target,
+          ChatMsg(
+              k: 'file', dir: 'out', name: name, size: size, pct: 0, done: false, t: _now()));
+      await st.repo.sendFile(target, path);
+    } catch (e) {
+      // 拨号失败 / 对端软限拒绝等无事件路径：气泡标记中断 + 原因提示
+      if (!mounted) return;
+      showAppToast(context, '发送失败：$e');
+      final msgs = st.msgsOf(target);
+      for (var i = msgs.length - 1; i >= 0; i--) {
+        final m = msgs[i];
+        if (m.k == 'file' && m.dir == 'out' && m.name == name && m.done == false) {
+          msgs[i] = m.copyWith(done: true);
+          break;
+        }
+      }
+      st.commit();
+      st.saveHistory(target);
+    }
   }
 
   void _sendVoice() {
-    final wave = [for (var i = 0; i < 14; i++) 0.3 + (i * 37 % 60) / 100];
-    _append(ChatMsg(k: 'voice', dir: 'out', sec: 3 + fileIdx % 7, wave: wave, t: _now()));
+    // 语音消息非批次②范围（基座无承载），demo 会话已撤不再触发
+    showAppToast(context, '语音消息暂未开放');
   }
 
-  void _send(BuildContext context) {
+  /// 屏幕共享开关（批次③ AC-4 / 决议 4）：未共享 → 档位选择弹窗 → castProvide；
+  /// 共享中 → castStop（双端停止：既有观众会话退出，ViewerLeft 经事件桥 toast）
+  Future<void> _toggleCast() async {
+    final st = widget.state;
+    if (st.castSharing) {
+      try {
+        await st.repo.castStop();
+        st.castSharing = false;
+        st.commit();
+      } catch (e) {
+        if (mounted) showAppToast(context, '停止共享失败：$e');
+      }
+      return;
+    }
+    // 档位三档（决议 1）：确认后才开启采集（macOS 首次触发 TCC 屏幕录制授权）
+    final tier = await showAppDialog<int>(context, builder: (_) => const _CastTierDlg());
+    if (tier == null || !mounted) return;
+    try {
+      await st.repo.castProvide(tier);
+      if (!mounted) return; // 跨 async gap：采集开启后页面可能已卸载
+      st.castSharing = true;
+      st.commit();
+      showAppToast(context, '屏幕共享已开启 · 观众接入将弹窗提示');
+    } catch (e) {
+      if (mounted) showAppToast(context, '共享失败：$e');
+    }
+  }
+
+  /// 观看对端屏幕（批次③ AC-4）：castWatch → 渲染窗（帧流 Image.memory + raf 节流）。
+  /// Gate allow 直接可看（决议 4：无请求-同意信令）；渲染窗内部处理停止/断流关窗
+  Future<void> _watchPeer() async {
+    final st = widget.state;
+    try {
+      await st.repo.castWatch(target);
+    } catch (e) {
+      if (mounted) showAppToast(context, '观看失败：$e');
+      return;
+    }
+    if (!mounted) return;
+    await showAppDialog<void>(context, builder: (_) => CastWatchWindow(state: st, shortId: target));
+  }
+
+  Future<void> _send(BuildContext context) async {
+    final st = widget.state;
     final v = inputCtl.text.trim();
     if (v.isEmpty) return showAppToast(context, '输入内容为空');
-    _append(ChatMsg(k: 'text', dir: 'out', tx: v, t: _now()));
     inputCtl.clear();
-    setState(() => widget.state.emoOpen = false);
-  }
-
-  void _append(ChatMsg m) {
-    chatMsgs.putIfAbsent(target, () => []).add(m);
-    setState(() {});
+    setState(() => st.emoOpen = false);
+    try {
+      await st.repo.sendChat(target, v);
+      // 本地直落 out 气泡（chat_send 不回显，发送端不经事件流）
+      await st.addLiveMsg(target, ChatMsg(k: 'text', dir: 'out', tx: v, t: _now()));
+    } catch (e) {
+      if (context.mounted) showAppToast(context, '发送失败：$e');
+    }
   }
 
   String _now() {
     final n = DateTime.now();
     return '${n.hour.toString().padLeft(2, '0')}:${n.minute.toString().padLeft(2, '0')}';
+  }
+}
+
+/// 档位选择弹窗（批次③决议 1 三档：0=480p@10 / 1=720p@15 / 2=1080p@15）
+class _CastTierDlg extends StatefulWidget {
+  const _CastTierDlg();
+  @override
+  State<_CastTierDlg> createState() => _CastTierDlgState();
+}
+
+class _CastTierDlgState extends State<_CastTierDlg> {
+  int tier = 1; // 默认 720p@15（决议 1）
+  @override
+  Widget build(BuildContext context) {
+    return Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+      DlgHead('开启屏幕共享',
+          desc: '本机画面将以所选档位实时推流；持有 Gate allow 的设备可直接观看（无请求-同意信令）。观众接入/断开会弹窗提示。'),
+      DlgField(
+          '画面档位',
+          AppSelect<int>(
+            value: tier,
+            items: const [
+              (0, '流畅 480p @10fps'),
+              (1, '均衡 720p @15fps'),
+              (2, '清晰 1080p @15fps'),
+            ],
+            onChanged: (v) => setState(() => tier = v ?? 1),
+          )),
+      const SizedBox(height: 8),
+      DlgActs(
+        onCancel: () => Navigator.pop(context),
+        okLabel: '开始共享',
+        onOk: () => Navigator.pop(context, tier),
+      ),
+    ]);
   }
 }

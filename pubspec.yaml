@@ -41,6 +41,9 @@ dependencies:
   # 批次③：最近连接本地持久化（shared_preferences key-value 存储）
   shared_preferences: ^2.5.3
 
+  # 批次②：文件发送选择器 + 接收目录更改（openFile/getDirectoryPath）
+  file_selector: ^1.1.0
+
   # The following adds the Cupertino Icons font to your application.
   # Use with the CupertinoIcons class for iOS style icons.
   cupertino_icons: ^1.0.8

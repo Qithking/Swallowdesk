@@ -5,6 +5,7 @@ import '../icons.dart';
 import '../main.dart' show AppState;
 import '../theme.dart';
 import '../widgets.dart';
+import 'cast_watch_window.dart';
 
 /// 设备页：双子页签
 /// 我的设备（源端）：树 = 我开通的权限 → 被连接设备（操作：添加/续期/回收）
@@ -166,6 +167,19 @@ class DevicePage extends StatelessWidget {
     _run(context, () => state.repo.allowRenew(c.pid!, s.protoName, s.target), '续期成功：墙钟已重置（${c.peer}）');
   }
 
+  /// 观看对端屏幕（批次③ AC-4，设备页消费端 cast 行入口）：castWatch → 渲染窗。
+  /// g.peer = 对端设备代码（Fabric 分支 Grant 构造口径）；照 transfer_page._watchPeer 模式
+  Future<void> _watchScreen(BuildContext context, Grant g) async {
+    try {
+      await state.repo.castWatch(g.peer);
+    } catch (e) {
+      if (context.mounted) showAppToast(context, '观看失败：$e');
+      return;
+    }
+    if (!context.mounted) return;
+    await showAppDialog<void>(context, builder: (_) => CastWatchWindow(state: state, shortId: g.peer));
+  }
+
   // ================= 我的设备（源端树） =================
   Widget _buildTreeMine(BuildContext context) {
     return Container(
@@ -253,7 +267,14 @@ class DevicePage extends StatelessWidget {
                 title: c.proto,
                 desc: '使用 ${c.uttl} · 我用 ${c.used} 次 · 最近 ${c.last}',
                 pct: c.pct,
-                ops: [ActButton('使用', kind: 'blue', onTap: () => showAppToast(context, '使用 ${c.proto} —— 会话窗口属后续切片'))],
+                ops: [
+                  // 批次③：cast 协议行接真（Fabric 观看该对端屏幕）；demoMode 与
+                  // 其余 proto 保持占位（会话窗口属后续切片，决议 5 不造入口）
+                  if (c.proto == _protoName('/peercap/cast/1.0.0') && !state.demoMode)
+                    ActButton('观看屏幕', kind: 'blue', onTap: () => _watchScreen(context, g))
+                  else
+                    ActButton('使用', kind: 'blue', onTap: () => showAppToast(context, '使用 ${c.proto} —— 会话窗口属后续切片')),
+                ],
               ),
             ],
         ],

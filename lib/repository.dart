@@ -5,7 +5,10 @@
 /// 演示数据源并显式标注（演示断层处理原则：禁止静默混用）。
 library;
 
+import 'dart:typed_data' show Uint8List; // CastFrameView 帧载荷类型
+
 import 'package:fabric_flutter/fabric_flutter.dart' as fab;
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated_io.dart' as frb;
 
 import 'data.dart' as demo;
@@ -26,12 +29,15 @@ class PeerSnapshot {
   final bool viaRelay;
   /// fixed-token / temp-token；null = 未登记授权
   final String? grant;
+  /// 对端协议能力集（AUTH 握手双向交换登记，PF v1.7；旧版本对端为空）
+  final List<String> capabilities;
   const PeerSnapshot({
     required this.shortId,
     required this.peerId,
     required this.direction,
     required this.viaRelay,
     this.grant,
+    this.capabilities = const [],
   });
 }
 
@@ -267,6 +273,71 @@ class UseRowView {
   });
 }
 
+/// 一条聊天消息事件视图（批次② AC-2：CHAT_BUS 承载；from = 发送方设备代码）
+class ChatEvView {
+  final String from;
+  final String text;
+
+  /// 发送方时间戳（Unix 毫秒）
+  final int ts;
+  const ChatEvView({required this.from, required this.text, required this.ts});
+}
+
+/// 传输事件视图（批次② AC-3：kind = progress/done/failed/rejected；u64 已收敛为 int，
+/// 512MiB 软限内远小于 int 上限）。peer = 对端设备代码，供 UI 定位会话气泡
+class TransferEvView {
+  final String kind;
+  final String jobId;
+  final String peer;
+  final String name;
+
+  /// progress/done：本端已发送/已接收字节
+  final int bytes;
+
+  /// progress：文件总字节（其余 kind 恒 0）
+  final int total;
+
+  /// failed/rejected：失败原因文案（其余 kind 恒 null）
+  final String? reason;
+  const TransferEvView({
+    required this.kind,
+    required this.jobId,
+    required this.peer,
+    required this.name,
+    required this.bytes,
+    this.total = 0,
+    this.reason,
+  });
+}
+
+/// 屏幕共享事件视图（批次③ AC-4：kind = viewerJoined/viewerLeft/watchEnded/providerError）
+class CastEventView {
+  /// 事件种类（扁平化，UI switch 分派）
+  final String kind;
+
+  /// 对端设备代码（providerError 无对端 → ''）
+  final String peer;
+
+  /// 中文短语（watchEnded 结束原因 / providerError 引导文案）
+  final String reason;
+
+  const CastEventView({required this.kind, this.peer = '', this.reason = ''});
+}
+
+/// 观看帧视图（JPEG 单帧，渲染窗 Image.memory 消化）
+class CastFrameView {
+  /// 共享方设备代码
+  final String from;
+
+  /// 帧序号（12B 头 seq，单调递增；raf 节流取最新帧渲染）
+  final int seq;
+
+  /// JPEG 编码字节
+  final Uint8List data;
+
+  const CastFrameView({required this.from, required this.seq, required this.data});
+}
+
 /// 仓库抽象：Swallowdesk 全部真实数据经此层取用，页面不直接触碰绑定包
 abstract class AppRepository {
   /// 拉起数据源，返回本机身份
@@ -348,14 +419,56 @@ abstract class AppRepository {
   /// 移除成员（管理员；条目整批回收 + 断开其连接）
   Future<BigInt?> groupRemoveMember(String groupId, String targetShortId);
 
+  // ---- 会话域（批次② AC-2/AC-3：聊天与文件传输）----
+
+  /// 发送一条聊天文本（复用既有会话或拨号新建）→ 消息 id
+  Future<String> sendChat(String shortId, String text);
+
+  /// 聊天事件流（from = 发送方设备代码）
+  Stream<ChatEvView> chatEvents();
+
+  /// 发送本地文件到对端（await 至传输完成/失败才返回）→ job id
+  Future<String> sendFile(String shortId, String localPath);
+
+  /// 传输事件流（进度/完成/失败/软限拒绝；双端都会收到本端视角事件）
+  Stream<TransferEvView> transferEvents();
+
+  /// 接收目录（设置页展示）
+  Future<String> recvDir();
+
+  /// 更改接收目录（设置页「更改」）
+  Future<void> setRecvDir(String dir);
+
+  // ---- 实时流域（批次③ AC-4：屏幕共享，PF v1.6 §6.12）----
+
+  /// 开启屏幕共享（tier：0=480p@10 / 1=720p@15 / 2=1080p@15）；观众接入/断开经 castEvents
+  Future<void> castProvide(int tier);
+
+  /// 停止共享（stop 双端停止：注销 channel → 既有观众会话退出）
+  Future<void> castStop();
+
+  /// 观看对端屏幕（Gate allow 直接可看、无请求-同意信令）→ 帧经 castFrames 上抛
+  Future<void> castWatch(String shortId);
+
+  /// 停止观看（主动通知对端退出；对端断连/CLOSE 也经 castEvents.watchEnded 上抛）
+  Future<void> castStopWatch(String shortId);
+
+  /// 共享/观看事件流（观众接入/断开弹窗、观看结束、采集错误引导）
+  Stream<CastEventView> castEvents();
+
+  /// 观看帧流（JPEG 帧序列，渲染窗消化；高层以"最新帧优先"节流渲染）
+  Stream<CastFrameView> castFrames();
+
   /// 数据源探测：优先基座（绑定包动态库就绪），失败回退演示数据
   static Future<AppRepository> detect() async {
     final repo = FabricRepository();
     try {
       await repo.ensureLibrary();
       return repo;
-    } catch (_) {
-      // 动态库未就绪（未构建 / 非 macOS 平台批次⑧才覆盖）→ 演示数据源
+    } catch (e) {
+      // 动态库未就绪（未构建 / 符号不匹配需重建 dylib / 非 macOS 平台批次⑧才覆盖）
+      // → 演示数据源；回退原因落日志可观测（禁止静默混用）
+      debugPrint('[backend] 基座动态库加载失败，回退演示数据源：$e');
       return DemoRepository();
     }
   }
@@ -453,6 +566,50 @@ class DemoRepository implements AppRepository {
   @override
   Future<BigInt?> groupRemoveMember(String groupId, String targetShortId) async =>
       throw UnsupportedError('演示数据源无组域能力');
+
+  // 演示源无会话能力（批次②决议 5：demoMode 下传输页不展示演示数据，触达即编码错误）
+  @override
+  Future<String> sendChat(String shortId, String text) async =>
+      throw UnsupportedError('演示数据源无消息发送能力');
+
+  @override
+  Stream<ChatEvView> chatEvents() => const Stream.empty();
+
+  @override
+  Future<String> sendFile(String shortId, String localPath) async =>
+      throw UnsupportedError('演示数据源无文件传输能力');
+
+  @override
+  Stream<TransferEvView> transferEvents() => const Stream.empty();
+
+  @override
+  Future<String> recvDir() async => '~/Downloads/Swallowdesk';
+
+  @override
+  Future<void> setRecvDir(String dir) async =>
+      throw UnsupportedError('演示数据源无接收目录更改能力');
+
+  // 演示源无屏幕共享能力（批次③决议 5：demoMode 下共享/观看入口不展示，触达即编码错误）
+  @override
+  Future<void> castProvide(int tier) async =>
+      throw UnsupportedError('演示数据源无屏幕共享能力');
+
+  @override
+  Future<void> castStop() async => throw UnsupportedError('演示数据源无屏幕共享能力');
+
+  @override
+  Future<void> castWatch(String shortId) async =>
+      throw UnsupportedError('演示数据源无屏幕观看能力');
+
+  @override
+  Future<void> castStopWatch(String shortId) async =>
+      throw UnsupportedError('演示数据源无屏幕观看能力');
+
+  @override
+  Stream<CastEventView> castEvents() => const Stream.empty();
+
+  @override
+  Stream<CastFrameView> castFrames() => const Stream.empty();
 }
 
 /// 基座数据源：经 fabric_flutter 绑定包，进程内自起节点（ADR Option A）
@@ -505,6 +662,7 @@ class FabricRepository implements AppRepository {
           direction: p.direction,
           viaRelay: p.viaRelay,
           grant: p.grant,
+          capabilities: List<String>.from(p.capabilities),
         ),
     ];
   }
@@ -701,6 +859,96 @@ class FabricRepository implements AppRepository {
   @override
   Future<BigInt?> groupRemoveMember(String groupId, String targetShortId) =>
       fab.groupRemoveMember(groupId: groupId, targetShortId: targetShortId);
+
+  // ---- 会话域（批次② AC-2/AC-3）----
+
+  @override
+  Future<String> sendChat(String shortId, String text) =>
+      fab.chatSend(shortId: shortId, text: text);
+
+  @override
+  Stream<ChatEvView> chatEvents() =>
+      fab.subscribeChatEvents().map((e) => ChatEvView(from: e.from, text: e.text, ts: e.ts));
+
+  @override
+  Future<String> sendFile(String shortId, String localPath) =>
+      fab.fsSend(shortId: shortId, localPath: localPath);
+
+  @override
+  Stream<TransferEvView> transferEvents() => fab.subscribeTransferEvents().map(_transferView);
+
+  /// 绑定层 sealed 事件 → 扁平视图（u64 BigInt → int，512MiB 软限内安全）
+  TransferEvView _transferView(fab.TransferEvent ev) => switch (ev) {
+        fab.TransferEvent_Progress() => TransferEvView(
+            kind: 'progress',
+            jobId: ev.jobId,
+            peer: ev.peer,
+            name: ev.name,
+            bytes: ev.bytes.toInt(),
+            total: ev.total.toInt(),
+          ),
+        fab.TransferEvent_Done() => TransferEvView(
+            kind: 'done',
+            jobId: ev.jobId,
+            peer: ev.peer,
+            name: ev.name,
+            bytes: ev.bytes.toInt(),
+          ),
+        fab.TransferEvent_Failed() => TransferEvView(
+            kind: 'failed',
+            jobId: ev.jobId,
+            peer: ev.peer,
+            name: ev.name,
+            bytes: 0,
+            reason: ev.reason,
+          ),
+        fab.TransferEvent_Rejected() => TransferEvView(
+            kind: 'rejected',
+            jobId: ev.jobId,
+            peer: ev.peer,
+            name: ev.name,
+            bytes: 0,
+            reason: ev.reason,
+          ),
+      };
+
+  @override
+  Future<String> recvDir() => fab.getRecvDir();
+
+  @override
+  Future<void> setRecvDir(String dir) => fab.setRecvDir(dir: dir);
+
+  // ---- 实时流域（批次③ AC-4）----
+
+  @override
+  Future<void> castProvide(int tier) => fab.castProvide(tier: tier);
+
+  @override
+  Future<void> castStop() => fab.castStop();
+
+  @override
+  Future<void> castWatch(String shortId) => fab.castWatch(shortId: shortId);
+
+  @override
+  Future<void> castStopWatch(String shortId) => fab.castStopWatch(shortId: shortId);
+
+  @override
+  Stream<CastEventView> castEvents() => fab.subscribeCastEvents().map(_castEventView);
+
+  @override
+  Stream<CastFrameView> castFrames() => fab
+      .subscribeCastFrames()
+      .map((f) => CastFrameView(from: f.from, seq: f.seq, data: f.data));
+
+  /// 绑定层 sealed 事件 → 扁平视图（providerError.message 归入 reason，UI 单文案位）
+  CastEventView _castEventView(fab.CastEventDto e) => switch (e) {
+        fab.CastEventDto_ViewerJoined() => CastEventView(kind: 'viewerJoined', peer: e.peer),
+        fab.CastEventDto_ViewerLeft() => CastEventView(kind: 'viewerLeft', peer: e.peer),
+        fab.CastEventDto_WatchEnded() =>
+          CastEventView(kind: 'watchEnded', peer: e.peer, reason: e.reason),
+        fab.CastEventDto_ProviderError() =>
+          CastEventView(kind: 'providerError', reason: e.message),
+      };
 
   TokenIssued _issued(fab.TokenCreated r) => TokenIssued(
         token: TokenView(

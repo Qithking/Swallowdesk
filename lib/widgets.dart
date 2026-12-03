@@ -455,7 +455,12 @@ class DlgActs extends StatelessWidget {
 
 /// ============ 轻提示（#pdToast：顶部居中深色胶囊） ============
 void showAppToast(BuildContext context, String msg) {
-  final overlay = Overlay.of(context);
+  showAppToastVia(Overlay.of(context), msg);
+}
+
+/// 树外场景（事件桥回调等无页面 context）直接经 OverlayState 插入：
+/// Overlay.of(Navigator.context) 会 No Overlay——Overlay 是 Navigator 的子节点
+void showAppToastVia(OverlayState overlay, String msg) {
   final entry = OverlayEntry(
     builder: (_) => Positioned(
       top: 40, left: 0, right: 0,

@@ -209,10 +209,11 @@ const useStats = [
 const kpiOut = (opened: 4, activePeers: 5, times: 59, bytes: '9.1 GB');
 const kpiUse = (peers: 3, times: 42, files: '9 个', bytes: '238 MB');
 
-/// 开放权限对话框协议选项（value = 展示名|协议号）
+/// 开放权限对话框协议选项（value = 展示名|协议号；批次②口径与基座 CHAT_PROTO/FS_PROTO 对齐）
 const protoOptions = [
+  ('聊天', '/peercap/chat/1.0.0'),
   ('屏幕共享', '/peercap/cast/1.0.0'),
-  ('文件分享', '/peercap/cast/1.0.0'),
+  ('文件分享', '/peercap/fs/1.0.0'),
   ('SSH 端口', '/peercap/tcp/1.0.0'),
   ('HTTP 网关', '/peercap/httpapi/1.0.0'),
   ('打印', '/peercap/print/1.0.0'),
@@ -230,48 +231,64 @@ String protoIcon(String p) => switch (p) {
       _ => 'plug',
     };
 
-/// 聊天消息：k = sys/file/clip/voice/emo/text；dir = out/in
+/// 聊天消息：k = sys/file/clip/voice/emo/text；dir = out/in。
+/// 批次②接真：气泡数据源 = AppState.liveMsgs（本页不再持有演示消息常量）；
+/// jobId 供传输气泡与 TransferEvent 按 job 关联（发送侧完成时回填）
 class ChatMsg {
   final String k;
-  final String? dir, who, tx, name, size, t, emo;
+  final String? dir, who, tx, name, size, t, emo, jobId;
   final int? pct, sec;
   final bool? done;
   final List<double>? wave;
-  const ChatMsg({required this.k, this.dir, this.who, this.tx, this.name, this.size, this.pct, this.done, this.t, this.emo, this.sec, this.wave});
+  const ChatMsg({required this.k, this.dir, this.who, this.tx, this.name, this.size, this.pct, this.done, this.t, this.emo, this.sec, this.wave, this.jobId});
+
+  /// 历史持久化（批次②决议 3：仅本地 shared_preferences，每会话上限 200 条）
+  Map<String, Object?> toJson() => {
+        'k': k,
+        if (dir != null) 'dir': dir,
+        if (who != null) 'who': who,
+        if (tx != null) 'tx': tx,
+        if (name != null) 'name': name,
+        if (size != null) 'size': size,
+        if (pct != null) 'pct': pct,
+        if (done != null) 'done': done,
+        if (t != null) 't': t,
+        if (emo != null) 'emo': emo,
+        if (sec != null) 'sec': sec,
+        if (wave != null) 'wave': wave,
+        if (jobId != null) 'jobId': jobId,
+      };
+  static ChatMsg fromJson(Map<String, Object?> j) => ChatMsg(
+        k: j['k'] as String,
+        dir: j['dir'] as String?,
+        who: j['who'] as String?,
+        tx: j['tx'] as String?,
+        name: j['name'] as String?,
+        size: j['size'] as String?,
+        pct: j['pct'] as int?,
+        done: j['done'] as bool?,
+        t: j['t'] as String?,
+        emo: j['emo'] as String?,
+        sec: j['sec'] as int?,
+        wave: (j['wave'] as List<Object?>?)?.cast<double>(),
+        jobId: j['jobId'] as String?,
+      );
+
+  /// 不可变拷贝（传输气泡进度/完成回填用；null 参数保持原值）
+  ChatMsg copyWith({int? pct, bool? done, String? jobId}) => ChatMsg(
+        k: k, dir: dir, who: who, tx: tx, name: name, size: size,
+        pct: pct ?? this.pct, done: done ?? this.done, t: t, emo: emo,
+        sec: sec, wave: wave, jobId: jobId ?? this.jobId,
+      );
 }
 
-// 注意：值列表不能用 const——传输页 _tickFiles 需要写回列表推进文件进度
-final Map<String, List<ChatMsg>> chatMsgs = {
-  'b2c3d4e5f6070910': [
-    ChatMsg(k: 'sys', tx: '加密子流已建立 · 剪贴板同步已开启'),
-    ChatMsg(k: 'file', dir: 'in', name: '4K-片头.mp4', size: '2.1 GB', pct: 100, done: true, t: '10:21'),
-    ChatMsg(k: 'emo', dir: 'in', emo: '👍', t: '10:30'),
-    ChatMsg(k: 'clip', dir: 'out', tx: '会议纪要见附件第 3 页，重点看 Q4 排期', t: '10:35'),
-    ChatMsg(k: 'file', dir: 'out', name: 'design-v3.fig', size: '48 MB', pct: 68, done: false, t: '10:42'),
-  ],
-  'g:f6a7b8c9d0e1f234': [ // 分组会话（群聊）
-    ChatMsg(k: 'sys', tx: '分组会话 · 消息分发至 3 名在线成员'),
-    ChatMsg(k: 'text', dir: 'in', who: '设计部-打印机站', tx: '新版品牌色已更新到共享盘', t: '09:58'),
-    ChatMsg(k: 'emo', dir: 'out', emo: '🎉', t: '10:02'),
-    ChatMsg(k: 'voice', dir: 'in', who: '市场部-展示机', sec: 9, wave: [.6, .3, .8, .4, .9, .5, .3, .7, .4, .6, .8, .3, .5, .7], t: '10:05'),
-    ChatMsg(k: 'file', dir: 'in', who: '设计部-打印机站', name: 'logo-v4.sketch', size: '18 MB', pct: 100, done: true, t: '10:11'),
-    ChatMsg(k: 'text', dir: 'out', tx: '收到，下午评审用这版', t: '10:12'),
-  ],
-  'd4e5f60709101212': [
-    ChatMsg(k: 'sys', tx: '经 relay 密文中继 · 断点续传已恢复'),
-    ChatMsg(k: 'clip', dir: 'out', tx: 'systemctl status fabric', t: '昨天 22:30'),
-    ChatMsg(k: 'clip', dir: 'in', tx: '● fabric.service — active (running) · sessions: 2 · peers: 3', t: '昨天 22:30'),
-    ChatMsg(k: 'file', dir: 'in', name: 'build-logs.tar.gz', size: '86 MB', pct: 100, done: true, t: '昨天 22:31'),
-    ChatMsg(k: 'voice', dir: 'out', sec: 6, wave: [.4, .7, .3, .8, .5, .6, .3, .7, .9, .4, .6, .3, .7, .5], t: '昨天 22:35'),
-  ],
-  'c3d4e5f607091011': [
-    ChatMsg(k: 'sys', tx: '加密子流已建立 · 剪贴板同步已开启'),
-    ChatMsg(k: 'clip', dir: 'in', tx: 'NAS 备份窗口调整到周六 02:00', t: '昨天 18:05'),
-  ],
-};
-
-/// 发送文件假池（轮换取用）
-const filePool = [('需求评审纪要.pdf', '3.2 MB'), ('海报-终稿.psd', '122 MB'), ('B-roll-04.mp4', '310 MB'), ('素材包.zip', '96 MB')];
+/// 字节数人性化（传输气泡 size 口径）
+String fmtBytes(int b) {
+  if (b >= 1 << 30) return '${(b / (1 << 30)).toStringAsFixed(1)} GB';
+  if (b >= 1 << 20) return '${(b / (1 << 20)).toStringAsFixed(1)} MB';
+  if (b >= 1 << 10) return '${(b / (1 << 10)).toStringAsFixed(1)} KB';
+  return '$b B';
+}
 
 /// 表情池（传输页表情面板，8 个一行）
 const emos = ['😀', '😂', '🤝', '👍', '🎉', '🔥', '✅', '❤️', '🙏', '😮', '😢', '🤔', '🚀', '💡', '📦', '⏰', '🙏', '🙌', '😎', '🥳', '💪', '👏', '☕️', '🌲'];
@@ -285,19 +302,3 @@ String genPwd() {
   return '${s.substring(0, 4)}-${s.substring(4)}';
 }
 
-/// 聊天 key 元信息：设备 shortId 或 'g:'+组id → 头像色/名称/在线态
-({String name, String avc, bool online, String sub}) chatPeerMeta(String key) {
-  if (key.startsWith('g:')) {
-    Group? g;
-    for (final x in groups) {
-      if ('g:${x.id}' == key) { g = x; break; }
-    }
-    return g != null
-        ? (name: g.name, avc: '#7d5bd6', online: true, sub: '分组 · ${g.members.length} 成员')
-        : (name: '未知分组', avc: '#999999', online: false, sub: '');
-  }
-  final p = peerBy(key);
-  return p != null
-      ? (name: p.name, avc: p.avc, online: p.online, sub: p.platform)
-      : (name: '未知设备', avc: '#999999', online: false, sub: '');
-}

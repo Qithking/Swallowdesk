@@ -1,3 +1,4 @@
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 
 import '../icons.dart';
@@ -53,8 +54,9 @@ class _SettingsPageState extends State<SettingsPage> {
         const SizedBox(height: 14),
         _card('folder', '文件', [
           _setRow('默认接受文件目录',
-              _dCode('~/Downloads/Swallowdesk', ' · 传输的文件自动保存至此，可按设备建子目录'),
-              ActButton('更改', onTap: () => showAppToast(context, '选择目录（原型演示）'))),
+              // 批次②决议 2：展示基座实际接收目录（启动时恢复用户上一次选择）
+              _dCode(state.recvDirPath, ' · 传输的文件自动保存至此，可按设备建子目录'),
+              ActButton('更改', onTap: () => _pickRecvDir(context, state))),
           _setRow('日志保存目录',
               _dCode('~/Library/Logs/Swallowdesk', ' · 运行日志与会话事件，便于排查'),
               ActButton('打开', onTap: () => showAppToast(context, '打开日志目录（原型演示）')), last: true),
@@ -163,4 +165,13 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
         ]),
       );
+
+  /// 接收目录更改（批次②决议 2）：file_selector 选目录 → 基座运行期生效 +
+  /// shared_preferences 持久化；demoMode 下提示（演示源无此能力）
+  Future<void> _pickRecvDir(BuildContext context, AppState state) async {
+    if (state.demoMode) return showAppToast(context, '演示模式 · 基座接入后可更改');
+    final dir = await getDirectoryPath();
+    if (dir == null) return;
+    await state.changeRecvDir(dir);
+  }
 }
