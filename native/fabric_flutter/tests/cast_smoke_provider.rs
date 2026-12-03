@@ -17,7 +17,7 @@ use fabric::{
 /// GUI 节点常量（runtime.json + tokens.toml 实证；GUI 重启后口令轮换须更新）
 const GUI_PEER_ID: &str = "12D3KooWMkXu2CB6cQfnK5gEyNf7b4CwyumtgRLiYjQec5cnqWTT";
 const GUI_SHORT: &str = "58ad2f79730d3f5b";
-const GUI_TOKEN: &str = "bfddbf2e";
+const GUI_TOKEN: &str = "71900762";
 
 fn gui_addr() -> String {
     format!("/ip4/127.0.0.1/udp/4001/quic-v1/p2p/{GUI_PEER_ID}")
