@@ -13,6 +13,8 @@
 #      目标架构经 Release.xcconfig 追加 ARCHS 覆盖（工程未显式设 ARCHS，xcconfig 生效），
 #      双架构各构建一次（Flutter 无单次多架构开关）
 # 产物未做开发者签名（runner 无证书），首次打开需右键打开或 xattr -cr 解除 Gatekeeper
+# 测试版口径：tag 形如 v*.*.*-beta.N（release.sh 菜单 9 从 beta 等分支打出）→
+# Release 标记 Pre-release 徽章 + 标题"测试版"；main 分支发布的正式 tag（v*.*.*）才是正式版
 name: release
 run-name: release
 
@@ -128,9 +130,19 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          TAG="${{ github.ref_name }}"
           cd dist
-          gh release create "${{ github.ref_name }}" \
+          # 测试版判定：tag 含 -beta（v*.*.*-beta.N）→ Pre-release 徽章 + 标题"测试版"
+          if [[ "$TAG" == *-beta* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+            TITLE_SUFFIX="（测试版）"
+          else
+            PRERELEASE_FLAG=""
+            TITLE_SUFFIX=""
+          fi
+          gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
-            --title "Swallowdesk ${{ github.ref_name }}" \
+            --title "Swallowdesk $TAG$TITLE_SUFFIX" \
             --notes-file ../release-notes.md \
+            $PRERELEASE_FLAG \
             swallowdesk-*.zip
