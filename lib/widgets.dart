@@ -446,8 +446,9 @@ class AppTitleBar extends StatelessWidget {
     return DragToMoveArea(
       child: Container(
         height: 44,
+        // 2026-12-03 UI：背景与左侧导航 rail 同色（navBg），右区标题栏与左面板视觉一致
         decoration: BoxDecoration(
-          color: AppColors.panel,
+          color: AppColors.navBg,
           border: Border(bottom: BorderSide(color: AppColors.line)),
         ),
         child: Row(children: [

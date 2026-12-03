@@ -40,6 +40,7 @@ class AppState extends ChangeNotifier {
   bool allowConn = true, autoStart = false, notify = true, discover = false;
   int theme = 0; // 0 亮色 1 深色 2 跟随系统（驱动 MaterialApp themeMode + AppColors 双色板）
   String? fixedPwd; // 本机固定口令（2026-12-03 接通：用户自设，经 tokenFixedSet 覆盖写，明文不回显）
+  String? fixedPlain; // 固定口令明文（2026-12-03 UI：仅本会话内存暂存，设置成功后可查看/复制；重启后基座不回显则不可见）
   // 身份面（批次①）：数据源探测后填充；demoMode=true 时页面显示演示标注
   AppRepository repo = DemoRepository();
   bool demoMode = true;

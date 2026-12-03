@@ -18,6 +18,9 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> {
   final idCtl = TextEditingController();
   final pwdCtl = TextEditingController();
+  // 口令区 UI 状态（2026-12-03 UI）：0=临时口令 1=固定口令；showPwd=明文可见（默认掩码）
+  int pwdKind = 0;
+  bool showPwd = false;
 
   // 最近连接头像色板（shortId 首字节散列取色，视觉稳定）
   static const _avc = ['#5b8def', '#40c98a', '#e2a23f', '#a98cf2', '#e55c5c', '#7d5bd6'];
@@ -46,20 +49,17 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  /// 合并卡：左 = 本机设备代码（27px 等宽 4-4 分组）｜右 = 连接他机
+  /// 合并卡（2026-12-03 UI：上下布局——上段本机设备代码+口令 / 下段连接他机）
   Widget _connCard(BuildContext context) {
     return Container(
       decoration: BoxDecoration(color: AppColors.panel, borderRadius: BorderRadius.circular(16), boxShadow: shadow),
-      child: IntrinsicHeight(
-        // IntrinsicHeight：行高取两栏最大本征高度（原型 grid 单行等高），否则 stretch 在无界高度下崩溃
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Expanded(flex: 112, child: _paneMe(context)),
-            Container(width: 1, color: AppColors.line),
-            Expanded(flex: 100, child: _paneConnect(context)),
-          ],
-        ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _paneMe(context),
+          Container(height: 1, color: AppColors.line),
+          _paneConnect(context),
+        ],
       ),
     );
   }
@@ -72,66 +72,44 @@ class _HomePageState extends State<HomePage> {
     ]);
   }
 
-  /// 左栏：本机设备代码 / 临时口令 / 固定口令 / 接受传入连接
+  /// 上段：本机设备代码（代码+（别名）+编辑/复制纯图标）/ 口令区（下拉切换+
+  /// 掩码显示+眼睛查看）/ 接受传入连接（2026-12-03 UI：AnyDesk 形态重构）
   Widget _paneMe(BuildContext context) {
     final sid = formatSid(state.shortId);
+    final alias = state.localAlias[state.shortId];
     return Padding(
       padding: const EdgeInsets.fromLTRB(22, 18, 22, 16),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         _paneHead('monitor', '本机设备代码'),
         const SizedBox(height: 14),
-        // 设备代码：每段中 3、4 段用主蓝强调（与原型 .seg 一致）+ 复制按钮（2026-12-03）
-        Row(crossAxisAlignment: CrossAxisAlignment.center, children: [
-          Expanded(child: Text.rich(TextSpan(children: [
-            for (var i = 0; i < 4; i++)
-              TextSpan(
-                text: i < 3 ? '${sid.substring(i * 5, i * 5 + 4)}-' : sid.substring(15),
-                style: mono(27, w: FontWeight.w700, color: i == 1 || i == 2 ? AppColors.accent : AppColors.fg)
-                    .copyWith(letterSpacing: 2.5, height: 1.15),
-              ),
-          ]))),
-          const SizedBox(width: 8),
-          _IconAct(icon: 'copy', label: '复制', onTap: () => copyText(context, state.shortId, '设备代码已复制')),
-        ]),
-        const SizedBox(height: 6),
-        // 别名行（2026-12-03 别名能力）：设备代码后补充（别名）+ 设置入口；
+        // 设备代码行：27px 等宽 4-4 分段（3、4 段主蓝强调）+（别名）+ 编辑/复制纯图标；
         // 别名随连接广播给其他设备（identify 广播，重启生效；显示时别名优先）
         Row(children: [
-          Flexible(child: Text('（${state.localAlias[state.shortId] ?? '未设置别名'}）',
-              style: TextStyle(fontSize: 12, color: AppColors.faint), maxLines: 1, overflow: TextOverflow.ellipsis)),
-          const SizedBox(width: 8),
-          _IconAct(icon: 'plus', label: '设置别名', onTap: () => _editAlias(context)),
+          Expanded(
+            child: Text.rich(
+              TextSpan(children: [
+                for (var i = 0; i < 4; i++)
+                  TextSpan(
+                    text: i < 3 ? '${sid.substring(i * 5, i * 5 + 4)}-' : sid.substring(15),
+                    style: mono(27, w: FontWeight.w700, color: i == 1 || i == 2 ? AppColors.accent : AppColors.fg)
+                        .copyWith(letterSpacing: 2.5, height: 1.15),
+                  ),
+                // 别名紧跟设备代码（未设置时占位提示）；设置入口在右侧编辑图标
+                const TextSpan(text: '  '),
+                TextSpan(text: '（${alias ?? '未设置别名'}）', style: TextStyle(fontSize: 13, color: AppColors.faint)),
+              ]),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          _iconBtn(Icons.edit_outlined, '设置别名', onTap: () => _editAlias(context)),
+          _iconBtn(Icons.copy_outlined, '复制设备代码', onTap: () => copyText(context, state.shortId, '设备代码已复制')),
         ]),
         const SizedBox(height: 12),
-        // 口令行：Wrap 允许窄窗折行（原型 .hpwd flex-wrap）
-        Wrap(spacing: 8, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-            decoration: BoxDecoration(color: AppColors.accentBg, borderRadius: BorderRadius.circular(9)),
-            child: Text(state.demoMode ? tempPwd : (state.tokenPlain ?? '——'),
-                style: mono(16, w: FontWeight.w600, color: AppColors.accent).copyWith(letterSpacing: 1.5)),
-          ),
-          _IconAct(icon: 'refresh', label: '刷新', onTap: () => _rotateToken(context)),
-          _IconAct(icon: 'copy', label: '复制',
-              onTap: () => copyText(context, state.demoMode ? tempPwd : (state.tokenPlain ?? ''), '临时口令已复制')),
-        ]),
+        // 口令区（2026-12-03 UI）：下拉切换临时/固定口令，默认掩码显示，
+        // 眼睛切换明文；临时=刷新+复制，固定=设置+复制（参考 AnyDesk 形态）
+        _pwdRow(context),
         const SizedBox(height: 12),
-        // 固定口令行（2026-12-03 接通基座能力）：用户自设口令覆盖写、永久有效，
-        // 临时口令轮换不受影响；明文不回显，仅显示设置状态
-        Container(
-          padding: const EdgeInsets.only(top: 12),
-          decoration: BoxDecoration(
-            border: Border(top: BorderSide(color: AppColors.line)),
-          ),
-          child: Row(children: [
-            Text('固定口令', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppColors.dim)),
-            const SizedBox(width: 10),
-            Badge(state.fixedPwd != null ? '已设置' : '未设置', kind: state.fixedPwd != null ? 'ok' : 'offb'),
-            const Spacer(),
-            _IconAct(icon: 'key', label: '设置', onTap: state.demoMode ? null : () => _editFixedPwd(context)),
-          ]),
-        ),
-        const SizedBox(height: 10),
         // 接受传入连接开关（基座语义：默认拒绝，开关 = 允许 AUTH 请求进来）
         Row(children: [
           Text('接受传入连接', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppColors.dim)),
@@ -144,9 +122,65 @@ class _HomePageState extends State<HomePage> {
           Expanded(child: Text(state.allowConn ? '关闭后本机拒绝一切 AUTH 请求' : '本机当前拒绝一切传入连接（默认拒绝）',
               style: TextStyle(fontSize: 11, color: AppColors.faint))),
         ]),
-        const SizedBox(height: 12),
-        Text('口令准入 · 双有效期 · 经 Gate 白名单放行；PeerId ${state.peerId}', style: TextStyle(fontSize: 11, color: AppColors.faint, height: 1.6)),
       ]),
+    );
+  }
+
+  /// 口令区：AppSelect 下拉（临时/固定）+ 掩码显示 + 眼睛查看 + 选中项操作钮。
+  /// 明文可见性：临时口令内存始终有值；固定口令明文仅本会话设置时暂存
+  /// （state.fixedPlain），重启后仅显示掩码，查看/复制给提示
+  Widget _pwdRow(BuildContext context) {
+    final fixed = pwdKind == 1;
+    final unset = fixed && state.fixedPwd == null; // 固定口令未设置
+    final plain = !fixed
+        ? (state.demoMode ? tempPwd : (state.tokenPlain ?? ''))
+        : (state.fixedPlain ?? '');
+    final known = plain.isNotEmpty; // 明文是否可获取（临时恒可 / 固定需本会话设置过）
+    final hiddenTip = unset ? '固定口令未设置，请先设置' : '固定口令明文仅在设置时可见，可重新设置';
+    return Wrap(spacing: 8, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
+      AppSelect<int>(
+        value: pwdKind,
+        items: const [(0, '临时口令'), (1, '固定口令')],
+        onChanged: (v) => setState(() { pwdKind = v ?? 0; showPwd = false; }),
+      ),
+      // 口令显示：默认 ******** 掩码，点眼睛切换明文；未设置时灰字占位
+      Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+        decoration: BoxDecoration(color: AppColors.accentBg, borderRadius: BorderRadius.circular(9)),
+        child: Text(
+          unset ? '未设置' : (showPwd && known ? plain : '********'),
+          style: unset
+              ? TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppColors.faint)
+              : mono(16, w: FontWeight.w600, color: AppColors.accent)
+                  .copyWith(letterSpacing: showPwd && known ? 1.5 : 2),
+        ),
+      ),
+      _iconBtn(
+        showPwd ? Icons.visibility_off_outlined : Icons.visibility_outlined,
+        showPwd ? '隐藏口令' : '查看口令',
+        onTap: !known ? () => showAppToast(context, hiddenTip) : () => setState(() => showPwd = !showPwd),
+      ),
+      // 随选中项的操作：临时=刷新+复制；固定=设置+复制（固定无刷新）
+      if (!fixed) _iconBtn(Icons.refresh_outlined, '刷新临时口令', onTap: () => _rotateToken(context)),
+      if (fixed) _iconBtn(Icons.key_outlined, '设置固定口令', onTap: state.demoMode ? null : () => _editFixedPwd(context)),
+      _iconBtn(Icons.copy_outlined, '复制口令', onTap: () {
+        if (!known) return showAppToast(context, hiddenTip);
+        copyText(context, plain, fixed ? '固定口令已复制' : '临时口令已复制');
+      }),
+    ]);
+  }
+
+  /// 纯图标操作钮（2026-12-03 UI：替代带文字按钮，AnyDesk 图标行形态；
+  /// 自带 tooltip，onTap 为 null 时置灰禁用）
+  Widget _iconBtn(IconData icon, String tip, {required VoidCallback? onTap}) {
+    return IconButton(
+      onPressed: onTap,
+      tooltip: tip,
+      visualDensity: VisualDensity.compact,
+      padding: EdgeInsets.zero,
+      constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+      iconSize: 17,
+      icon: Icon(icon, color: onTap == null ? AppColors.faint : AppColors.dim),
     );
   }
 
@@ -206,7 +240,8 @@ class _HomePageState extends State<HomePage> {
     }
     try {
       await state.repo.tokenFixedSet('固定口令', a);
-      state.fixedPwd = 'set'; // 仅存"已设置"标记，明文不落内存不回显
+      state.fixedPwd = 'set'; // 仅存"已设置"标记，明文不落盘
+      state.fixedPlain = a; // 本会话暂存明文（2026-12-03 UI：供查看/复制，重启后不可见）
       state.commit();
       if (context.mounted) showAppToast(context, '固定口令已保存，新连接将使用固定口令验证');
     } catch (e) {
@@ -214,10 +249,10 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  /// 右栏：连接他机（设备代码 + 口令 → 校验 → AUTH；对端由 mDNS 自动发现，无需地址）
+  /// 下段：连接他机（设备代码 + 口令 → 校验 → AUTH；对端由 mDNS 自动发现，无需地址）
   Widget _paneConnect(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(22, 18, 22, 16),
+      padding: const EdgeInsets.fromLTRB(22, 16, 22, 18),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         _paneHead('link', '连接其他设备'),
         const SizedBox(height: 14),
@@ -226,7 +261,7 @@ class _HomePageState extends State<HomePage> {
         Text('对端口令（明文仅签发时可见）', style: TextStyle(fontSize: 11, color: AppColors.faint)),
         const SizedBox(height: 6),
         _cnInput(pwdCtl, hint: '口令', obscure: true),
-        const Spacer(),
+        const SizedBox(height: 14),
         MouseRegion(
           cursor: SystemMouseCursors.click,
           child: GestureDetector(
@@ -478,36 +513,6 @@ class _HomePageState extends State<HomePage> {
       return;
     }
     await _runConnect(context, res.$1, res.$2);
-  }
-}
-
-/// 带图标的小操作按钮（hp-btn 风格；onTap 为 null 时置灰禁用）
-class _IconAct extends StatelessWidget {
-  final String icon, label;
-  final VoidCallback? onTap;
-  const _IconAct({required this.icon, required this.label, required this.onTap});
-  @override
-  Widget build(BuildContext context) {
-    final off = onTap == null;
-    return MouseRegion(
-      cursor: off ? SystemMouseCursors.basic : SystemMouseCursors.click,
-      child: GestureDetector(
-        onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-          decoration: BoxDecoration(
-            color: off ? AppColors.panel2 : AppColors.panel,
-            border: Border.all(color: off ? AppColors.line : AppColors.line2),
-            borderRadius: BorderRadius.circular(9),
-          ),
-          child: Row(mainAxisSize: MainAxisSize.min, children: [
-            LineIcon(icon, size: 13, color: off ? AppColors.faint : AppColors.dim),
-            const SizedBox(width: 5),
-            Text(label, style: TextStyle(fontSize: 12, color: off ? AppColors.faint : AppColors.dim)),
-          ]),
-        ),
-      ),
-    );
   }
 }
 

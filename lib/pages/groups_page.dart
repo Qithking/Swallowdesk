@@ -30,21 +30,24 @@ class GroupsPage extends StatelessWidget {
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         const PageHeader('分组', sub: '虚拟云端分组 G：组 id = G 节点 PeerId（ShortId 形态）· 组口令入组 · 流量点对点直达不经 G 中转 · 创建者即管理员'),
         const SizedBox(height: 14),
-        PageTabs(tabs: const ['我的分组', '连接分组'], current: state.gtab,
-            onChanged: (i) { state.gtab = i; state.commit(); }),
+        // 2026-12-03 UI：主行动按钮移至页签右侧，随页签切换显示（我的分组→创建分组 / 连接分组→加入分组）
+        Row(children: [
+          PageTabs(tabs: const ['我的分组', '连接分组'], current: state.gtab,
+              onChanged: (i) { state.gtab = i; state.commit(); }),
+          const Spacer(),
+          if (mine)
+            PrimaryBtn('创建分组', icon: 'users',
+                onTap: () => showAppToast(context, '创建分组：生成组 id（G 节点 PeerId）+ 随机组口令（原型演示）'))
+          else
+            GhostBtn('加入分组', icon: 'key',
+                onTap: () => showAppToast(context, '凭组 id + 组口令入组（原型演示）')),
+        ]),
         // tab 与分组列表间距对齐设备/统计页节奏（16，2026-12-03 UI 统一）
         const SizedBox(height: 16),
         for (final g in groups.where((g) => g.isOwner == mine)) ...[
           _gcard(context, g, mine: mine),
           const SizedBox(height: 14),
         ],
-        const SizedBox(height: 6),
-        // 页脚主行动：我创建 → 创建分组；我加入 → 凭 id 入组
-        mine
-            ? PrimaryBtn('创建分组', icon: 'users',
-                onTap: () => showAppToast(context, '创建分组：生成组 id（G 节点 PeerId）+ 随机组口令（原型演示）'))
-            : GhostBtn('凭 id 入组', icon: 'key',
-                onTap: () => showAppToast(context, '凭组 id + 组口令入组（原型演示）')),
       ]),
     );
   }
@@ -154,8 +157,16 @@ class GroupsPage extends StatelessWidget {
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         const PageHeader('分组', sub: '虚拟云端分组 G：组 id = G 节点 PeerId（ShortId 形态）· 组口令入组 · 流量点对点直达不经 G 中转 · 创建者即管理员'),
         const SizedBox(height: 14),
-        PageTabs(tabs: const ['我的分组', '连接分组'], current: state.gtab,
-            onChanged: (i) { state.gtab = i; state.commit(); }),
+        // 2026-12-03 UI：主行动按钮移至页签右侧，随页签切换显示（同 demo 分支口径）
+        Row(children: [
+          PageTabs(tabs: const ['我的分组', '连接分组'], current: state.gtab,
+              onChanged: (i) { state.gtab = i; state.commit(); }),
+          const Spacer(),
+          if (mine)
+            PrimaryBtn('创建分组', icon: 'users', onTap: () => _createGroup(context))
+          else
+            GhostBtn('加入分组', icon: 'key', onTap: () => _joinDialog(context)),
+        ]),
         // 同上：tab 与列表间距统一（2026-12-03）
         const SizedBox(height: 16),
         if (mine) ...[
@@ -179,12 +190,6 @@ class GroupsPage extends StatelessWidget {
             ],
           ],
         ],
-        const SizedBox(height: 6),
-        // 页脚主行动：我创建 → 邀请成员（组口令）；我加入 → 凭 id 入组
-        if (mine)
-          PrimaryBtn('创建分组', icon: 'users', onTap: () => _createGroup(context))
-        else
-          GhostBtn('凭 id 入组', icon: 'key', onTap: () => _joinDialog(context)),
       ]),
     );
   }

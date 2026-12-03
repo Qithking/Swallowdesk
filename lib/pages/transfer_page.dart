@@ -112,6 +112,8 @@ class _TransferPageState extends State<TransferPage> {
           child: Column(children: [
             _buildHeader(context, meta),
             Expanded(child: _buildFlow(context, meta)),
+            // 表情面板：内联于消息流与输入区之间（2026-12-03 UI：修复原悬浮定位偏差）
+            if (widget.state.emoOpen) _buildEmoPanel(),
             _buildInput(context, online),
           ]),
         ),
@@ -397,7 +399,9 @@ class _TransferPageState extends State<TransferPage> {
     ]);
   }
 
-  /// 输入区：工具行（表情/文件/语音）+ 多行输入 + 发送；离线时禁用
+  /// 输入区：工具行（表情/文件/语音/共享）+ 多行输入 + 发送；离线时禁用。
+  /// 2026-12-03 UI：工具图标换 Material 标准图标（原自绘 LineIcon 渲染模糊偏大）；
+  /// 表情面板移出本方法——内联于消息流与输入区之间（不再悬浮定位偏差）
   Widget _buildInput(BuildContext context, bool online) {
     final st = widget.state;
     return Container(
@@ -406,96 +410,91 @@ class _TransferPageState extends State<TransferPage> {
         border: Border(top: BorderSide(color: AppColors.line)),
       ),
       padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
-      child: Stack(
-        clipBehavior: Clip.none,
-        children: [
-          Column(children: [
-            Row(children: [
-              _tool('emo', on: st.emoOpen, enabled: online, onTap: () => setState(() => st.emoOpen = !st.emoOpen)),
-              const SizedBox(width: 6),
-              _tool('file', enabled: online, onTap: _sendFile),
-              const SizedBox(width: 6),
-              _tool('mic', enabled: online, onTap: _sendVoice),
-              // 批次③：屏幕共享工具（P2P 会话专属；demoMode 不展示——决议 5）。
-              // monitor = 共享本机屏幕（on 态再点即停止）；eye = 观看对端屏幕
-              if (!target.startsWith('g:') && !st.demoMode) ...[
-                const SizedBox(width: 6),
-                _tool('monitor', on: st.castSharing, enabled: online, onTap: _toggleCast),
-                const SizedBox(width: 6),
-                _tool('eye', enabled: online, onTap: _watchPeer),
-              ],
-              const Spacer(),
-              if (!online) const Badge('离线 · 不可用', kind: 'offb'),
-            ]),
-            const SizedBox(height: 6),
-            TextField(
-              controller: inputCtl,
-              enabled: online,
-              maxLines: 2,
-              style: const TextStyle(fontSize: 13, height: 1.45),
-              decoration: InputDecoration(
-                border: InputBorder.none,
-                isDense: true,
-                hintText: '输入消息，Enter 发送 · 支持剪贴板同步',
-                hintStyle: TextStyle(fontSize: 12, color: AppColors.faint),
-              ),
-              onSubmitted: (_) => _send(context),
-            ),
-            Row(children: [
-              const Spacer(),
-              // Flexible：窄窗时提示文字省略号，防溢出
-              Flexible(child: Text(online ? 'Enter 发送 · 文件走断点续传 · 剪贴板自动同步' : '设备离线，会话暂不可用',
-                  style: TextStyle(fontSize: 10, color: AppColors.faint), maxLines: 1, overflow: TextOverflow.ellipsis)),
-              const SizedBox(width: 10),
-              MouseRegion(
-                cursor: online ? SystemMouseCursors.click : MouseCursor.defer,
-                child: GestureDetector(
-                  onTap: online ? () => _send(context) : null,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 7),
-                    decoration: BoxDecoration(
-                      color: online ? AppColors.accent : AppColors.offDot,
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: const Text('发送', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: Colors.white)),
-                  ),
-                ),
-              ),
-            ]),
-          ]),
-          // 表情面板：悬浮于输入区上方，连续点选不关闭
-          if (st.emoOpen)
-            Positioned(
-              right: 14,
-              bottom: 108,
+      child: Column(children: [
+        Row(children: [
+          _tool(Icons.emoji_emotions_outlined, on: st.emoOpen, enabled: online,
+              onTap: () => setState(() => st.emoOpen = !st.emoOpen)),
+          const SizedBox(width: 6),
+          _tool(Icons.attach_file, enabled: online, onTap: _sendFile),
+          const SizedBox(width: 6),
+          _tool(Icons.mic_none, enabled: online, onTap: _sendVoice),
+          // 批次③：屏幕共享工具（P2P 会话专属；demoMode 不展示——决议 5）。
+          // monitor = 共享本机屏幕（on 态再点即停止）；eye = 观看对端屏幕
+          if (!target.startsWith('g:') && !st.demoMode) ...[
+            const SizedBox(width: 6),
+            _tool(Icons.screen_share_outlined, on: st.castSharing, enabled: online, onTap: _toggleCast),
+            const SizedBox(width: 6),
+            _tool(Icons.visibility_outlined, enabled: online, onTap: _watchPeer),
+          ],
+          const Spacer(),
+          if (!online) const Badge('离线 · 不可用', kind: 'offb'),
+        ]),
+        const SizedBox(height: 6),
+        TextField(
+          controller: inputCtl,
+          enabled: online,
+          maxLines: 2,
+          style: const TextStyle(fontSize: 13, height: 1.45),
+          decoration: InputDecoration(
+            border: InputBorder.none,
+            isDense: true,
+            hintText: '输入消息，Enter 发送 · 支持剪贴板同步',
+            hintStyle: TextStyle(fontSize: 12, color: AppColors.faint),
+          ),
+          onSubmitted: (_) => _send(context),
+        ),
+        Row(children: [
+          const Spacer(),
+          // Flexible：窄窗时提示文字省略号，防溢出
+          Flexible(child: Text(online ? 'Enter 发送 · 文件走断点续传 · 剪贴板自动同步' : '设备离线，会话暂不可用',
+              style: TextStyle(fontSize: 10, color: AppColors.faint), maxLines: 1, overflow: TextOverflow.ellipsis)),
+          const SizedBox(width: 10),
+          MouseRegion(
+            cursor: online ? SystemMouseCursors.click : MouseCursor.defer,
+            child: GestureDetector(
+              onTap: online ? () => _send(context) : null,
               child: Container(
-                width: 260,
-                padding: const EdgeInsets.all(10),
+                padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 7),
                 decoration: BoxDecoration(
-                  color: AppColors.panel,
-                  border: Border.all(color: AppColors.line),
-                  borderRadius: BorderRadius.circular(14),
-                  boxShadow: shadowH,
+                  color: online ? AppColors.accent : AppColors.offDot,
+                  borderRadius: BorderRadius.circular(8),
                 ),
-                child: Wrap(
-                  spacing: 4, runSpacing: 4,
-                  children: [
-                    for (final e in emos)
-                      MouseRegion(
-                        cursor: SystemMouseCursors.click,
-                        child: GestureDetector(
-                          onTap: () {
-                            // 连续点选不关闭面板（原型交互口径）
-                            inputCtl.text = inputCtl.text + e;
-                            inputCtl.selection = TextSelection.collapsed(offset: inputCtl.text.length);
-                          },
-                          child: Padding(
-                            padding: const EdgeInsets.all(6),
-                            child: Text(e, style: const TextStyle(fontSize: 19)),
-                          ),
-                        ),
-                      ),
-                  ],
+                child: const Text('发送', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: Colors.white)),
+              ),
+            ),
+          ),
+        ]),
+      ]),
+    );
+  }
+
+  /// 表情面板（2026-12-03 UI 修复：由输入区 Stack 内悬浮 Positioned 改为页面
+  /// Column 内联——占据消息流与输入区之间的空间、左对齐靠近工具图标，
+  /// 不再遮挡消息流且点击天然可靠；连续点选不关闭）
+  Widget _buildEmoPanel() {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.all(8),
+      decoration: BoxDecoration(
+        color: AppColors.panel2,
+        border: Border.all(color: AppColors.line),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Wrap(
+        spacing: 4, runSpacing: 4,
+        children: [
+          for (final e in emos)
+            MouseRegion(
+              cursor: SystemMouseCursors.click,
+              child: GestureDetector(
+                onTap: () {
+                  // 连续点选不关闭面板（原型交互口径）
+                  inputCtl.text = inputCtl.text + e;
+                  inputCtl.selection = TextSelection.collapsed(offset: inputCtl.text.length);
+                },
+                child: Padding(
+                  padding: const EdgeInsets.all(6),
+                  child: Text(e, style: const TextStyle(fontSize: 19)),
                 ),
               ),
             ),
@@ -504,18 +503,19 @@ class _TransferPageState extends State<TransferPage> {
     );
   }
 
-  Widget _tool(String icon, {bool on = false, required bool enabled, VoidCallback? onTap}) {
+  /// 工具按钮：Material 标准图标 16px，28px 命中区（原自绘 17px/30px 渲染模糊）
+  Widget _tool(IconData icon, {bool on = false, required bool enabled, VoidCallback? onTap}) {
     return MouseRegion(
       cursor: enabled ? SystemMouseCursors.click : MouseCursor.defer,
       child: GestureDetector(
         onTap: enabled ? onTap : null,
         child: Container(
-          width: 30, height: 30,
+          width: 28, height: 28,
           decoration: BoxDecoration(
             color: on && enabled ? AppColors.accentBg : Colors.transparent,
             borderRadius: BorderRadius.circular(7),
           ),
-          child: LineIcon(icon, size: 17, color: enabled ? (on ? AppColors.accent : AppColors.dim) : AppColors.offDot),
+          child: Icon(icon, size: 16, color: enabled ? (on ? AppColors.accent : AppColors.dim) : AppColors.offDot),
         ),
       ),
     );
