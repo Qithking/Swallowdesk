@@ -134,6 +134,15 @@ class _IconPainter extends CustomPainter {
         b.l(9, 6, 15, 12); b.l(15, 12, 9, 18);
       case 'plus':
         b.l(12, 5, 12, 19); b.l(5, 12, 19, 12);
+      // 2026-12-03 UI 优化：窗口控制三钮 + 空态图标
+      case 'min':
+        b.l(7, 12, 17, 12);
+      case 'max':
+        b.rrect(7, 7, 10, 10, 2);
+      case 'close':
+        b.l(8, 8, 16, 16); b.l(16, 8, 8, 16);
+      case 'inbox':
+        b.rrect(5, 6, 14, 12, 2); b.l(5, 12, 10, 12); b.l(14, 12, 19, 12);
       default: // 兜底：圆点
         b.circle(12, 12, 8);
     }

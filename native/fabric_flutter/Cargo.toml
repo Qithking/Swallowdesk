@@ -35,6 +35,8 @@ async-trait = "0.1"
 xcap = "0.9"
 # JPEG 编码 q70（spike 实测 720p 单帧 mean 5.9ms 足够，不引入 turbojpeg）
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+# 批次② rc 远控注入（PF v1.8 §8.7.5 定稿，spike 已核实 0.6.1 API）
+enigo = "0.6.1"
 
 # FRB 宏展开内部使用 cfg(frb_expand)，消除宏自身的 unexpected_cfgs 警告
 [lints.rust]

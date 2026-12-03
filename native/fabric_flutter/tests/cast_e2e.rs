@@ -171,7 +171,7 @@ async fn cast_e2e_suite() {
     files::init_recv_dir(recv);
     let a_dir = temp_dir("a");
     let pa = next_port();
-    let info = api::init_with_ports(Some(a_dir.to_string_lossy().to_string()), pa, pa)
+    let info = api::init_with_ports(Some(a_dir.to_string_lossy().to_string()), pa, pa, None)
         .await
         .unwrap();
     let _ = A_PORT.set(info.quic_port);

@@ -57,7 +57,7 @@ async fn ac2_token_face_and_connect_three_branches() {
 
     // ---------- 口令面（批次③步骤1） ----------
     // app 装配（全局单节点，端口占 base/base+1）
-    api::init_with_ports(Some(root.join("app").display().to_string()), base, base + 1)
+    api::init_with_ports(Some(root.join("app").display().to_string()), base, base + 1, None)
         .await
         .expect("app 节点装配失败");
 

@@ -38,6 +38,9 @@ dependencies:
   # repository.dart 直接 import frb 的 ExternalLibrary 加载面（import 即显式依赖）
   flutter_rust_bridge: 2.13.0
 
+  # 2026-12-03 UI 优化：自定义标题栏（隐藏系统红绿灯 + 右上窗口控制三钮 + 拖动区）
+  window_manager: ^0.4.0
+
   # 批次③：最近连接本地持久化（shared_preferences key-value 存储）
   shared_preferences: ^2.5.3
 

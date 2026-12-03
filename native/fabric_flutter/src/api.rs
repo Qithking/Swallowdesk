@@ -73,6 +73,8 @@ pub struct PeerDto {
     pub grant: Option<String>,
     /// 对端协议能力集（AUTH 握手双向交换登记，PF v1.7；旧版本对端为空集）
     pub capabilities: Vec<String>,
+    /// 对端设备别名（2026-12-03 identify agent_version 交换登记；None = 未广播/旧版本对端）
+    pub alias: Option<String>,
 }
 
 /// 口令条目视图（token_list/temp_token_rotate 数据源；hash/role 不出绑定层——明文只在签发瞬间存在）
@@ -116,6 +118,7 @@ impl From<&PeerView> for PeerDto {
             sessions: v.sessions.iter().map(session_dto).collect(),
             grant: v.grant.clone(),
             capabilities: v.capabilities.clone(),
+            alias: v.alias.clone(),
         }
     }
 }
@@ -283,12 +286,10 @@ pub(crate) async fn peer_addr_of(
 }
 
 /// 初始化基座节点（进程内自起，桌面端标准形态 R3）：data_dir 缺省 `~/.fabric`。
-///
-/// 凭据/授权/IPC 套接字全部跟随 data_dir，保证多实例（双实例联调）互不干扰；
-/// 端口用基座缺省 4001 双栈。async：FabricNode::new 内部 tokio::spawn 需要
-/// runtime 上下文，FRB async 函数运行在其托管 runtime 上（R2 验证点）。
-pub async fn init(data_dir: Option<String>) -> anyhow::Result<InitInfo> {
-    init_with_ports(data_dir, 4001, 4001).await
+/// alias = 本机设备别名（2026-12-03：identify agent_version 广播给其他设备；
+/// 构造期固定，修改后重启生效；空白串按未设置处理）。
+pub async fn init(data_dir: Option<String>, alias: Option<String>) -> anyhow::Result<InitInfo> {
+    init_with_ports(data_dir, 4001, 4001, alias).await
 }
 
 /// Rust 内部装配入口（冒烟测试用独立端口避开常驻 serve；FRB 忽略不生成）
@@ -297,6 +298,7 @@ pub async fn init_with_ports(
     data_dir: Option<String>,
     quic_port: u16,
     tcp_port: u16,
+    alias: Option<String>,
 ) -> anyhow::Result<InitInfo> {
     if NODE.get().is_some() {
         anyhow::bail!("基座节点已初始化，禁止重复 init");
@@ -307,6 +309,8 @@ pub async fn init_with_ports(
     std::fs::create_dir_all(&dir)?;
 
     // 凭据/授权/IPC 全部收口 data_dir（与 serve 常驻进程隔离，R3）
+    // 设备别名（2026-12-03）：trim 后空白按未设置处理（广播空 agent_version = 无别名）
+    let alias = alias.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
     let cfg = NodeConfig {
         quic_port,
         tcp_port,
@@ -330,6 +334,8 @@ pub async fn init_with_ports(
         // mDNS 开启：设备代码 id = 唯一对接凭证、不限局域网（requirement §11 2.7，设计之初原则）；
         // v1 实现同网段 mDNS 自动发现，跨网段 rendezvous 属后续批次
         mdns: true,
+        // 设备别名广播（2026-12-03）：identify agent_version 载荷
+        alias,
         ..NodeConfig::default()
     };
 
@@ -344,6 +350,8 @@ pub async fn init_with_ports(
     crate::chat::init_state(Arc::new(crate::chat::ChatConverter::new()), &mut registry)?;
     crate::files::init_state(Arc::new(crate::files::FsConverter::new()), &mut registry)?;
     crate::cast::init_state(&mut registry)?;
+    // 批次② rc 远控（PF v1.8 §8.7.5）：enigo 真实注入器装配进应用注册表
+    crate::rc::init_state(&mut registry)?;
     let (node, mut event_rx) = FabricNode::new(cfg, None, registry)
         .map_err(|e| anyhow::anyhow!("基座节点装配失败: {e}"))?;
 
@@ -439,6 +447,15 @@ pub fn token_list() -> anyhow::Result<Vec<TokenDto>> {
 /// 撤销口令（撤销不存在 id 返回 false）
 pub fn token_revoke(id: String) -> anyhow::Result<bool> {
     node()?.token_revoke(&id).map_err(|e| anyhow::anyhow!(e))
+}
+
+/// 设置/轮换设备固定口令（2026-12-03 首页「固定口令」基座能力）：用户自设明文，
+/// 覆盖既有设备固定口令（临时口令/组口令不受影响），永久有效；明文不落盘不回显。
+pub fn token_fixed_set(name: String, plaintext: String) -> anyhow::Result<TokenDto> {
+    let rec = node()?
+        .token_fixed_set(&name, &plaintext)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    Ok(rec.into())
 }
 
 /// 凭设备代码 + 对端口令发起 AUTH 连接（批次③步骤2 / spec AC-2；v1 发现驱动口径）。

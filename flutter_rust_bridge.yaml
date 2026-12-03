@@ -1,6 +1,7 @@
 # flutter_rust_bridge codegen 配置（在 Swallowdesk 仓库根运行 `flutter_rust_bridge_codegen generate`；
 # 迁移 2026-12-03：绑定包物理位置归位上层项目，SwallowP2p 保持纯基座）
-rust_input: crate::api,crate::chat,crate::files,crate::cast
+# rc 注入器抽象在独立模块 rinj（不在 rust_input）：frb 对 rust_input 内 trait 自动桥接会连带实现类型
+rust_input: crate::api,crate::chat,crate::files,crate::cast,crate::rc
 rust_root: native/fabric_flutter/
 dart_output: packages/fabric_flutter/lib
 # 冒烟测试等手写文件不受 codegen 重新格式化

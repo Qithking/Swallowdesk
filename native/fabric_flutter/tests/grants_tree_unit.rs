@@ -18,6 +18,7 @@ fn pv(peer_id: &str, direction: &str, capabilities: Vec<String>) -> PeerView {
         grant: None,
         usage: None,
         capabilities,
+        alias: None,
     }
 }
 

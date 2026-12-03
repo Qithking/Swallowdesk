@@ -7,5 +7,7 @@ pub mod api;
 pub mod cast;
 mod bus;
 pub mod chat;
+pub mod rinj; // rc 输入注入器抽象（Rust 内部，不在 rust_input：frb trait 自动桥接会连带实现类型）
+pub mod rc;
 pub mod files;
 mod frb_generated; /* AUTO INJECTED BY flutter_rust_bridge. This line may not be accurate, and you can change it according to your needs. */

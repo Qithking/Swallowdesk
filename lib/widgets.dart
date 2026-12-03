@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:window_manager/window_manager.dart';
 
 import 'icons.dart';
 import 'theme.dart';
@@ -407,6 +408,118 @@ class DlgField extends StatelessWidget {
   }
 }
 
+/// 空态提示（2026-12-03 UI 优化：替代纯文本空列表提示，居中图标 + 主副文案）
+class EmptyHint extends StatelessWidget {
+  final String text; // 主文案
+  final String? sub; // 副文案（操作引导）
+  const EmptyHint(this.text, {super.key, this.sub});
+  @override
+  Widget build(BuildContext context) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 24),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Container(
+            width: 52, height: 52,
+            decoration: BoxDecoration(color: AppColors.panel2, borderRadius: BorderRadius.circular(999)),
+            alignment: Alignment.center,
+            child: LineIcon('inbox', size: 24, color: AppColors.faint),
+          ),
+          const SizedBox(height: 12),
+          Text(text, textAlign: TextAlign.center, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: AppColors.dim)),
+          if (sub != null) ...[
+            const SizedBox(height: 6),
+            Text(sub!, textAlign: TextAlign.center, style: TextStyle(fontSize: 12, height: 1.5, color: AppColors.faint)),
+          ],
+        ]),
+      ),
+    );
+  }
+}
+
+/// 自定义标题栏（2026-12-03）：macOS 系统红绿灯移除后，右区顶部提供
+/// 窗口拖动区 + 右上角最小化/最大化/关闭三按钮（window_manager 驱动）
+class AppTitleBar extends StatelessWidget {
+  const AppTitleBar({super.key});
+  @override
+  Widget build(BuildContext context) {
+    return DragToMoveArea(
+      child: Container(
+        height: 44,
+        decoration: BoxDecoration(
+          color: AppColors.panel,
+          border: Border(bottom: BorderSide(color: AppColors.line)),
+        ),
+        child: Row(children: [
+          const Spacer(), // 左侧留白即为拖动热区
+          _winBtn('min', windowManager.minimize, hover: AppColors.panel2),
+          _winBtn('max', () async {
+            // 已最大化则还原，否则最大化（先查状态再切换）
+            if (await windowManager.isMaximized()) {
+              await windowManager.unmaximize();
+            } else {
+              await windowManager.maximize();
+            }
+          }, hover: AppColors.panel2),
+          _winBtn('close', windowManager.close, hover: AppColors.danger, fgHover: Colors.white),
+        ]),
+      ),
+    );
+  }
+
+  /// 窗口控制钮：40x44 命中区，hover 高亮（关闭钮 hover 红，贴近桌面端惯例）
+  Widget _winBtn(String icon, Future<void> Function() onTap, {Color? hover, Color? fgHover}) =>
+      _HoverWinBtn(icon: icon, onTap: onTap, hoverColor: hover, hoverFg: fgHover);
+}
+
+class _HoverWinBtn extends StatefulWidget {
+  final String icon;
+  final Future<void> Function() onTap;
+  final Color? hoverColor;
+  final Color? hoverFg;
+  const _HoverWinBtn({required this.icon, required this.onTap, this.hoverColor, this.hoverFg});
+  @override
+  State<_HoverWinBtn> createState() => _HoverWinBtnState();
+}
+
+class _HoverWinBtnState extends State<_HoverWinBtn> {
+  bool h = false;
+  @override
+  Widget build(BuildContext context) {
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => h = true),
+      onExit: (_) => setState(() => h = false),
+      child: GestureDetector(
+        onTap: () => widget.onTap(),
+        child: Container(
+          width: 40, height: 44,
+          color: h ? (widget.hoverColor ?? AppColors.panel2) : Colors.transparent,
+          alignment: Alignment.center,
+          child: LineIcon(widget.icon, size: 15,
+              color: h && widget.hoverFg != null ? widget.hoverFg : AppColors.dim),
+        ),
+      ),
+    );
+  }
+}
+
+/// 统一输入框装饰（2026-12-03 UI 优化：圆角 10 / 边框 1.5 / 焦点 accent / 垂直加高）
+/// 各页面 TextField 均应引用此规格，避免散装样式漂移
+InputDecoration appInputDeco({String? hint, TextStyle? hintStyle}) {
+  return InputDecoration(
+    hintText: hint,
+    hintStyle: hintStyle ?? TextStyle(fontSize: 12.5, color: AppColors.faint),
+    isDense: true,
+    filled: true,
+    fillColor: AppColors.panel2,
+    contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+    enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide(color: AppColors.line2, width: 1.5)),
+    focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide(color: AppColors.accent, width: 1.5)),
+    disabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide(color: AppColors.line, width: 1)),
+  );
+}
+
 /// 对话框输入框（fr input 风格）
 class DlgInput extends StatelessWidget {
   final TextEditingController controller;
@@ -421,14 +534,8 @@ class DlgInput extends StatelessWidget {
       obscureText: obscure,
       onChanged: onChanged,
       style: TextStyle(fontSize: 13.5, color: AppColors.fg, fontFamily: obscure ? null : monoFamily),
-      decoration: InputDecoration(
-        hintText: hint,
-        hintStyle: TextStyle(fontSize: 12, color: AppColors.faint),
-        isDense: true,
-        contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-        enabledBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide(color: AppColors.line2, width: 1.5)),
-        focusedBorder: OutlineInputBorder(borderRadius: BorderRadius.circular(10), borderSide: BorderSide(color: AppColors.accent, width: 1.5)),
-      ),
+      // 统一输入框装饰（2026-12-03）
+      decoration: appInputDeco(hint: hint),
     );
   }
 }

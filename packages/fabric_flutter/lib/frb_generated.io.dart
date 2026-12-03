@@ -16,6 +16,8 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated_io.dart';
 
+import 'rc.dart';
+
 abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   RustLibApiImplPlatform({
     required super.handler,
@@ -44,6 +46,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   RustStreamSink<NodeEventDto> dco_decode_StreamSink_node_event_dto_Sse(
+    dynamic raw,
+  );
+
+  @protected
+  RustStreamSink<RcEventDto> dco_decode_StreamSink_rc_event_dto_Sse(
     dynamic raw,
   );
 
@@ -165,6 +172,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PeerUsageDto dco_decode_peer_usage_dto(dynamic raw);
 
   @protected
+  RcEventDto dco_decode_rc_event_dto(dynamic raw);
+
+  @protected
   (String, GroupViewDto?)
   dco_decode_record_string_opt_box_autoadd_group_view_dto(dynamic raw);
 
@@ -236,6 +246,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   RustStreamSink<NodeEventDto> sse_decode_StreamSink_node_event_dto_Sse(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  RustStreamSink<RcEventDto> sse_decode_StreamSink_rc_event_dto_Sse(
     SseDeserializer deserializer,
   );
 
@@ -373,6 +388,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   PeerUsageDto sse_decode_peer_usage_dto(SseDeserializer deserializer);
 
   @protected
+  RcEventDto sse_decode_rc_event_dto(SseDeserializer deserializer);
+
+  @protected
   (String, GroupViewDto?)
   sse_decode_record_string_opt_box_autoadd_group_view_dto(
     SseDeserializer deserializer,
@@ -456,6 +474,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_StreamSink_node_event_dto_Sse(
     RustStreamSink<NodeEventDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_StreamSink_rc_event_dto_Sse(
+    RustStreamSink<RcEventDto> self,
     SseSerializer serializer,
   );
 
@@ -617,6 +641,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_peer_usage_dto(PeerUsageDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_rc_event_dto(RcEventDto self, SseSerializer serializer);
 
   @protected
   void sse_encode_record_string_opt_box_autoadd_group_view_dto(

@@ -187,10 +187,10 @@ class DevicePage extends StatelessWidget {
       decoration: BoxDecoration(color: AppColors.panel, borderRadius: BorderRadius.circular(14), boxShadow: shadow),
       child: Column(children: [
         if (_shareRows.isEmpty)
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 30),
-            child: Text('尚无开放权限 —— 点击右上角"添加权限"（Gate 默认拒绝未登记请求）',
-                style: TextStyle(fontSize: 12, color: AppColors.faint)),
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 18),
+            child: EmptyHint('尚无开放权限',
+                sub: '点击右上角「添加权限」开放本机协议能力\n（Gate 默认拒绝未登记请求）'),
           ),
         for (final s in _shareRows) ...[
           _lvl1(
@@ -215,7 +215,7 @@ class DevicePage extends StatelessWidget {
                 context,
                 icon: 'monitor',
                 iconKind: 'grey',
-                title: c.peer,
+                title: state.aliasOf(c.pid, c.peer),
                 desc: '使用 ${c.uttl} · 被用 ${c.used} 次',
                 pct: c.pct,
                 ops: [
@@ -237,16 +237,19 @@ class DevicePage extends StatelessWidget {
       child: Column(children: [
         if (_grantRows.isEmpty)
           Padding(
-            padding: const EdgeInsets.symmetric(vertical: 30),
-            child: Text(state.demoMode ? '—' : '尚无 out 方向连接 —— 在首页凭对端设备代码连接后展示',
-                style: TextStyle(fontSize: 12, color: AppColors.faint)),
+            padding: const EdgeInsets.symmetric(vertical: 18),
+            child: state.demoMode
+                ? const EmptyHint('—')
+                : const EmptyHint('尚无连接的设备',
+                    sub: '在首页凭对端设备代码连接后\n此处展示其开放的权限树'),
           ),
         for (final (g, desc) in _grantRows) ...[
           _lvl1(
             context,
             icon: 'monitor',
             iconKind: 'grey',
-            title: g.peer,
+            // 别名显示规则：广播别名/本机备注优先，无则设备代码（2026-12-03）
+            title: state.aliasOf(g.pid, g.peer),
             desc: desc,
             count: g.children.fold(0, (a, c) => a + c.used),
             countLabel: '我的次数',
@@ -296,46 +299,59 @@ class DevicePage extends StatelessWidget {
     List<Widget> ops = const [],
     (String, String)? badge,
   }) {
-    return Container(
-      margin: const EdgeInsets.symmetric(vertical: 6),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      decoration: BoxDecoration(color: AppColors.panel2, borderRadius: BorderRadius.circular(10)),
-      child: Row(children: [
-        MouseRegion(
-          cursor: SystemMouseCursors.click,
-          child: GestureDetector(
-            onTap: onToggle,
-            child: AnimatedRotation(
-              turns: open ? .25 : 0,
-              duration: const Duration(milliseconds: 120),
-              child: LineIcon('chev', size: 15, color: AppColors.faint),
+    return GestureDetector(
+      // 整行点击展开/收起（2026-12-03 UI 优化：原仅 chev 图标可点，操作区窄难点准）
+      onTap: onToggle,
+      child: MouseRegion(
+        cursor: onToggle == null ? MouseCursor.defer : SystemMouseCursors.click,
+        child: Container(
+          margin: const EdgeInsets.symmetric(vertical: 6),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          decoration: BoxDecoration(color: AppColors.panel2, borderRadius: BorderRadius.circular(10)),
+          child: Row(children: [
+            MouseRegion(
+              cursor: SystemMouseCursors.click,
+              child: GestureDetector(
+                onTap: onToggle,
+                child: AnimatedRotation(
+                  turns: open ? .25 : 0,
+                  duration: const Duration(milliseconds: 120),
+                  child: LineIcon('chev', size: 15, color: AppColors.faint),
+                ),
+              ),
             ),
-          ),
-        ),
-        const SizedBox(width: 10),
-        _iconBox(icon, iconKind, 36),
-        const SizedBox(width: 12),
-        Expanded(
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            const SizedBox(width: 10),
+            _iconBox(icon, iconKind, 36),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Row(children: [
+                  Flexible(child: Text(title, style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700), maxLines: 1, overflow: TextOverflow.ellipsis)),
+                  if (badge != null) ...[const SizedBox(width: 8), Badge(badge.$1, kind: badge.$2)],
+                ]),
+                const SizedBox(height: 3),
+                Text(desc, style: TextStyle(fontSize: 11, color: AppColors.dim), maxLines: 1, overflow: TextOverflow.ellipsis),
+              ]),
+            ),
+            const SizedBox(width: 10),
+            SizedBox(
+              width: 62,
+              child: Column(children: [
+                Text('$count', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
+                Text(countLabel, style: TextStyle(fontSize: 9, color: AppColors.faint)),
+              ]),
+            ),
+            // 按钮与计数块间距加大 + 按钮之间 8px 间隔（2026-12-03 布局优化）
+            const SizedBox(width: 12),
             Row(children: [
-              Flexible(child: Text(title, style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700), maxLines: 1, overflow: TextOverflow.ellipsis)),
-              if (badge != null) ...[const SizedBox(width: 8), Badge(badge.$1, kind: badge.$2)],
+              for (var i = 0; i < ops.length; i++) ...[
+                if (i > 0) const SizedBox(width: 8),
+                ops[i],
+              ],
             ]),
-            const SizedBox(height: 3),
-            Text(desc, style: TextStyle(fontSize: 11, color: AppColors.dim), maxLines: 1, overflow: TextOverflow.ellipsis),
           ]),
         ),
-        const SizedBox(width: 10),
-        SizedBox(
-          width: 62,
-          child: Column(children: [
-            Text('$count', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700)),
-            Text(countLabel, style: TextStyle(fontSize: 9, color: AppColors.faint)),
-          ]),
-        ),
-        const SizedBox(width: 8),
-        Row(children: ops),
-      ]),
+      ),
     );
   }
 

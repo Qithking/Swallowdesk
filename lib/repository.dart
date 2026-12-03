@@ -31,6 +31,8 @@ class PeerSnapshot {
   final String? grant;
   /// 对端协议能力集（AUTH 握手双向交换登记，PF v1.7；旧版本对端为空）
   final List<String> capabilities;
+  /// 对端设备别名（2026-12-03 identify agent_version 交换；null = 未广播/旧版本对端）
+  final String? alias;
   const PeerSnapshot({
     required this.shortId,
     required this.peerId,
@@ -38,6 +40,7 @@ class PeerSnapshot {
     required this.viaRelay,
     this.grant,
     this.capabilities = const [],
+    this.alias,
   });
 }
 
@@ -46,7 +49,7 @@ class TokenView {
   final String id;
   final String name;
 
-  /// 固定口令（批次③恒 false：用户自设固定口令属演示断层二，首页仅临时口令）
+  /// 固定口令（2026-12-03 起可由用户自设：tokenFixedSet 覆盖写；临时口令恒 false）
   final bool fixed;
 
   /// 0 = 永久；否则 Unix 秒
@@ -338,10 +341,24 @@ class CastFrameView {
   const CastFrameView({required this.from, required this.seq, required this.data});
 }
 
+/// 远控事件视图（批次③：kind = controlledStart/controlledStop/injectError）
+class RcEventView {
+  /// 事件种类（扁平化，UI switch 分派）
+  final String kind;
+
+  /// 控制方设备代码（injectError 无对端 → ''）
+  final String peer;
+
+  /// 中文短语（controlledStop 结束原因 / injectError 引导文案）
+  final String reason;
+
+  const RcEventView({required this.kind, this.peer = '', this.reason = ''});
+}
+
 /// 仓库抽象：Swallowdesk 全部真实数据经此层取用，页面不直接触碰绑定包
 abstract class AppRepository {
-  /// 拉起数据源，返回本机身份
-  Future<Identity> init();
+  /// 拉起数据源，返回本机身份；alias = 本机设备别名（identify 广播，构造期固定重启生效）
+  Future<Identity> init({String? alias});
 
   /// 实时对端快照（事件只触发重拉此面，不携带状态——触发器原则）
   Future<List<PeerSnapshot>> peers();
@@ -358,6 +375,10 @@ abstract class AppRepository {
 
   /// 撤销口令（撤销不存在 id 返回 false）
   Future<bool> tokenRevoke(String id);
+
+  /// 设置/轮换设备固定口令（2026-12-03 首页「固定口令」）：用户自设明文覆盖既有
+  /// 设备固定口令（临时口令/组口令不受影响），永久有效；明文不落盘不回显
+  Future<TokenView> tokenFixedSet(String name, String plaintext);
 
   /// 凭设备代码 + 对端口令发起 AUTH 连接（v1 发现驱动）：对端由基座 mDNS 自动
   /// 发现（设备代码 id 为唯一对接凭证，无需地址）；AUTH-001 = 口令被拒，
@@ -459,6 +480,23 @@ abstract class AppRepository {
   /// 观看帧流（JPEG 帧序列，渲染窗消化；高层以"最新帧优先"节流渲染）
   Stream<CastFrameView> castFrames();
 
+  // ---- 远控域（批次③：远程控制输入，PF v1.8 §8.7.5）----
+
+  /// 控制端：与被控端建立控制会话（已存在则幂等复用；Gate deny → RC-001）
+  Future<void> rcConnect(String shortId);
+
+  /// 控制端：发送一条输入事件（payload 为协议 JSON 文本：mm/md/mu/mw/kd/ku）
+  Future<void> rcSendEvent(String shortId, String payload);
+
+  /// 控制端：停止对某对端的控制（发 CLOSE → 对端 ControlledStop）
+  Future<void> rcStopControl(String shortId);
+
+  /// 被控端：一键断开全部控制会话（发 CLOSE + 强拆 → 各控制方连接退出）
+  Future<void> rcDisconnect();
+
+  /// 远控事件流（被控端：接入/结束/注入失败引导；控制端 v1 无事件）
+  Stream<RcEventView> rcEvents();
+
   /// 数据源探测：优先基座（绑定包动态库就绪），失败回退演示数据
   static Future<AppRepository> detect() async {
     final repo = FabricRepository();
@@ -477,7 +515,7 @@ abstract class AppRepository {
 /// 演示数据源：包装 data.dart 常量（行为与原型一致）
 class DemoRepository implements AppRepository {
   @override
-  Future<Identity> init() async =>
+  Future<Identity> init({String? alias}) async =>
       const Identity(shortId: demo.Me.shortId, peerId: demo.Me.peerId);
 
   // 演示源无实时对端快照（在线态由页面沿用 chatPeerMeta 常量口径）
@@ -500,6 +538,10 @@ class DemoRepository implements AppRepository {
   @override
   Future<bool> tokenRevoke(String id) async =>
       throw UnsupportedError('演示数据源无口令撤销能力');
+
+  @override
+  Future<TokenView> tokenFixedSet(String name, String plaintext) async =>
+      throw UnsupportedError('演示数据源无固定口令设置能力');
 
   @override
   Future<String> connect(String shortId, String token, int timeoutSecs) async =>
@@ -610,6 +652,25 @@ class DemoRepository implements AppRepository {
 
   @override
   Stream<CastFrameView> castFrames() => const Stream.empty();
+
+  // 演示源无远控能力（观看窗 demoMode 不触达，触达即编码错误）
+  @override
+  Future<void> rcConnect(String shortId) async =>
+      throw UnsupportedError('演示数据源无远控能力');
+
+  @override
+  Future<void> rcSendEvent(String shortId, String payload) async =>
+      throw UnsupportedError('演示数据源无远控能力');
+
+  @override
+  Future<void> rcStopControl(String shortId) async =>
+      throw UnsupportedError('演示数据源无远控能力');
+
+  @override
+  Future<void> rcDisconnect() async => throw UnsupportedError('演示数据源无远控能力');
+
+  @override
+  Stream<RcEventView> rcEvents() => const Stream.empty();
 }
 
 /// 基座数据源：经 fabric_flutter 绑定包，进程内自起节点（ADR Option A）
@@ -644,10 +705,11 @@ class FabricRepository implements AppRepository {
   }
 
   @override
-  Future<Identity> init() async {
+  Future<Identity> init({String? alias}) async {
     await ensureLibrary();
     // dataDir=null → 缺省 ~/.fabric；与 CLI 对拍同一路径（AC-1）
-    final info = await fab.init(dataDir: null);
+    // alias → NodeConfig.alias（identify agent_version 广播；构造期固定重启生效）
+    final info = await fab.init(dataDir: null, alias: alias);
     return Identity(shortId: info.shortId, peerId: info.peerId);
   }
 
@@ -663,6 +725,7 @@ class FabricRepository implements AppRepository {
           viaRelay: p.viaRelay,
           grant: p.grant,
           capabilities: List<String>.from(p.capabilities),
+          alias: p.alias,
         ),
     ];
   }
@@ -699,6 +762,18 @@ class FabricRepository implements AppRepository {
 
   @override
   Future<bool> tokenRevoke(String id) => fab.tokenRevoke(id: id);
+
+  @override
+  Future<TokenView> tokenFixedSet(String name, String plaintext) async {
+    final t = await fab.tokenFixedSet(name: name, plaintext: plaintext);
+    return TokenView(
+      id: t.id,
+      name: t.name,
+      fixed: t.fixed,
+      expiresAt: t.expiresAt,
+      createdAt: t.createdAt,
+    );
+  }
 
   @override
   Future<String> connect(String shortId, String token, int timeoutSecs) =>
@@ -948,6 +1023,32 @@ class FabricRepository implements AppRepository {
           CastEventView(kind: 'watchEnded', peer: e.peer, reason: e.reason),
         fab.CastEventDto_ProviderError() =>
           CastEventView(kind: 'providerError', reason: e.message),
+      };
+
+  // ---- 远控域（批次③）----
+
+  @override
+  Future<void> rcConnect(String shortId) => fab.rcControl(shortId: shortId);
+
+  @override
+  Future<void> rcSendEvent(String shortId, String payload) =>
+      fab.rcSendEvent(shortId: shortId, payload: payload);
+
+  @override
+  Future<void> rcStopControl(String shortId) => fab.rcStopControl(shortId: shortId);
+
+  @override
+  Future<void> rcDisconnect() => fab.rcDisconnect();
+
+  @override
+  Stream<RcEventView> rcEvents() => fab.subscribeRcEvents().map(_rcEventView);
+
+  /// 绑定层 sealed 事件 → 扁平视图（injectError.message 归入 reason）
+  RcEventView _rcEventView(fab.RcEventDto e) => switch (e) {
+        fab.RcEventDto_ControlledStart() => RcEventView(kind: 'controlledStart', peer: e.peer),
+        fab.RcEventDto_ControlledStop() =>
+          RcEventView(kind: 'controlledStop', peer: e.peer, reason: e.reason),
+        fab.RcEventDto_InjectError() => RcEventView(kind: 'injectError', reason: e.message),
       };
 
   TokenIssued _issued(fab.TokenCreated r) => TokenIssued(

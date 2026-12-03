@@ -32,7 +32,8 @@ class GroupsPage extends StatelessWidget {
         const SizedBox(height: 14),
         PageTabs(tabs: const ['我的分组', '连接分组'], current: state.gtab,
             onChanged: (i) { state.gtab = i; state.commit(); }),
-        const SizedBox(height: 4),
+        // tab 与分组列表间距对齐设备/统计页节奏（16，2026-12-03 UI 统一）
+        const SizedBox(height: 16),
         for (final g in groups.where((g) => g.isOwner == mine)) ...[
           _gcard(context, g, mine: mine),
           const SizedBox(height: 14),
@@ -155,7 +156,8 @@ class GroupsPage extends StatelessWidget {
         const SizedBox(height: 14),
         PageTabs(tabs: const ['我的分组', '连接分组'], current: state.gtab,
             onChanged: (i) { state.gtab = i; state.commit(); }),
-        const SizedBox(height: 4),
+        // 同上：tab 与列表间距统一（2026-12-03）
+        const SizedBox(height: 16),
         if (mine) ...[
           // 我的分组：未创建 → 空态；已创建 → G 面权威视图
           if (my == null)

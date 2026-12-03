@@ -21,6 +21,7 @@ fn pv(short: &str, pid: &str) -> PeerView {
         grant: None,
         usage: Some(PeerUsageSummary::default()),
         capabilities: vec![],
+        alias: None,
     }
 }
 
@@ -124,7 +125,7 @@ async fn usage_views_api_smoke_without_usage_facts() {
     let dir = std::env::temp_dir().join(format!("fabric-ac5-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     // 并行下节点已被其它测试占有时复用（重复 init 报错即走复用分支）
-    let _ = init_with_ports(Some(dir.to_string_lossy().into_owned()), 0, 0).await;
+    let _ = init_with_ports(Some(dir.to_string_lossy().into_owned()), 0, 0, None).await;
 
     let out = usage_out_stats().await.expect("源端视图可查");
     let use_ = usage_use_stats().await.expect("消费端视图可查");

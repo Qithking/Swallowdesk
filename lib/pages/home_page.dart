@@ -80,15 +80,28 @@ class _HomePageState extends State<HomePage> {
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         _paneHead('monitor', '本机设备代码'),
         const SizedBox(height: 14),
-        // 设备代码：每段中 3、4 段用主蓝强调（与原型 .seg 一致）
-        Text.rich(TextSpan(children: [
-          for (var i = 0; i < 4; i++)
-            TextSpan(
-              text: i < 3 ? '${sid.substring(i * 5, i * 5 + 4)}-' : sid.substring(15),
-              style: mono(27, w: FontWeight.w700, color: i == 1 || i == 2 ? AppColors.accent : AppColors.fg)
-                  .copyWith(letterSpacing: 2.5, height: 1.15),
-            ),
-        ])),
+        // 设备代码：每段中 3、4 段用主蓝强调（与原型 .seg 一致）+ 复制按钮（2026-12-03）
+        Row(crossAxisAlignment: CrossAxisAlignment.center, children: [
+          Expanded(child: Text.rich(TextSpan(children: [
+            for (var i = 0; i < 4; i++)
+              TextSpan(
+                text: i < 3 ? '${sid.substring(i * 5, i * 5 + 4)}-' : sid.substring(15),
+                style: mono(27, w: FontWeight.w700, color: i == 1 || i == 2 ? AppColors.accent : AppColors.fg)
+                    .copyWith(letterSpacing: 2.5, height: 1.15),
+              ),
+          ]))),
+          const SizedBox(width: 8),
+          _IconAct(icon: 'copy', label: '复制', onTap: () => copyText(context, state.shortId, '设备代码已复制')),
+        ]),
+        const SizedBox(height: 6),
+        // 别名行（2026-12-03 别名能力）：设备代码后补充（别名）+ 设置入口；
+        // 别名随连接广播给其他设备（identify 广播，重启生效；显示时别名优先）
+        Row(children: [
+          Flexible(child: Text('（${state.localAlias[state.shortId] ?? '未设置别名'}）',
+              style: TextStyle(fontSize: 12, color: AppColors.faint), maxLines: 1, overflow: TextOverflow.ellipsis)),
+          const SizedBox(width: 8),
+          _IconAct(icon: 'plus', label: '设置别名', onTap: () => _editAlias(context)),
+        ]),
         const SizedBox(height: 12),
         // 口令行：Wrap 允许窄窗折行（原型 .hpwd flex-wrap）
         Wrap(spacing: 8, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
@@ -103,7 +116,8 @@ class _HomePageState extends State<HomePage> {
               onTap: () => copyText(context, state.demoMode ? tempPwd : (state.tokenPlain ?? ''), '临时口令已复制')),
         ]),
         const SizedBox(height: 12),
-        // 固定口令行（批次③置灰：用户自设固定口令属演示断层二，待基座能力开放）
+        // 固定口令行（2026-12-03 接通基座能力）：用户自设口令覆盖写、永久有效，
+        // 临时口令轮换不受影响；明文不回显，仅显示设置状态
         Container(
           padding: const EdgeInsets.only(top: 12),
           decoration: BoxDecoration(
@@ -112,9 +126,9 @@ class _HomePageState extends State<HomePage> {
           child: Row(children: [
             Text('固定口令', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppColors.dim)),
             const SizedBox(width: 10),
-            const Badge('待基座能力', kind: 'offb'),
+            Badge(state.fixedPwd != null ? '已设置' : '未设置', kind: state.fixedPwd != null ? 'ok' : 'offb'),
             const Spacer(),
-            _IconAct(icon: 'key', label: '设置', onTap: null),
+            _IconAct(icon: 'key', label: '设置', onTap: state.demoMode ? null : () => _editFixedPwd(context)),
           ]),
         ),
         const SizedBox(height: 10),
@@ -134,6 +148,70 @@ class _HomePageState extends State<HomePage> {
         Text('口令准入 · 双有效期 · 经 Gate 白名单放行；PeerId ${state.peerId}', style: TextStyle(fontSize: 11, color: AppColors.faint, height: 1.6)),
       ]),
     );
+  }
+
+  /// 设置本机设备别名（2026-12-03）：1~32 字符校验，空串 = 清除；
+  /// 持久化 shared_preferences，广播依赖 identify（重启生效，u10 接通）
+  Future<void> _editAlias(BuildContext context) async {
+    final ctl = TextEditingController(text: state.localAlias[state.shortId] ?? '');
+    final ok = await showAppDialog<bool>(context, builder: (ctx) => Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const DlgHead('设置设备别名',
+            desc: '别名将随连接广播给其他设备，对端优先显示别名（设置后重启生效）。'),
+        DlgField('设备别名', DlgInput(ctl, hint: '1~32 个字符，留空清除')),
+        DlgActs(
+          onCancel: () => Navigator.pop(ctx, false),
+          okLabel: '保存',
+          onOk: () => Navigator.pop(ctx, true),
+        ),
+      ],
+    ));
+    if (ok != true) return;
+    final a = ctl.text.trim();
+    if (a.length > 32) {
+      if (context.mounted) showAppToast(context, '别名过长（最多 32 字符）');
+      return;
+    }
+    await state.setAlias(state.shortId, a);
+    if (context.mounted) {
+      showAppToast(context, a.isEmpty ? '别名已清除' : '别名已保存，重启后广播给其他设备');
+    }
+  }
+
+  /// 设置固定口令（2026-12-03 接通基座能力）：用户自设明文 1~64 字符，
+  /// 覆盖既有固定口令（临时口令/组口令不受影响）；明文不落盘不回显
+  Future<void> _editFixedPwd(BuildContext context) async {
+    final ctl = TextEditingController();
+    final ok = await showAppDialog<bool>(context, builder: (ctx) => Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const DlgHead('设置固定口令',
+            desc: '覆盖既有固定口令，永久有效且不受临时口令轮换影响（明文仅本次输入可见）。'),
+        DlgField('固定口令', DlgInput(ctl, hint: '1~64 个字符', obscure: true)),
+        DlgActs(
+          onCancel: () => Navigator.pop(ctx, false),
+          okLabel: '保存',
+          onOk: () => Navigator.pop(ctx, true),
+        ),
+      ],
+    ));
+    if (ok != true) return;
+    final a = ctl.text.trim();
+    if (a.isEmpty || a.length > 64) {
+      if (context.mounted) showAppToast(context, '口令须为 1~64 个字符');
+      return;
+    }
+    try {
+      await state.repo.tokenFixedSet('固定口令', a);
+      state.fixedPwd = 'set'; // 仅存"已设置"标记，明文不落内存不回显
+      state.commit();
+      if (context.mounted) showAppToast(context, '固定口令已保存，新连接将使用固定口令验证');
+    } catch (e) {
+      if (context.mounted) showAppToast(context, '固定口令设置失败：$e');
+    }
   }
 
   /// 右栏：连接他机（设备代码 + 口令 → 校验 → AUTH；对端由 mDNS 自动发现，无需地址）

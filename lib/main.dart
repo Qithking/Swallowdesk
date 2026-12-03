@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:window_manager/window_manager.dart';
 
 import 'data.dart';
 import 'icons.dart';
@@ -38,7 +39,7 @@ class AppState extends ChangeNotifier {
   // 设置开关（对应基座：接受传入连接 / 局域网发现默认关）
   bool allowConn = true, autoStart = false, notify = true, discover = false;
   int theme = 0; // 0 亮色 1 深色 2 跟随系统（驱动 MaterialApp themeMode + AppColors 双色板）
-  String? fixedPwd; // 本机固定口令（批次③保留不启用：用户自设固定口令待基座能力）
+  String? fixedPwd; // 本机固定口令（2026-12-03 接通：用户自设，经 tokenFixedSet 覆盖写，明文不回显）
   // 身份面（批次①）：数据源探测后填充；demoMode=true 时页面显示演示标注
   AppRepository repo = DemoRepository();
   bool demoMode = true;
@@ -53,6 +54,13 @@ class AppState extends ChangeNotifier {
   // 批次③：本机临时口令（内存态；明文仅签发响应可见，重启重签）
   String? tokenPlain;
   String? tokenId;
+  // 2026-12-03 别名能力：shortId → 别名备注映射（shared_preferences 持久化；
+  // 本机别名存自身 shortId 键位；对端广播别名 u10 接通后在 aliasOf 内优先返回）
+  Map<String, String> localAlias = {};
+  /// 本机别名（独立持久化键：init 时本机 shortId 未知，重启广播必须独立读取）
+  String? ownAlias;
+  static const _aliasKey = 'swallowdesk.alias';
+  static const _ownAliasKey = 'swallowdesk.alias.own';
   // 批次③：最近连接（shared_preferences 持久化，同设备去重置顶，上限 10 条）
   List<RecentEntry> recents = const [];
   // 批次③：AUTH 连接进行中（事件驱动等待期间防重入）
@@ -114,6 +122,67 @@ class AppState extends ChangeNotifier {
   // ── 最近连接持久化（批次③ AC-2）──
   static const _recentsKey = 'swallowdesk.recents';
   static const _recentsLimit = 10;
+
+  // ── 设备别名（2026-12-03）──
+
+  /// 启动装载别名映射（脏数据按空处理不阻塞）；ownAlias 用于 init 广播
+  Future<void> loadAlias() async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      final raw = sp.getString(_aliasKey);
+      if (raw != null) {
+        final dec = (jsonDecode(raw) as Map).cast<String, Object?>();
+        localAlias = dec.map((k, v) => MapEntry(k, v as String));
+      }
+      // 本机别名独立存键：init 时本机 shortId 未知，重启广播必须独立读取
+      ownAlias = sp.getString(_ownAliasKey);
+    } catch (e) {
+      debugPrint('[alias] 装载失败，按空处理：$e');
+    }
+  }
+
+  /// 设置设备别名（空串 = 清除该设备别名），持久化后刷新 UI
+  Future<void> setAlias(String shortId, String alias) async {
+    final a = alias.trim();
+    if (a.isEmpty) {
+      localAlias.remove(shortId);
+    } else {
+      localAlias[shortId] = a;
+    }
+    commit();
+    // 本机别名 → 同步写独立键（下次重启 init 广播生效；基座构造期固定）
+    if (shortId == this.shortId) ownAlias = a.isNotEmpty ? a : null;
+    try {
+      final sp = await SharedPreferences.getInstance();
+      await sp.setString(_aliasKey, jsonEncode(localAlias));
+      if (shortId == this.shortId) {
+        if (ownAlias != null) {
+          await sp.setString(_ownAliasKey, ownAlias!);
+        } else {
+          await sp.remove(_ownAliasKey);
+        }
+      }
+    } catch (e) {
+      debugPrint('[alias] 持久化失败：$e');
+    }
+  }
+
+  /// 设备显示名（别名能力显示规则）：对端广播别名（identify agent_version 交换，
+  /// peers 快照携带）优先 → 本机备注映射 → 设备代码
+  String aliasOf(String? peerId, String shortId) {
+    // 广播别名优先（peerId 匹配实时快照；空串按未广播处理）
+    if (peerId != null) {
+      for (final p in peers) {
+        if (p.peerId == peerId) {
+          final b = p.alias;
+          if (b != null && b.isNotEmpty) return b;
+          break;
+        }
+      }
+    }
+    final local = localAlias[shortId];
+    return (local != null && local.isNotEmpty) ? local : shortId;
+  }
 
   /// 启动装载（Fabric 模式才调；脏数据解析失败按空处理，不阻塞启动）
   Future<void> loadRecents() async {
@@ -237,7 +306,21 @@ const _navItems = [
   (label: '设置', icon: 'gear'),
 ];
 
-void main() {
+void main() async {
+  // window_manager 的 MethodCallHandler 必须在 binding 就绪后注册（先于 runApp）
+  WidgetsFlutterBinding.ensureInitialized();
+  // 2026-12-03 UI 优化：隐藏 macOS 系统标题栏与红绿灯，改由右区顶部
+  // 自定义标题栏（AppTitleBar）提供窗口控制；必须先于 runApp 就绪
+  await windowManager.ensureInitialized();
+  await windowManager.waitUntilReadyToShow(const WindowOptions(
+    titleBarStyle: TitleBarStyle.hidden,
+    minimumSize: Size(960, 640),
+  ), () async {
+    // 隐藏系统标题栏 + 红绿灯（windowButtonVisibility 仅 macOS 生效）
+    await windowManager.setTitleBarStyle(TitleBarStyle.hidden,
+        windowButtonVisibility: false);
+    await windowManager.show();
+  });
   runApp(const SwallowdeskApp());
 }
 
@@ -263,7 +346,9 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
   Future<void> _initBackend() async {
     try {
       final repo = await AppRepository.detect();
-      final id = await repo.init();
+      // 2026-12-03：别名先于 init 装载（init 传入 NodeConfig.alias 广播给其他设备）
+      await state.loadAlias();
+      final id = await repo.init(alias: state.ownAlias);
       state.repo = repo;
       state.shortId = id.shortId;
       state.peerId = id.peerId;
@@ -302,6 +387,8 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
       _bridgeTransfer(repo);
       // 批次③：实时流域事件桥（观众接入/断开弹窗提示、采集错误引导）
       _bridgeCast(repo);
+      // 批次③：远控事件桥（被控弹窗提示 + 一键断开、结束/注入引导 toast）
+      _bridgeRc(repo);
       // 批次②：事件桥只接基座源（演示源空流会立即 onDone，禁止订阅）
       await _bridgeEvents(repo);
     } catch (e) {
@@ -469,6 +556,66 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
         onError: (Object e) => debugPrint('[cast] 流错误：$e'));
   }
 
+  /// 被控弹窗开启态（防重复弹 + ControlledStop 自动 pop）
+  bool _rcDialogOpen = false;
+
+  /// 远控事件桥（批次③）：被控端接入弹窗提示（可一键断开）+ 结束/注入引导 toast
+  /// （对齐 _bridgeCast 形态；树外回调经 _navKey overlay 插入）。观看窗输入
+  /// 路径不在此桥（rcSendEvent 无事件回抛，控制端 v1 断开靠发送失败感知）。
+  void _bridgeRc(AppRepository repo) {
+    if (state.demoMode) return;
+    repo.rcEvents().listen((e) {
+      final overlay = _navKey.currentState?.overlay;
+      if (overlay == null) return;
+      switch (e.kind) {
+        case 'controlledStart':
+          _showRcControlled(repo, e.peer);
+        case 'controlledStop':
+          if (_rcDialogOpen) _navKey.currentState?.pop();
+          showAppToastVia(overlay, '${formatSid(e.peer)} 已停止控制：${e.reason}');
+        case 'injectError':
+          showAppToastVia(overlay, e.reason);
+      }
+    },
+        onDone: () {
+          debugPrint('[rc] 流断开，5s 后重订阅');
+          Future.delayed(const Duration(seconds: 5), () => _bridgeRc(repo));
+        },
+        onError: (Object e) => debugPrint('[rc] 流错误：$e'));
+  }
+
+  /// 被控端接入弹窗（决议：Gate 放行即准入，弹窗提示 + 可一键断开，无请求-同意
+  /// 信令）：重复接入不重复弹（_rcDialogOpen 守卫）；关闭路径含 barrier 点击
+  void _showRcControlled(AppRepository repo, String peer) {
+    if (_rcDialogOpen) return;
+    final nav = _navKey.currentState;
+    if (nav == null) return;
+    _rcDialogOpen = true;
+    showAppDialog(nav.context, builder: (dctx) {
+      return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            DlgHead('正在被控制',
+                desc: '设备 ${formatSid(peer)} 正在控制这台电脑（鼠标与键盘）。',
+                deny: '该设备已被 Gate 放行；如非预期请立即断开并检查口令。'),
+            const SizedBox(height: 14),
+            Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+              ActButton('知道了', onTap: () => Navigator.pop(dctx)),
+              const SizedBox(width: 10),
+              ActButton('一键断开', onTap: () async {
+                Navigator.pop(dctx);
+                try {
+                  await repo.rcDisconnect();
+                } catch (e) {
+                  debugPrint('[rc] rcDisconnect 失败：$e');
+                }
+              }),
+            ]),
+          ]);
+    }).whenComplete(() => _rcDialogOpen = false);
+  }
+
   /// 文件气泡定位：jobId 精确匹配优先，fallback 同名未完成气泡（发送动作先造泡无 jobId）
   int _findBubble(List<ChatMsg> msgs, TransferEvView e, String dir) {
     for (var i = msgs.length - 1; i >= 0; i--) {
@@ -599,7 +746,14 @@ class _AppShellState extends State<AppShell> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 _buildRail(context, chat),
-                Expanded(child: page),
+                // 右区顶部自定义标题栏（2026-12-03：红绿灯移除后的窗口控制替代）
+                Expanded(child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const AppTitleBar(),
+                    Expanded(child: page),
+                  ],
+                )),
               ],
             ),
           );
@@ -618,12 +772,13 @@ class _AppShellState extends State<AppShell> {
       ),
       padding: const EdgeInsets.all(10),
       child: Column(children: [
-        // 本机信息卡（me）
+        // 本机信息卡（me）：只保留 logo 占位 + 名称（2026-12-03 UI 简化）
         Container(
           margin: const EdgeInsets.only(bottom: 10),
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
           decoration: BoxDecoration(color: AppColors.panel2, borderRadius: BorderRadius.circular(12)),
           child: Row(children: [
+            // 应用 logo 占位（正式 logo 待替换）
             Container(
               width: 34, height: 34,
               decoration: BoxDecoration(
@@ -631,20 +786,11 @@ class _AppShellState extends State<AppShell> {
                 borderRadius: BorderRadius.all(Radius.circular(999)),
               ),
               alignment: Alignment.center,
-              child: const Text('我', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 14)),
+              child: const Text('S', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 16)),
             ),
             const SizedBox(width: 10),
             Expanded(
-              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text(Me.name, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, height: 1.3), maxLines: 1, overflow: TextOverflow.ellipsis),
-                const SizedBox(height: 1),
-                Row(children: [
-                  Container(width: 6, height: 6, decoration: BoxDecoration(color: state.demoMode ? AppColors.dim : AppColors.ok, shape: BoxShape.circle)),
-                  const SizedBox(width: 4),
-                  // Flexible：rail 窄时状态文字省略号，防溢出
-                  Flexible(child: Text(state.demoMode ? '演示数据 · 基座未接入' : 'fabric 节点在线', style: mono(10, color: state.demoMode ? AppColors.dim : AppColors.ok), maxLines: 1, overflow: TextOverflow.ellipsis)),
-                ]),
-              ]),
+              child: Text(Me.name, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, height: 1.3), maxLines: 1, overflow: TextOverflow.ellipsis),
             ),
           ]),
         ),

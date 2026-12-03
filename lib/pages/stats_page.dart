@@ -53,7 +53,8 @@ class StatsPage extends StatelessWidget {
       const SizedBox(height: 16),
       _kpis([('${state.shares.length}', '开通权限数'), ('$peers', '使用中的设备'),
         ('$times', '累计被用次数'), (_fmtBytes(bytes), '累计被用流量')]),
-      const SizedBox(height: 4),
+      // KPI 行与下方卡片间距加大（原 4 太贴，2026-12-03 UI 统一）
+      const SizedBox(height: 14),
       _card('chart', '各权限使用次数占比（我开通出去的）', [
         out.isEmpty
             ? _emptyHint()
@@ -106,7 +107,7 @@ class StatsPage extends StatelessWidget {
       const SizedBox(height: 16),
       _kpis([('${use.length}', '使用的设备'), ('$times', '累计使用次数'),
         (_fmtDur(secs), '累计时长'), (_fmtBytes(bytes), '累计流量')]),
-      const SizedBox(height: 4),
+      const SizedBox(height: 14),
       if (use.isEmpty) PanelCard(padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16), child: _emptyHint()),
       for (final g in use) ...[
         PanelCard(
@@ -188,7 +189,7 @@ class StatsPage extends StatelessWidget {
       const SizedBox(height: 16),
       _kpis([('${kpiOut.opened}', '开通权限数'), ('${kpiOut.activePeers}', '使用中的设备'),
         ('${kpiOut.times}', '累计被用次数'), (kpiOut.bytes, '累计被用流量')]),
-      const SizedBox(height: 4),
+      const SizedBox(height: 14),
       _card('chart', '各权限使用次数占比（我开通出去的）', [
         AppTable(
           headers: const ['权限', '使用设备数', '总次数', '指标', '占比'],
@@ -232,7 +233,7 @@ class StatsPage extends StatelessWidget {
       const SizedBox(height: 16),
       _kpis([('${kpiUse.peers}', '使用的设备'), ('${kpiUse.times}', '累计使用次数'),
         (kpiUse.files, '传输文件'), (kpiUse.bytes, '传输流量')]),
-      const SizedBox(height: 4),
+      const SizedBox(height: 14),
       for (final g in useStats) ...[
         PanelCard(
           padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),

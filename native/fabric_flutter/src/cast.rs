@@ -5,7 +5,8 @@
 //!   被动等观众拨入（对端发 op="provide" 信封）；ViewerJoined/Left 经事件流上抛（决议 4 弹窗）
 //! - 观看方：cast_watch 拨号对端（params=channel=对端 short_id）发 op="provide" 信封，
 //!   自管读循环剥 12B 帧头后经帧流推 Dart（Image.memory 渲染）；
-//!   cast_stop_watch 发 CLOSE → 对端会话退出 → ViewerLeft 双端停止（AC-4）
+//!   cast_stop_watch 发 CLOSE → 对端会话退出 → ViewerLeft 双端停止（AC-4）；
+//!
 //! 档位（决议 1）：0=480p@10fps / 1=720p@15fps（默认）/ 2=1080p@15fps，JPEG q70。
 
 use std::collections::HashMap;
@@ -256,16 +257,14 @@ pub async fn cast_watch(short_id: String) -> anyhow::Result<()> {
                         reason = "对端停止共享".to_string();
                         break;
                     }
-                    FrameKind::Data => {
+                    FrameKind::Data if frame.payload.len() >= CAST_HEADER_LEN => {
                         // 12B 头（stream+seq+ts_ms）后即 JPEG payload；头解析失败整帧丢弃
-                        if frame.payload.len() >= CAST_HEADER_LEN {
-                            if let Some((_, seq, _)) = parse_frame_header(&frame.payload) {
-                                frame_bus().publish(CastFrameDto {
-                                    from: peer.clone(),
-                                    seq,
-                                    data: frame.payload[CAST_HEADER_LEN..].to_vec(),
-                                });
-                            }
+                        if let Some((_, seq, _)) = parse_frame_header(&frame.payload) {
+                            frame_bus().publish(CastFrameDto {
+                                from: peer.clone(),
+                                seq,
+                                data: frame.payload[CAST_HEADER_LEN..].to_vec(),
+                            });
                         }
                     }
                     _ => {}

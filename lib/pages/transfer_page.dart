@@ -84,7 +84,7 @@ class _TransferPageState extends State<TransferPage> {
           child: Container(
             decoration: BoxDecoration(
               color: AppColors.panel,
-              border: Border(left: BorderSide(color: AppColors.line)),
+              // 分隔线由左栏 border right 统一提供，右区不再叠加（避免双线，2026-12-03）
             ),
             alignment: Alignment.center,
             child: Column(mainAxisSize: MainAxisSize.min, children: [
@@ -107,7 +107,7 @@ class _TransferPageState extends State<TransferPage> {
         child: Container(
           decoration: BoxDecoration(
             color: AppColors.panel,
-            border: Border(left: BorderSide(color: AppColors.line)),
+            // 单分隔线口径：左栏 right border 为唯一分隔（2026-12-03）
           ),
           child: Column(children: [
             _buildHeader(context, meta),
@@ -129,20 +129,26 @@ class _TransferPageState extends State<TransferPage> {
       ),
       child: Column(children: [
         Padding(
-          padding: const EdgeInsets.all(10),
+          padding: const EdgeInsets.fromLTRB(10, 12, 10, 8),
           child: Container(
+            // 搜索框加高 + 边框描边（2026-12-03 UI 优化：原高度太小且无边框视觉单薄）
             padding: const EdgeInsets.symmetric(horizontal: 10),
-            decoration: BoxDecoration(color: AppColors.panel2, borderRadius: BorderRadius.circular(8)),
+            decoration: BoxDecoration(
+              color: AppColors.panel2,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: AppColors.line2, width: 1.5),
+            ),
             child: Row(children: [
               LineIcon('search', size: 13, color: AppColors.faint),
               const SizedBox(width: 6),
               Expanded(
                 child: TextField(
-                  style: const TextStyle(fontSize: 12),
+                  style: const TextStyle(fontSize: 12.5),
                   decoration: const InputDecoration(
                     hintText: '搜索会话',
                     border: InputBorder.none,
                     isDense: true,
+                    contentPadding: EdgeInsets.symmetric(vertical: 11),
                   ),
                   onChanged: (_) => setState(() {}),
                 ),

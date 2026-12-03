@@ -16,12 +16,10 @@ part 'api.freezed.dart';
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`, `new`, `publish`, `subscribe`
 
 /// 初始化基座节点（进程内自起，桌面端标准形态 R3）：data_dir 缺省 `~/.fabric`。
-///
-/// 凭据/授权/IPC 套接字全部跟随 data_dir，保证多实例（双实例联调）互不干扰；
-/// 端口用基座缺省 4001 双栈。async：FabricNode::new 内部 tokio::spawn 需要
-/// runtime 上下文，FRB async 函数运行在其托管 runtime 上（R2 验证点）。
-Future<InitInfo> init({String? dataDir}) =>
-    RustLib.instance.api.crateApiInit(dataDir: dataDir);
+/// alias = 本机设备别名（2026-12-03：identify agent_version 广播给其他设备；
+/// 构造期固定，修改后重启生效；空白串按未设置处理）。
+Future<InitInfo> init({String? dataDir, String? alias}) =>
+    RustLib.instance.api.crateApiInit(dataDir: dataDir, alias: alias);
 
 /// 事件流（批次②步骤1，AC-6）：订阅全局事件总线，经 FRB 流推给 Dart。
 /// 每次调用独立订阅；lag 时跳过错失消息（Dart 侧订阅后立即拉全量快照兜底，
@@ -58,6 +56,16 @@ Future<List<TokenDto>> tokenList() => RustLib.instance.api.crateApiTokenList();
 /// 撤销口令（撤销不存在 id 返回 false）
 Future<bool> tokenRevoke({required String id}) =>
     RustLib.instance.api.crateApiTokenRevoke(id: id);
+
+/// 设置/轮换设备固定口令（2026-12-03 首页「固定口令」基座能力）：用户自设明文，
+/// 覆盖既有设备固定口令（临时口令/组口令不受影响），永久有效；明文不落盘不回显。
+Future<TokenDto> tokenFixedSet({
+  required String name,
+  required String plaintext,
+}) => RustLib.instance.api.crateApiTokenFixedSet(
+  name: name,
+  plaintext: plaintext,
+);
 
 /// 凭设备代码 + 对端口令发起 AUTH 连接（批次③步骤2 / spec AC-2；v1 发现驱动口径）。
 ///
@@ -541,6 +549,9 @@ class PeerDto {
   /// 对端协议能力集（AUTH 握手双向交换登记，PF v1.7；旧版本对端为空集）
   final List<String> capabilities;
 
+  /// 对端设备别名（2026-12-03 identify agent_version 交换登记；None = 未广播/旧版本对端）
+  final String? alias;
+
   const PeerDto({
     required this.shortId,
     required this.peerId,
@@ -549,6 +560,7 @@ class PeerDto {
     required this.sessions,
     this.grant,
     required this.capabilities,
+    this.alias,
   });
 
   @override
@@ -559,7 +571,8 @@ class PeerDto {
       viaRelay.hashCode ^
       sessions.hashCode ^
       grant.hashCode ^
-      capabilities.hashCode;
+      capabilities.hashCode ^
+      alias.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -572,7 +585,8 @@ class PeerDto {
           viaRelay == other.viaRelay &&
           sessions == other.sessions &&
           grant == other.grant &&
-          capabilities == other.capabilities;
+          capabilities == other.capabilities &&
+          alias == other.alias;
 }
 
 /// 单对端双向用量汇总（usage_peer_summary）
