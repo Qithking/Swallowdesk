@@ -46,3 +46,6 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# Rust 构建产物（绑定包 cdylib workspace，迁移 2026-12-03）
+/target/

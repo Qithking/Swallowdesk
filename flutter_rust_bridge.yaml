@@ -1,0 +1,7 @@
+# flutter_rust_bridge codegen 配置（在 Swallowdesk 仓库根运行 `flutter_rust_bridge_codegen generate`；
+# 迁移 2026-12-03：绑定包物理位置归位上层项目，SwallowP2p 保持纯基座）
+rust_input: crate::api,crate::chat,crate::files,crate::cast
+rust_root: native/fabric_flutter/
+dart_output: packages/fabric_flutter/lib
+# 冒烟测试等手写文件不受 codegen 重新格式化
+full_dep: false

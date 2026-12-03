@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = [
+    "native/fabric_flutter",
+]
+
+# 上层项目 workspace：绑定包 cdylib 构建宿主（迁移 2026-12-03，SwallowP2p 保持纯基座）
+[profile.release]
+strip = true
+lto = "thin"

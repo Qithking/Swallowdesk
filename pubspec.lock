@@ -100,7 +100,7 @@ packages:
   fabric_flutter:
     dependency: "direct main"
     description:
-      path: "../SwallowP2p/packages/fabric_flutter"
+      path: "packages/fabric_flutter"
       relative: true
     source: path
     version: "0.1.0"

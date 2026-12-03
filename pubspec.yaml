@@ -32,9 +32,9 @@ dependencies:
     sdk: flutter
   material_ui: ^1.1.0
 
-  # 基座绑定包（FRB 生成 + 手写注解层；path 依赖同仓 SwallowP2p）
+  # 基座绑定包（FRB 生成 + 手写注解层；迁移 2026-12-03：同仓 packages/ 内 path 依赖）
   fabric_flutter:
-    path: ../SwallowP2p/packages/fabric_flutter
+    path: packages/fabric_flutter
   # repository.dart 直接 import frb 的 ExternalLibrary 加载面（import 即显式依赖）
   flutter_rust_bridge: 2.13.0
 
