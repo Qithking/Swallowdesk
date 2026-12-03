@@ -81,7 +81,11 @@ class StatsPage extends StatelessWidget {
             flexes: const [2, 1, 2, 2],
             rows: [
               for (final u in s.users) [
-                Text(formatSid(u.shortId), style: const TextStyle(fontSize: 12)),
+                // 设备列：别名(设备代码) + 复制图标（2026-12-03 二轮）
+                Row(mainAxisSize: MainAxisSize.min, children: [
+                  Flexible(child: Text(state.devLabelOf(null, u.shortId), style: const TextStyle(fontSize: 12), maxLines: 1, overflow: TextOverflow.ellipsis)),
+                  CopySidBtn(u.shortId),
+                ]),
                 Text('${u.count}', style: const TextStyle(fontSize: 12)),
                 Text(_fmtLastAt(u.lastAt), style: TextStyle(fontSize: 12, color: AppColors.dim)),
                 Text('${_fmtBytes(u.bytes)} · ${_fmtDur(u.secs)}', style: TextStyle(fontSize: 12, color: AppColors.dim)),
@@ -116,7 +120,9 @@ class StatsPage extends StatelessWidget {
             Row(children: [
               LineIcon('monitor', size: 16, color: AppColors.fg),
               const SizedBox(width: 8),
-              Text(formatSid(g.shortId), style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),
+              // 设备卡头：别名(设备代码) + 复制图标（2026-12-03 二轮）
+              Flexible(child: Text(state.devLabelOf(null, g.shortId), style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700), maxLines: 1, overflow: TextOverflow.ellipsis)),
+              CopySidBtn(g.shortId),
               const SizedBox(width: 8),
               Badge('${g.rows.length} 项权限'),
               const Spacer(),
@@ -181,6 +187,15 @@ class StatsPage extends StatelessWidget {
   }
 
   // ================= 我的统计（出向用量，演示分支） =================
+
+  /// demo 设备名反查 shortId（peers 表 name 匹配；查不到返回 null 仅显示别名）
+  String? _demoSid(String name) {
+    for (final p in peers) {
+      if (p.name == name) return p.shortId;
+    }
+    return null;
+  }
+
   Widget _mineBody() {
     // 各权限被用总次数（占比条数据源）
     final totals = [for (final s in outStats) s.users.fold(0, (a, u) => a + u.$2)];
@@ -214,7 +229,12 @@ class StatsPage extends StatelessWidget {
             flexes: const [2, 1, 2, 2],
             rows: [
               for (final u in s.users) [
-                Text(u.$1, style: const TextStyle(fontSize: 12)),
+                // 设备列：别名(设备代码) + 复制图标（2026-12-03 二轮）
+                Row(mainAxisSize: MainAxisSize.min, children: [
+                  Flexible(child: Text(_demoSid(u.$1) != null ? aliasSidLabel(u.$1, _demoSid(u.$1)!) : u.$1,
+                      style: const TextStyle(fontSize: 12), maxLines: 1, overflow: TextOverflow.ellipsis)),
+                  if (_demoSid(u.$1) != null) CopySidBtn(_demoSid(u.$1)!),
+                ]),
                 Text('${u.$2}', style: const TextStyle(fontSize: 12)),
                 Text(u.$3, style: TextStyle(fontSize: 12, color: AppColors.dim)),
                 Text(s.metric, style: TextStyle(fontSize: 12, color: AppColors.dim)),
@@ -241,7 +261,10 @@ class StatsPage extends StatelessWidget {
             Row(children: [
               LineIcon('monitor', size: 16, color: AppColors.fg),
               const SizedBox(width: 8),
-              Text(g.peer, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),
+              // 设备卡头：别名(设备代码) + 复制图标（2026-12-03 二轮）
+              Flexible(child: Text(_demoSid(g.peer) != null ? aliasSidLabel(g.peer, _demoSid(g.peer)!) : g.peer,
+                  style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700), maxLines: 1, overflow: TextOverflow.ellipsis)),
+              if (_demoSid(g.peer) != null) CopySidBtn(_demoSid(g.peer)!),
               const SizedBox(width: 8),
               Badge('${g.rows.length} 项权限'),
               const Spacer(),

@@ -70,6 +70,8 @@ class GroupsPage extends StatelessWidget {
           const Spacer(),
           Flexible(child: Text('组 id（G 节点 ShortId）${formatSid(g.id)}',
               style: mono(10, color: AppColors.faint), maxLines: 1, overflow: TextOverflow.ellipsis)),
+          // 组 id 即 G 节点设备代码，提供复制入口（demo 沿用同交互）
+          CopySidBtn(g.id),
           const SizedBox(width: 8),
           if (mine)
             ActButton('邀请成员', kind: 'blue', icon: 'plus',
@@ -97,13 +99,19 @@ class GroupsPage extends StatelessWidget {
         child: Text(t, style: TextStyle(fontSize: 11, color: AppColors.faint)),
       );
 
-  /// 成员 chip：在线状态点 + 名称（"我"用 accent 高亮样式）
+  /// 成员 chip：在线状态点 + 别名(设备代码) + 复制图标（2026-12-03 二轮；
+  /// demo 数据 peers 表按 name 反查 shortId，查不到时仅显示别名）
   Widget _chip(String m) {
     final isMe = m == Me.name;
     var online = isMe;
+    String? sid;
     if (!online) {
       for (final p in peers) {
-        if (p.name == m) { online = p.online; break; }
+        if (p.name == m) {
+          online = p.online;
+          sid = p.shortId;
+          break;
+        }
       }
     }
     return Container(
@@ -117,11 +125,12 @@ class GroupsPage extends StatelessWidget {
         Container(width: 6, height: 6,
             decoration: BoxDecoration(shape: BoxShape.circle, color: online ? AppColors.ok : AppColors.offDot)),
         const SizedBox(width: 6),
-        Text(isMe ? '$m（我）' : m, style: TextStyle(
+        Text(isMe ? '$m（我）' : (sid != null ? aliasSidLabel(m, sid) : m), style: TextStyle(
           fontSize: 11,
           fontWeight: isMe ? FontWeight.w600 : FontWeight.w400,
           color: isMe ? AppColors.accent : AppColors.dim,
         )),
+        if (sid != null) CopySidBtn(sid),
       ]),
     );
   }
@@ -230,10 +239,10 @@ class GroupsPage extends StatelessWidget {
 
   /// 真实分组卡：卡头（组 id + 角色徽章 + 成员数 + 动作）/ 设备 chips / 权限 pills
   Widget _realCard(BuildContext context, GroupView g, {required bool mine}) {
-    // owner 短 id 映射（成员表内反查；"来自 xxx"展示用）
+    // owner 短 id 映射（成员表内反查；"来自 xxx"展示用，别名优先）
     String ownerShort(String owner) {
       for (final m in g.members) {
-        if (m.peerId == owner) return formatSid(m.shortId);
+        if (m.peerId == owner) return state.devLabelOf(m.peerId, m.shortId);
       }
       return formatSid(owner);
     }
@@ -254,6 +263,8 @@ class GroupsPage extends StatelessWidget {
           const Spacer(),
           Flexible(child: Text('组 id（G 节点 ShortId）${formatSid(g.id)}',
               style: mono(10, color: AppColors.faint), maxLines: 1, overflow: TextOverflow.ellipsis)),
+          // 组 id 即 G 节点设备代码，提供复制入口（2026-12-03 二轮）
+          CopySidBtn(g.id),
           const SizedBox(width: 8),
           if (mine) ...[
             ActButton('邀请成员', kind: 'blue', icon: 'plus', onTap: () => _inviteDialog(context)),
@@ -289,11 +300,13 @@ class GroupsPage extends StatelessWidget {
         Container(width: 6, height: 6,
             decoration: BoxDecoration(shape: BoxShape.circle, color: online ? AppColors.ok : AppColors.offDot)),
         const SizedBox(width: 6),
-        Text(isMe ? '${formatSid(m.shortId)}（我）' : formatSid(m.shortId), style: TextStyle(
+        Text(isMe ? '${state.devLabelOf(m.peerId, m.shortId)}（我）' : state.devLabelOf(m.peerId, m.shortId), style: TextStyle(
           fontSize: 11,
           fontWeight: isMe ? FontWeight.w600 : FontWeight.w400,
           color: isMe ? AppColors.accent : AppColors.dim,
         )),
+        // 设备代码复制入口（2026-12-03 二轮）
+        CopySidBtn(m.shortId),
         if (m.role == 'admin') ...[
           const SizedBox(width: 4),
           const Badge('管理员', kind: 'purple'),
@@ -351,7 +364,7 @@ class GroupsPage extends StatelessWidget {
       const DlgHead('邀请成员',
           desc: '将组 id + 组口令发给同网段设备，对方在"连接分组 → 凭 id 入组"完成入组',
           deny: '组口令明文仅在创建/轮换时展示一次，关闭后不可再取；泄露风险高时请立即轮换'),
-      _kvRow('组 id', formatSid(gid)),
+      _kvRow('组 id', formatSid(gid), copy: gid),
       _kvRow('组口令', plain ?? '（明文不可再取，请轮换口令后重新邀请）'),
       const SizedBox(height: 6),
       DlgActs(
@@ -372,11 +385,13 @@ class GroupsPage extends StatelessWidget {
   }
 
   /// 键值行（邀请/信息展示）
-  Widget _kvRow(String k, String v) => Padding(
+  /// 键值行（邀请/信息展示）；copy 非空时行尾加复制图标（组 id = 设备代码）
+  Widget _kvRow(String k, String v, {String? copy}) => Padding(
         padding: const EdgeInsets.only(bottom: 10),
         child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
           SizedBox(width: 56, child: Text(k, style: TextStyle(fontSize: 11, color: AppColors.faint))),
           Expanded(child: Text(v, style: mono(12.5, color: AppColors.fg))),
+          if (copy != null) CopySidBtn(copy),
         ]),
       );
 
@@ -466,7 +481,9 @@ class GroupsPage extends StatelessWidget {
                           ? const Icon(Icons.check, size: 11, color: Colors.white)
                           : null),
                   const SizedBox(width: 10),
-                  Text(formatSid(m.shortId), style: mono(12, color: AppColors.fg)),
+                  // 成员设备：别名(设备代码) + 复制图标（2026-12-03 二轮）
+                  Flexible(child: Text(state.devLabelOf(m.peerId, m.shortId), style: mono(12, color: AppColors.fg), maxLines: 1, overflow: TextOverflow.ellipsis)),
+                  CopySidBtn(m.shortId),
                   const SizedBox(width: 8),
                   if (m.role == 'admin') const Badge('管理员', kind: 'purple'),
                   const Spacer(),

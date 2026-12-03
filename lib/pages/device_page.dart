@@ -73,6 +73,15 @@ class DevicePage extends StatelessWidget {
             ),
         ];
 
+  /// 设备标题（2026-12-03 二轮）：别名(设备代码)。
+  /// demo 数据 peer 字段直接为别名（原型口径），拼格式化 pid；
+  /// 真实数据 peer 为 shortId，走 devLabelOf（别名优先，无别名回退代码）；
+  /// pid 为空 = 分组虚拟子项（非设备），显示原样
+  String _devTitle(String peer, String? pid) {
+    if (pid == null || pid.isEmpty) return peer;
+    return state.demoMode ? aliasSidLabel(peer, pid) : state.devLabelOf(pid, peer);
+  }
+
   /// 消费端树（out 对端 + 本地记账；行 + desc 成对返回，两源 desc 口径不同）
   List<(Grant, String)> get _grantRows => state.demoMode
       ? [
@@ -215,7 +224,9 @@ class DevicePage extends StatelessWidget {
                 context,
                 icon: 'monitor',
                 iconKind: 'grey',
-                title: state.aliasOf(c.pid, c.peer),
+                // 别名(设备代码) + 复制图标（2026-12-03 二轮）
+                title: _devTitle(c.peer, c.pid),
+                copySid: c.pid,
                 desc: '使用 ${c.uttl} · 被用 ${c.used} 次',
                 pct: c.pct,
                 ops: [
@@ -248,8 +259,9 @@ class DevicePage extends StatelessWidget {
             context,
             icon: 'monitor',
             iconKind: 'grey',
-            // 别名显示规则：广播别名/本机备注优先，无则设备代码（2026-12-03）
-            title: state.aliasOf(g.pid, g.peer),
+            // 别名(设备代码) + 复制图标（2026-12-03 二轮）
+            title: _devTitle(g.peer, g.pid),
+            copySid: g.pid,
             desc: desc,
             count: g.children.fold(0, (a, c) => a + c.used),
             countLabel: '我的次数',
@@ -285,7 +297,8 @@ class DevicePage extends StatelessWidget {
     );
   }
 
-  /// 一级行（panel2 圆角容器）：图标 + 名称/描述 + 计数 + 操作
+  /// 一级行（panel2 圆角容器）：图标 + 名称/描述 + 计数 + 操作；
+  /// copySid 非空时标题后缀设备代码复制图标（2026-12-03 二轮）
   Widget _lvl1(
     BuildContext context, {
     required String icon,
@@ -298,6 +311,7 @@ class DevicePage extends StatelessWidget {
     VoidCallback? onToggle,
     List<Widget> ops = const [],
     (String, String)? badge,
+    String? copySid,
   }) {
     return GestureDetector(
       // 整行点击展开/收起（2026-12-03 UI 优化：原仅 chev 图标可点，操作区窄难点准）
@@ -327,6 +341,7 @@ class DevicePage extends StatelessWidget {
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Row(children: [
                   Flexible(child: Text(title, style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700), maxLines: 1, overflow: TextOverflow.ellipsis)),
+                  if (copySid != null) CopySidBtn(copySid),
                   if (badge != null) ...[const SizedBox(width: 8), Badge(badge.$1, kind: badge.$2)],
                 ]),
                 const SizedBox(height: 3),
@@ -355,7 +370,8 @@ class DevicePage extends StatelessWidget {
     );
   }
 
-  /// 二级行（缩进子项）：含使用进度条（>60% 转警告色）
+  /// 二级行（缩进子项）：含使用进度条（>60% 转警告色）；
+  /// copySid 非空时标题后缀设备代码复制图标（2026-12-03 二轮）
   Widget _lvl2(
     BuildContext context, {
     required String icon,
@@ -364,6 +380,7 @@ class DevicePage extends StatelessWidget {
     required String desc,
     required int pct,
     required List<Widget> ops,
+    String? copySid,
   }) {
     return Container(
       margin: const EdgeInsets.only(left: 44, top: 2, bottom: 6),
@@ -373,7 +390,10 @@ class DevicePage extends StatelessWidget {
         const SizedBox(width: 10),
         Expanded(
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(title, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+            Row(children: [
+              Flexible(child: Text(title, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600), maxLines: 1, overflow: TextOverflow.ellipsis)),
+              if (copySid != null) CopySidBtn(copySid),
+            ]),
             const SizedBox(height: 2),
             Text(desc, style: TextStyle(fontSize: 11, color: AppColors.dim)),
           ]),

@@ -72,39 +72,42 @@ class _HomePageState extends State<HomePage> {
     ]);
   }
 
-  /// 上段：本机设备代码（代码+（别名）+编辑/复制纯图标）/ 口令区（下拉切换+
-  /// 掩码显示+眼睛查看）/ 接受传入连接（2026-12-03 UI：AnyDesk 形态重构）
+  /// 上段：标题行（本机设备代码 +（别名）+ 别名设置/复制图标）/ 设备代码行 /
+  /// 口令区（下拉切换+掩码显示+眼睛查看）/ 接受传入连接（2026-12-03 二轮）
   Widget _paneMe(BuildContext context) {
     final sid = formatSid(state.shortId);
     final alias = state.localAlias[state.shortId];
     return Padding(
       padding: const EdgeInsets.fromLTRB(22, 18, 22, 16),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        _paneHead('monitor', '本机设备代码'),
-        const SizedBox(height: 14),
-        // 设备代码行：27px 等宽 4-4 分段（3、4 段主蓝强调）+（别名）+ 编辑/复制纯图标；
-        // 别名随连接广播给其他设备（identify 广播，重启生效；显示时别名优先）
+        // 标题行：别名与别名设置/复制图标放在“本机设备代码”标题之后
+        // （2026-12-03 二轮：别名从设备代码行移出；未设置时灰字占位提示）
         Row(children: [
-          Expanded(
-            child: Text.rich(
-              TextSpan(children: [
-                for (var i = 0; i < 4; i++)
-                  TextSpan(
-                    text: i < 3 ? '${sid.substring(i * 5, i * 5 + 4)}-' : sid.substring(15),
-                    style: mono(27, w: FontWeight.w700, color: i == 1 || i == 2 ? AppColors.accent : AppColors.fg)
-                        .copyWith(letterSpacing: 2.5, height: 1.15),
-                  ),
-                // 别名紧跟设备代码（未设置时占位提示）；设置入口在右侧编辑图标
-                const TextSpan(text: '  '),
-                TextSpan(text: '（${alias ?? '未设置别名'}）', style: TextStyle(fontSize: 13, color: AppColors.faint)),
-              ]),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
+          _paneHead('monitor', '本机设备代码'),
+          const SizedBox(width: 10),
+          Flexible(
+            child: Text('（${alias ?? '未设置别名'}）',
+                style: TextStyle(fontSize: 13, color: AppColors.faint),
+                maxLines: 1, overflow: TextOverflow.ellipsis),
           ),
           _iconBtn(Icons.edit_outlined, '设置别名', onTap: () => _editAlias(context)),
           _iconBtn(Icons.copy_outlined, '复制设备代码', onTap: () => copyText(context, state.shortId, '设备代码已复制')),
         ]),
+        const SizedBox(height: 14),
+        // 设备代码行：27px 等宽 4-4 分段（3、4 段主蓝强调）；
+        // 别名随连接广播给其他设备（identify 广播，重启生效）
+        Text.rich(
+          TextSpan(children: [
+            for (var i = 0; i < 4; i++)
+              TextSpan(
+                text: i < 3 ? '${sid.substring(i * 5, i * 5 + 4)}-' : sid.substring(15),
+                style: mono(27, w: FontWeight.w700, color: i == 1 || i == 2 ? AppColors.accent : AppColors.fg)
+                    .copyWith(letterSpacing: 2.5, height: 1.15),
+              ),
+          ]),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
         const SizedBox(height: 12),
         // 口令区（2026-12-03 UI）：下拉切换临时/固定口令，默认掩码显示，
         // 眼睛切换明文；临时=刷新+复制，固定=设置+复制（参考 AnyDesk 形态）
@@ -142,13 +145,15 @@ class _HomePageState extends State<HomePage> {
         value: pwdKind,
         items: const [(0, '临时口令'), (1, '固定口令')],
         onChanged: (v) => setState(() { pwdKind = v ?? 0; showPwd = false; }),
+        border: false, // 2026-12-03 二轮：下拉无边框
       ),
-      // 口令显示：默认 ******** 掩码，点眼睛切换明文；未设置时灰字占位
+      // 口令显示：默认掩码（前后 2 位明文 + 中间 4 星遮挡），点眼睛切换明文；
+      // 未设置时灰字占位；明文不可得（固定口令重启后）显示全星占位
       Container(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
         decoration: BoxDecoration(color: AppColors.accentBg, borderRadius: BorderRadius.circular(9)),
         child: Text(
-          unset ? '未设置' : (showPwd && known ? plain : '********'),
+          unset ? '未设置' : (known ? (showPwd ? plain : maskPwd(plain)) : '********'),
           style: unset
               ? TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppColors.faint)
               : mono(16, w: FontWeight.w600, color: AppColors.accent)
@@ -418,8 +423,11 @@ class _HomePageState extends State<HomePage> {
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
             Text(p.name, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
             const SizedBox(height: 2),
-            Text('${formatSid(p.shortId)} · $t', style: mono(11, color: AppColors.faint)),
-          ]),
+            Row(children: [
+              Text(formatSid(p.shortId), style: mono(11, color: AppColors.faint)),
+              CopySidBtn(p.shortId),
+              Expanded(child: Text('· $t', style: mono(11, color: AppColors.faint), maxLines: 1, overflow: TextOverflow.ellipsis)),
+            ]),          ]),
         ),
         if (p.via != null) Badge(p.via!, kind: p.via == 'RELAY' ? 'relay' : 'ok') else const Badge('离线', kind: 'offb'),
         const SizedBox(width: 10),
@@ -428,20 +436,38 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  /// 最近连接行（批次③接真）：shortId + 实时在线态 + 复用连接入口
+  /// 最近连接行（批次③接真）：别名优先 + 实时在线态 + 复用连接入口；
+  /// 两行布局：别名在上、设备代码在下（2026-12-03 二轮），代码后缀复制图标
   Widget _recentRow(BuildContext context, RecentEntry rc) {
     final online = state.peerOnline(rc.shortId, false);
+    final alias = state.aliasOf(null, rc.shortId);
+    final hasAlias = alias != rc.shortId;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 4),
       child: Row(children: [
-        Avatar(rc.shortId, _avc[int.parse(rc.shortId.substring(0, 2), radix: 16) % _avc.length]),
+        Avatar(hasAlias ? alias : rc.shortId, _avc[int.parse(rc.shortId.substring(0, 2), radix: 16) % _avc.length]),
         const SizedBox(width: 12),
         Expanded(
           child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(formatSid(rc.shortId), style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+            // 行1：有别名显示别名；无别名即设备代码，后跟复制图标（2026-12-03 二轮）
+            Row(children: [
+              Flexible(child: Text(hasAlias ? alias : formatSid(rc.shortId),
+                  style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                  maxLines: 1, overflow: TextOverflow.ellipsis)),
+              if (!hasAlias) CopySidBtn(rc.shortId),
+            ]),
             const SizedBox(height: 2),
-            Text(_recentTime(rc.ts),
-                style: mono(11, color: AppColors.faint), maxLines: 1, overflow: TextOverflow.ellipsis),
+            Row(children: [
+              // 有别名时设备代码独占下行；无别名时上一行已是代码，此处只显示时间
+              if (hasAlias) ...[
+                Text(formatSid(rc.shortId), style: mono(11, color: AppColors.faint)),
+                CopySidBtn(rc.shortId),
+              ],
+              Expanded(
+                child: Text(_recentTime(rc.ts),
+                    style: mono(11, color: AppColors.faint), maxLines: 1, overflow: TextOverflow.ellipsis),
+              ),
+            ]),
           ]),
         ),
         Badge(online ? '在线' : '离线', kind: online ? 'ok' : 'offb'),

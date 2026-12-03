@@ -326,14 +326,15 @@ class AppSelect<T> extends StatelessWidget {
   final List<(T, String)> items; // (value, label)
   final ValueChanged<T?> onChanged;
   final double fontSize;
-  const AppSelect({super.key, required this.value, required this.items, required this.onChanged, this.fontSize = 12.5});
+  final bool border; // false = 无边框（2026-12-03 二轮：首页口令切换下拉）
+  const AppSelect({super.key, required this.value, required this.items, required this.onChanged, this.fontSize = 12.5, this.border = true});
   @override
   Widget build(BuildContext context) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10),
       decoration: BoxDecoration(
         color: AppColors.panel,
-        border: Border.all(color: AppColors.line2),
+        border: border ? Border.all(color: AppColors.line2) : null,
         borderRadius: BorderRadius.circular(10),
       ),
       child: DropdownButton<T>(
@@ -615,6 +616,25 @@ class Avatar extends StatelessWidget {
 void copyText(BuildContext context, String text, String tip) {
   Clipboard.setData(ClipboardData(text: text));
   showAppToast(context, tip);
+}
+
+/// 设备代码复制小图标（2026-12-03 二轮）：设备代码展示位统一后缀，
+/// 点击复制设备代码（原始 shortId，非别名）
+class CopySidBtn extends StatelessWidget {
+  final String shortId;
+  const CopySidBtn(this.shortId, {super.key});
+  @override
+  Widget build(BuildContext context) {
+    return IconButton(
+      onPressed: () => copyText(context, shortId, '设备代码已复制'),
+      tooltip: '复制设备代码',
+      visualDensity: VisualDensity.compact,
+      padding: EdgeInsets.zero,
+      constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
+      iconSize: 14,
+      icon: Icon(Icons.copy_outlined, color: AppColors.faint),
+    );
+  }
 }
 
 /// ============ 通用表格（va-tbl：th 11px faint / td 12px 行分隔线，末行无线） ============

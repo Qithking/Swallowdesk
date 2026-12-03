@@ -160,3 +160,13 @@ String formatSid(String id) {
   }
   return b.toString();
 }
+
+/// 口令掩码显示（2026-12-03 二轮）：前后 2 位明文 + 中间 4 星遮挡；
+/// 长度 < 8 时前 2/后 2 会重叠、不足以按规则遮挡，整体逐字掩码
+String maskPwd(String p) {
+  if (p.length < 8) return '•' * p.length;
+  return '${p.substring(0, 2)}****${p.substring(p.length - 2)}';
+}
+
+/// 设备标识组合显示（2026-12-03 二轮）：别名(设备代码)
+String aliasSidLabel(String alias, String sid) => '$alias(${formatSid(sid)})';

@@ -185,6 +185,13 @@ class AppState extends ChangeNotifier {
     return (local != null && local.isNotEmpty) ? local : shortId;
   }
 
+  /// 设备完整显示（2026-12-03 二轮）：优先别名，别名后附“(设备代码)”；
+  /// 无别名时仅显示分组格式的设备代码
+  String devLabelOf(String? peerId, String shortId) {
+    final a = aliasOf(peerId, shortId);
+    return a == shortId ? formatSid(shortId) : aliasSidLabel(a, shortId);
+  }
+
   /// 启动装载（Fabric 模式才调；脏数据解析失败按空处理，不阻塞启动）
   Future<void> loadRecents() async {
     try {

@@ -63,7 +63,8 @@ class _TransferPageState extends State<TransferPage> {
     for (final p in st.peers) {
       if (p.shortId == key) {
         return (
-          name: formatSid(key),
+          // 设备名优先别名（2026-12-03 二轮），无别名回退分组格式短 id
+          name: st.aliasOf(null, key),
           avc: '#5b8df0',
           online: true,
           sub: '${p.direction == 'out' ? '出站' : '入站'} · ${p.viaRelay ? '经中继' : '直连'}',
@@ -111,10 +112,18 @@ class _TransferPageState extends State<TransferPage> {
           ),
           child: Column(children: [
             _buildHeader(context, meta),
-            Expanded(child: _buildFlow(context, meta)),
-            // 表情面板：内联于消息流与输入区之间（2026-12-03 UI：修复原悬浮定位偏差）
-            if (widget.state.emoOpen) _buildEmoPanel(),
-            _buildInput(context, online),
+            // 表情面板：Stack 叠放、悬浮于输入区上方（2026-12-03 二轮：
+            // 不占布局高度；emoji 点选后自动关闭）
+            Expanded(
+              child: Stack(children: [
+                Column(children: [
+                  Expanded(child: _buildFlow(context, meta)),
+                  _buildInput(context, online),
+                ]),
+                if (widget.state.emoOpen)
+                  Positioned(left: 14, bottom: 136, child: _buildEmoPanel()),
+              ]),
+            ),
           ]),
         ),
       ),
@@ -205,6 +214,12 @@ class _TransferPageState extends State<TransferPage> {
                   Expanded(child: Text(meta.name, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600), maxLines: 1, overflow: TextOverflow.ellipsis)),
                   Text(t, style: mono(10, color: AppColors.faint)),
                 ]),
+                // 设备会话：别名在上、设备代码在下（2026-12-03 二轮），代码后缀复制图标
+                if (!isGroup)
+                  Row(children: [
+                    Text(formatSid(key), style: mono(10.5, color: AppColors.faint)),
+                    CopySidBtn(key),
+                  ]),
                 const SizedBox(height: 3),
                 Row(children: [
                   Expanded(
@@ -246,7 +261,19 @@ class _TransferPageState extends State<TransferPage> {
         if (widget.state.demoMode || (!target.startsWith('g:') && widget.state.peers.any((p) => p.shortId == target && p.viaRelay)))
           Badge('RELAY', kind: 'relay'),
         const Spacer(),
-        Flexible(child: Text(target.startsWith('g:') ? target.substring(2) : target, style: mono(10.5, color: AppColors.faint), maxLines: 1, overflow: TextOverflow.ellipsis)),
+        // 右侧设备标识：别名(设备代码) + 复制图标；分组会话显示组 id（G 节点设备代码）
+        Flexible(
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            Flexible(
+              child: Text(
+                target.startsWith('g:') ? formatSid(target.substring(2)) : widget.state.devLabelOf(null, target),
+                style: mono(10.5, color: AppColors.faint),
+                maxLines: 1, overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            CopySidBtn(target.startsWith('g:') ? target.substring(2) : target),
+          ]),
+        ),
       ]),
     );
   }
@@ -401,7 +428,7 @@ class _TransferPageState extends State<TransferPage> {
 
   /// 输入区：工具行（表情/文件/语音/共享）+ 多行输入 + 发送；离线时禁用。
   /// 2026-12-03 UI：工具图标换 Material 标准图标（原自绘 LineIcon 渲染模糊偏大）；
-  /// 表情面板移出本方法——内联于消息流与输入区之间（不再悬浮定位偏差）
+  /// 表情面板移出本方法——悬浮于输入区上方（2026-12-03 二轮：Stack 叠放不占高度）
   Widget _buildInput(BuildContext context, bool online) {
     final st = widget.state;
     return Container(
@@ -468,17 +495,16 @@ class _TransferPageState extends State<TransferPage> {
     );
   }
 
-  /// 表情面板（2026-12-03 UI 修复：由输入区 Stack 内悬浮 Positioned 改为页面
-  /// Column 内联——占据消息流与输入区之间的空间、左对齐靠近工具图标，
-  /// 不再遮挡消息流且点击天然可靠；连续点选不关闭）
+  /// 表情面板（2026-12-03 二轮）：悬浮于输入区上方（Stack Positioned 叠放，
+  /// 不占布局高度）；点选 emoji 插入输入框并自动关闭面板
   Widget _buildEmoPanel() {
     return Container(
-      margin: const EdgeInsets.only(bottom: 8),
       padding: const EdgeInsets.all(8),
       decoration: BoxDecoration(
         color: AppColors.panel2,
         border: Border.all(color: AppColors.line),
         borderRadius: BorderRadius.circular(12),
+        boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: .12), offset: const Offset(0, 4), blurRadius: 12)],
       ),
       child: Wrap(
         spacing: 4, runSpacing: 4,
@@ -488,9 +514,10 @@ class _TransferPageState extends State<TransferPage> {
               cursor: SystemMouseCursors.click,
               child: GestureDetector(
                 onTap: () {
-                  // 连续点选不关闭面板（原型交互口径）
+                  // 插入输入框 + 自动关闭面板（2026-12-03 二轮交互口径）
                   inputCtl.text = inputCtl.text + e;
                   inputCtl.selection = TextSelection.collapsed(offset: inputCtl.text.length);
+                  setState(() => widget.state.emoOpen = false);
                 },
                 child: Padding(
                   padding: const EdgeInsets.all(6),
