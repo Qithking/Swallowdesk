@@ -3,10 +3,11 @@
 #   菜单 1/2 = macOS Apple Silicon / Intel（aarch64 / x86_64-apple-darwin）
 #   菜单 3/4 = Linux / Windows 暂未接入：linux/ windows/ Runner 目录尚未做基座
 #   dylib 集成（仅 macOS 走 Xcode Bundle Framework phase），待平台适配后按同口径扩展
-# 构建流程（与本地一致）：
-#   1. 绑定包 dylib：cargo build -p fabric_flutter（workspace 根 Cargo.toml）。
-#      该包跨仓 path 依赖兄弟仓 SwallowP2p/crates/fabric → CI 经 checkout 到
-#      workspace 子目录后 symlink 到上级，补齐相对路径；两仓 main 同步推进。
+# 构建流程（与本地一致；2026-12-04 批次 4 起单仓自足，不再 checkout 基座源码）：
+#   1. 基座 FFI 静态库：按 FABRIC_FFI_TAG 从基座 GitHub release 下载
+#      fabric-ffi-*-universal-apple-darwin.zip（lipo 合并 universal dylib+staticlib）
+#      解压至 native/fabric_flutter/vendor/（build.rs 静态链接，缺文件 fail-fast）；
+#      构建前 cargo test --lib 校验 ffi_version ABI 号（DTO 契约对拍同批跑）
 #   2. dylib 归位 target/release/（pbxproj "Bundle Framework" phase 按
 #      ../target/release/libfabric_flutter.dylib 引用复制嵌入 app bundle）
 #   3. Flutter 构建：macos-latest 为 ARM runner，x86_64 经 Xcode 交叉编译；
@@ -22,6 +23,13 @@ on:
   push:
     tags: ['v*']
 
+env:
+  # 基座 fabric-ffi 资产 tag 显式 pin（ABI 稳定性锚定，升级须显式改此行）
+  # 版本口径：基座 release 跟随其 tag 序列——beta 分支打 v*.*.*-beta.N 测试发布（Pre-release），
+  # main 分支打 v*.*.* 正式发布；首个含 fabric-ffi 资产的 tag = v0.1.3-beta.2
+  # （现有 tag v0.1.0~v0.1.3-beta.1 的 release 均早于基座 FFI 资产 job，无资产可下）
+  FABRIC_FFI_TAG: v0.1.3-beta.2
+
 permissions:
   contents: write
 
@@ -31,14 +39,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # 基座兄弟仓（native/fabric_flutter → ../../../SwallowP2p/crates/fabric）：
-      # checkout 到 workspace 子目录，symlink 到上级补齐跨仓相对路径
-      - uses: actions/checkout@v4
-        with:
-          repository: Qithking/SwallowP2p
-          path: p2p
-      - name: 补齐基座兄弟仓相对路径
-        run: ln -sfn "$GITHUB_WORKSPACE/p2p" "$GITHUB_WORKSPACE/../SwallowP2p"
+      # 基座 FFI 通用二进制（静态库 + fabric.h）：版本锚定下载，单仓自足构建
+      - name: 下载基座 fabric-ffi 资产（FABRIC_FFI_TAG pin）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p vendor_dl native/fabric_flutter/vendor
+          gh release download "$FABRIC_FFI_TAG" \
+            --repo Qithking/SwallowP2p \
+            --pattern 'fabric-ffi-*-universal-apple-darwin.zip' \
+            --dir vendor_dl
+          unzip -o vendor_dl/fabric-ffi-*.zip -d native/fabric_flutter/vendor/
+          ls -lh native/fabric_flutter/vendor/
 
       - name: 安装 Rust 工具链（含 macOS 双架构目标）
         uses: dtolnay/rust-toolchain@stable
@@ -49,6 +61,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           prefix-key: release
+
+      # ABI 校验：ffi_version 断言 + DTO 契约对拍（vendor 资产与本地绑定层版本错位即红）
+      - name: FFI ABI 与契约校验
+        run: cargo test -p fabric_flutter --lib
 
       - name: 安装 Flutter 3.50.1（与本地开发版本一致）
         uses: subosito/flutter-action@v2

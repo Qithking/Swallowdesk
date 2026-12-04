@@ -794,11 +794,17 @@ build_and_run_local() {
 
     # 前置检查：构建工具链可用
     if ! command -v cargo &> /dev/null; then
-        echo_error "未安装 cargo（Rust 工具链），无法构建基座绑定包"
+        echo_error "未安装 cargo（Rust 工具链），无法构建绑定包"
         return 1
     fi
     if ! command -v flutter &> /dev/null; then
         echo_error "未安装 Flutter 或未加入 PATH"
+        return 1
+    fi
+
+    # 基座 FFI 静态库前置检查（vendor/ 不入 git；与 CI 下载解压口径对应）
+    if [ ! -f native/fabric_flutter/vendor/libfabric_ffi.a ]; then
+        echo_error "缺少 native/fabric_flutter/vendor/libfabric_ffi.a，请先执行 scripts/build_fabric_ffi.sh（或下载基座 fabric-ffi release 资产解压至 vendor/）"
         return 1
     fi
 
@@ -822,8 +828,8 @@ build_and_run_local() {
     esac
     echo_info "本机架构: $arch ($triple)"
 
-    # 第 1 步：基座绑定包 dylib（跨仓 path 依赖 SwallowP2p，本地同机直接可用）
-    echo_info "构建基座绑定包 dylib（$triple）..."
+    # 第 1 步：绑定 crate dylib（vendor/ 静态链接基座 FFI，单仓自足，不跨仓构建）
+    echo_info "构建绑定包 dylib（$triple）..."
     if ! cargo build --release -p fabric_flutter --target "$triple"; then
         echo_error "dylib 构建失败"
         return 1

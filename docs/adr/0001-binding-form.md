@@ -1,6 +1,6 @@
 # ADR 0001: Swallowdesk 对接基座采用基座侧独立绑定包 fabric_flutter
 
-Status: Accepted
+Status: Accepted（2026-12-04 增补决议：绑定包迁出基座随本仓交付 + C ABI 二进制消费，见文末增补节）
 Date: 2026-12-01
 
 ## Context
@@ -22,3 +22,19 @@ Swallowdesk（Flutter 五端应用）需从纯演示 UI 转为真实对接 Swall
 - 正：符合在册架构与 Dart 一等面承诺（FR-BIND-01/05）；绑定面可服务未来其他上层消费方；UI 侧零 Rust 工具链耦合。
 - 负：跨仓库工程量与发布节奏绑定基座版本；单应用场景下比应用内嵌 host crate 方案更重。
 - 后续约束：绑定包 Dart 侧不得依赖 peercap 侧任何 Dart 包（FR-BIND-06，CI 审计）；桌面三端先行，移动端交叉编译后行；若未来出现第二个上层应用，直接复用本绑定包。
+
+## 增补决议（2026-12-04，"C ABI 通用二进制与 Swallowdesk 二进制消费"实施改造批次 4）
+
+### Context（演进事实）
+
+基座实施改造后交付形态变更：上层消费从跨仓源码依赖改为 **C ABI 通用二进制资产**——基座新增 fabric-ffi crate（C ABI facade，lib + cdylib + staticlib），release 交付五端资产（macOS universal dylib+staticlib / Linux·Windows per-triple / Android NDK 4 ABI / iOS xcframework，内含 fabric.h 契约头）。绑定包 fabric_flutter 迁出基座仓库、随本仓交付（native/fabric_flutter）。权威依据：PFR v1.6 第 10 章（FR-BIND-01~08，FR-BIND-06"仅 FFI 声明"、FR-BIND-08 版本锚定）、PFA v1.7 FD-15、PF v1.9 §8.8。
+
+### Decision（增补）
+
+绑定包随本仓独立交付不变；Rust 侧与基座耦合面收敛为 **C ABI FFI 静态链接**：src/ffi 四文件（mod/dto/handle/stream）全量 extern "C" 声明 + FFI_ABI_VERSION 契约号断言，build.rs 静态链接 libfabric_ffi.a（FABRIC_FFI_DIR env → vendor/ 查找顺序，缺库 fail-fast），Cargo 依赖面零基座 crate；CI 经 **FABRIC_FFI_TAG 显式 pin** 基座 release tag 下载资产并 cargo test ABI 校验；本地构建走 scripts/build_fabric_ffi.sh（拷入 vendor/）、反向依赖审计走 scripts/audit-bind.sh（FR-BIND-06 口径）。
+
+### Consequences（增补）
+
+- 正：绑定包与基座解耦为二进制契约（版本漂移即构建/启动双保险失败，FR-BIND-08）；本仓单仓自足构建，不依赖兄弟仓 checkout/symlink；协议知识零复制（帧编解码/Gate/组协议权威留基座二进制内）。
+- 负：基座升级需同步 FABRIC_FFI_TAG 与本地 DTO 契约对拍；FFI 签名演进受查询双轨约束（高频显式函数 + ffi_call_json 统一分发）。
+- 原决策中"随基座发布、独立 semver"口径废止，由本增补取代；FRB 事件 Stream 桥、GateProxy 异步裁决语义不变（承载通道改 FFI 回调，见 PFA v1.7 第 6 章）。
