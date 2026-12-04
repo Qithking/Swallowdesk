@@ -42,7 +42,9 @@ jobs:
       # 基座 FFI 通用二进制（静态库 + fabric.h）：版本锚定下载，单仓自足构建
       - name: 下载基座 fabric-ffi 资产（FABRIC_FFI_TAG pin）
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 基座为私有仓时本仓 GITHUB_TOKEN 无权读取（跨仓 404 release not found），
+          # 需在本仓配置 BASE_REPO_TOKEN secret（fine-grained PAT：SwallowP2p 只读 Contents）
+          GH_TOKEN: ${{ secrets.BASE_REPO_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p vendor_dl native/fabric_flutter/vendor
           gh release download "$FABRIC_FFI_TAG" \
