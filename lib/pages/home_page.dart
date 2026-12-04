@@ -305,7 +305,7 @@ class _HomePageState extends State<HomePage> {
           border: InputBorder.none,
           isDense: true,
           hintText: hint,
-          hintStyle: TextStyle(fontSize: 14, color: AppColors.faint, letterSpacing: 0, fontFamily: '-apple-system'),
+          hintStyle: TextStyle(fontSize: 14, color: AppColors.faint, letterSpacing: 0, fontFamily: 'SwallowSans'),
         ),
       ),
     );

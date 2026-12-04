@@ -9,10 +9,11 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'rc.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `acquire`, `apply`, `btn`, `ch_of`, `encode_envelope`, `f01`, `hid_of`, `init_state`, `new`, `new`, `parse_event`, `pump_controlled`, `rc_bus`, `rc_state`, `reason`, `set_reason`, `to_abs`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `AbortHandle`, `RateWindow`, `RcConverter`, `RcEvent`, `RcSession`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `abort`, `clone`, `clone`, `describe`, `eq`, `fmt`, `fmt`, `open`, `proto`
-// These functions are ignored (category: IgnoreBecauseExplicitAttribute): `attach`, `controlled_count`, `has_session`, `new`, `subscribe_rc_bus`
+// These functions are ignored because they are not marked as `pub`: `acquire`, `apply`, `btn`, `ch_of`, `controlled_session_task`, `drain_out`, `encode_payload`, `f01`, `hid_of`, `init_state`, `new`, `new`, `parse_event`, `pump_controlled`, `rc_bus`, `rc_in_close`, `rc_in_data`, `rc_in_open`, `rc_out_close`, `rc_out_data`, `rc_state`, `report_violation`, `to_abs`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `ControlledSession`, `RateWindow`, `RcEvent`, `RcState`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `eq`, `fmt`, `fmt`
+// These functions are ignored (category: IgnoreBecauseExplicitAttribute): `subscribe_rc_bus`
+// These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `controlled_count`, `has_session`
 
 /// Dart 侧 rc 事件流（OS 线程阻塞转发，api.rs subscribe_events 同款模式）
 Stream<RcEventDto> subscribeRcEvents() =>
@@ -26,11 +27,11 @@ Future<void> rcControl({required String shortId}) =>
 Future<void> rcSendEvent({required String shortId, required String payload}) =>
     RustLib.instance.api.crateRcRcSendEvent(shortId: shortId, payload: payload);
 
-/// 控制端：主动停止对某对端的控制（发 CLOSE → 对端 ControlledStop）
+/// 控制端：主动停止对某对端的控制（ffi_session_close 发 CLOSE → 对端 ControlledStop）
 Future<void> rcStopControl({required String shortId}) =>
     RustLib.instance.api.crateRcRcStopControl(shortId: shortId);
 
-/// 被控端：一键断开全部控制会话（发 CLOSE + aborts 强拆，FR-SESS-08）
+/// 被控端：一键断开全部控制会话（先记原因再拆除，FR-SESS-08）
 Future<void> rcDisconnect() => RustLib.instance.api.crateRcRcDisconnect();
 
 @freezed

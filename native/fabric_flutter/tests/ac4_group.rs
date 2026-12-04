@@ -4,14 +4,28 @@
 //! 复用分支）；组域动作全局一致（组口令单记录、组池单份），本文件只有 admin_face
 //! 动 NODE 的组状态，member_face 的 G 是独立构造实例，互不干扰。
 
-use fabric::{short_id_of, FabricNode, GroupConfig, NodeConfig, Registry};
 use fabric_flutter::api;
+use fabric_flutter::ffi;
 
 /// 确保全局节点就绪（并行下被占则复用；端口 0 由系统分配无冲突）
 async fn ensure_node(dir: &std::path::Path) {
     if let Err(e) = api::init_with_ports(Some(dir.to_string_lossy().into()), 0, 0, None).await {
         assert!(e.to_string().contains("已初始化"), "init 失败: {e}");
     }
+}
+
+/// FFI JSON 调用（单次调用，api::json_call_act 同口径；测试 G 实例专用）。
+/// 禁用两段式探询——动作型方法（group_token_issue 等）探询本身就是一次真实
+/// 执行，复调会二次签发被基座拒绝（组口令已存在）；预分配 4KiB，超限 rc=-3 明确失败
+fn g_call<T: serde::de::DeserializeOwned>(g_node: u64, method: &str, args: &str) -> T {
+    const CAP: usize = 4 * 1024;
+    let m = std::ffi::CString::new(method).unwrap();
+    let a = std::ffi::CString::new(args).unwrap();
+    let mut buf = vec![0u8; CAP];
+    let rc = unsafe { ffi::ffi_call_json(g_node, m.as_ptr(), a.as_ptr(), buf.as_mut_ptr().cast(), CAP) };
+    ffi::check(rc, method).unwrap();
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(CAP);
+    serde_json::from_slice(&buf[..len]).unwrap()
 }
 
 // ---------- 纯函数：组地址 /p2p/ 段解析 ----------
@@ -31,7 +45,7 @@ fn ac4_addr_segments() {
 
 #[test]
 fn ac4_group_dto_mapping() {
-    use fabric::{GroupEntry, GroupMember, GroupRole};
+    use fabric_flutter::ffi::dto::{GroupEntry, GroupMember, GroupRole};
     let members = vec![
         GroupMember {
             peer_id: "12D3KooWAdminPeer".into(),
@@ -152,51 +166,84 @@ fn next_base() -> u16 {
     42000 + ((std::process::id() % 64) as u16) * 40
 }
 
+/// G 实例状态快照（ffi_status 专用导出，两段式协商）
+fn g_status(g_node: u64) -> serde_json::Value {
+    let call = |out: *mut std::ffi::c_char, cap: usize| unsafe { ffi::ffi_status(g_node, out, cap) };
+    let need = call(std::ptr::null_mut(), 0);
+    assert!(need > 0, "ffi_status 缓冲协商失败: rc={need}");
+    let mut buf = vec![0u8; need as usize];
+    ffi::check(call(buf.as_mut_ptr().cast(), buf.len()), "ffi_status").unwrap();
+    buf.truncate(buf.len() - 1);
+    serde_json::from_slice(&buf).unwrap()
+}
+
+/// G 实例组权威视图（ffi_group_view 专用导出，两段式协商）
+fn g_group_view(g_node: u64) -> serde_json::Value {
+    let call =
+        |out: *mut std::ffi::c_char, cap: usize| unsafe { ffi::ffi_group_view(g_node, out, cap) };
+    let need = call(std::ptr::null_mut(), 0);
+    assert!(need > 0, "ffi_group_view 缓冲协商失败: rc={need}");
+    let mut buf = vec![0u8; need as usize];
+    ffi::check(call(buf.as_mut_ptr().cast(), buf.len()), "ffi_group_view").unwrap();
+    buf.truncate(buf.len() - 1);
+    serde_json::from_slice(&buf).unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ac4_group_admin_then_member_face() {
     // 前半：G 面动作（同 runtime 顺序执行，保 NODE 事件循环存活）
     admin_face_body().await;
 
     // ---------- 成员面双实例（外部 G 实例 + NODE 作成员） ----------
-    // 外部 G 实例（不经 NODE 全局；enabled=true + 具体端口（FR-CONN-08：端口 0 = 关传输，
-    // 无监听地址成员无法拨入）+ 关 mDNS，显式地址直连）
+    // 外部 G 实例（FFI 直建，不经 NODE 全局；内建转换器注册表 builtin=1）：
+    // enabled=true + 具体端口（FR-CONN-08：端口 0 = 关传输，无监听地址成员无法拨入）
+    // + 关 mDNS，显式地址直连
     let base = next_base();
     let g_dir = std::env::temp_dir().join(format!("ac4-g-{}", std::process::id()));
     std::fs::create_dir_all(&g_dir).unwrap();
-    let (g_node, _rx) = FabricNode::new(
-        NodeConfig {
-            quic_port: base + 4,
-            tcp_port: base + 5,
-            mdns: false,
-            key_file: Some(g_dir.join("ed25519.key")),
-            allow_file: Some(g_dir.join("allow.toml")),
-            ipc_sock: Some(g_dir.join("ipc.sock")),
-            auth: fabric::AuthConfig {
-                // 显式收口 G 临时目录（缺省落 ~/.fabric 与常驻身份共用，沙箱/隔离双不友好）
-                tokens_file: Some(g_dir.join("tokens.toml")),
-            },
-            group: GroupConfig {
-                enabled: true,
-                pool_file: Some(g_dir.join("group_pool.toml")),
-            },
-            ..NodeConfig::default()
+    let g_cfg = serde_json::json!({
+        "quic_port": base + 4,
+        "tcp_port": base + 5,
+        "mdns": false,
+        "key_file": g_dir.join("ed25519.key").display().to_string(),
+        "allow_file": g_dir.join("allow.toml").display().to_string(),
+        "ipc_sock": g_dir.join("ipc.sock").display().to_string(),
+        "auth": { "tokens_file": g_dir.join("tokens.toml").display().to_string() },
+        // 显式收口 G 临时目录（缺省落 ~/.fabric 与常驻身份共用，沙箱/隔离双不友好）
+        "group": { "enabled": true, "pool_file": g_dir.join("group_pool.toml").display().to_string() },
+    });
+    let g_cfg_c = std::ffi::CString::new(g_cfg.to_string()).unwrap();
+    let mut g_reg = 0u64;
+    ffi::check(unsafe { ffi::ffi_registry_new(1, &mut g_reg) }, "ffi_registry_new").unwrap();
+    let mut g_node = 0u64;
+    ffi::check(
+        unsafe {
+            ffi::ffi_node_new(
+                g_cfg_c.as_ptr(),
+                g_reg,
+                ffi::NodeCbs { event_fn: None },
+                std::ptr::null_mut(),
+                &mut g_node,
+            )
         },
-        None,
-        Registry::new(),
+        "ffi_node_new",
     )
     .unwrap();
-    let (_, g_token) = g_node.group_token_issue().unwrap();
+    // 组口令签发（cli issue_group_token 同口径；明文一次性）
+    let created: serde_json::Value = g_call(g_node, "group_token_issue", "{}");
+    let g_token = created["plaintext"].as_str().unwrap().to_string();
 
     // 等监听就绪（stability_soak wait_listen 口径）：取真实 QUIC 监听地址拼成员拨号地址
-    let g_peer = g_node.peer_id().to_string();
+    let mut g_peer = String::new();
     let mut g_addr = String::new();
     for _ in 0..150 {
-        if let Some(addr) = g_node
-            .state()
-            .listen_addrs
-            .iter()
-            .find(|a| a.contains("/quic-v1"))
+        let st = g_status(g_node);
+        if let Some(addr) = st["listen_addrs"]
+            .as_array()
+            .and_then(|a| a.iter().find(|v| v.as_str().is_some_and(|s| s.contains("/quic-v1"))))
+            .and_then(|v| v.as_str())
         {
+            g_peer = st["peer_id"].as_str().unwrap().to_string();
             // 0.0.0.0 → 环回（同机联调口径，与 runtime NewListenAddr substitute_loopback 同语义）
             g_addr = format!("{}/p2p/{}", addr.replace("/ip4/0.0.0.0/", "/ip4/127.0.0.1/"), g_peer);
             break;
@@ -205,7 +252,7 @@ async fn ac4_group_admin_then_member_face() {
     }
     assert!(!g_addr.is_empty(), "G 实例监听未就绪（3s 超时）");
 
-    let g_short = short_id_of(&g_peer).unwrap();
+    let g_short = api::short_id_of(&g_peer).unwrap();
 
     // NODE 作成员（并行下复用；join 的组是外部 G，不依赖 NODE 自身组状态）
     let m_dir = std::env::temp_dir().join(format!("ac4-member-{}", std::process::id()));
@@ -229,11 +276,12 @@ async fn ac4_group_admin_then_member_face() {
     )
     .await
     .unwrap();
-    let (g_rev, _, g_entries) = g_node.group_view();
-    assert_eq!(g_rev, rev);
-    assert!(g_entries
-        .iter()
-        .any(|e| e.owner == api::peer_id() && e.target == "127.0.0.1:19090"));
+    let gv = g_group_view(g_node);
+    assert_eq!(gv["revision"].as_u64().unwrap(), rev);
+    assert!(gv["entries"].as_array().unwrap().iter().any(|e| {
+        e["owner"].as_str() == Some(api::peer_id().as_str())
+            && e["target"].as_str() == Some("127.0.0.1:19090")
+    }));
 
     // 加入的组视图清单：实时快照（revision 与 G 一致）
     let joined = api::group_joined_views().await.unwrap();
@@ -242,7 +290,7 @@ async fn ac4_group_admin_then_member_face() {
         .find(|(id, _)| id == &g_short)
         .expect("已加入组应在清单");
     let snap = mine.1.as_ref().expect("G 在线快照可得");
-    assert_eq!(snap.revision, g_rev);
+    assert_eq!(snap.revision, gv["revision"].as_u64().unwrap());
     assert_eq!(snap.role, "member");
 
     // 成员面撤销 → G 权威视图条目下线
@@ -254,17 +302,16 @@ async fn ac4_group_admin_then_member_face() {
     .await
     .unwrap();
     assert!(rv.is_some());
-    assert!(g_node.group_view().2.is_empty());
+    assert!(g_group_view(g_node)["entries"].as_array().unwrap().is_empty());
 
     // 退出分组 → 本地条目删除（清单清空）+ G 成员表回收
     let lv = api::group_leave(g_short.clone()).await.unwrap();
     assert!(lv > 0);
     assert!(api::group_joined_views().await.unwrap().is_empty());
-    assert!(g_node
-        .group_view()
-        .1
+    let members = g_group_view(g_node)["members"].as_array().unwrap().clone();
+    assert!(members
         .iter()
-        .all(|m| m.peer_id != api::peer_id()));
+        .all(|m| m["peer_id"].as_str() != Some(api::peer_id().as_str())));
 
     let _ = std::fs::remove_dir_all(&g_dir);
 }

@@ -9,10 +9,9 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'files.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `emit_final_progress`, `init_state`, `next_id`, `open_sink`, `recv_dir_now`, `resume_key_of`, `spawn_progress`, `transfer_bus`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `FsConverter`, `ReplayRaw`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `abort`, `clone`, `describe`, `fmt`, `open`, `poll_flush`, `poll_read`, `poll_shutdown`, `poll_write`, `proto`
-// These functions are ignored (category: IgnoreBecauseExplicitAttribute): `default_recv_dir`, `init_recv_dir`, `new`, `new`, `subscribe_transfer_bus`, `test_ctx`
+// These functions are ignored because they are not marked as `pub`: `fs_open`, `init_state`, `json_call_begin`, `next_id`, `recv_dir_now`, `run_recv`, `send_loop`, `transfer_bus`, `wait_job`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `fmt`
+// These functions are ignored (category: IgnoreBecauseExplicitAttribute): `default_recv_dir`, `init_recv_dir`, `subscribe_transfer_bus`
 
 /// 更改接收目录（设置页调用；未 init 报错）
 Future<void> setRecvDir({required String dir}) =>
@@ -36,7 +35,8 @@ Future<String> fsSend({required String shortId, required String localPath}) =>
 sealed class TransferEvent with _$TransferEvent {
   const TransferEvent._();
 
-  /// 进度（100ms 轮询；bytes = 本端已发送/已接收字节）
+  /// 进度（发送=已喂入字节 / 接收=已写盘字节；接收端 total 传输中不可得填 0，
+  /// 完成时补发真实 total；接收端 job_id 同理完成后才可得，传输中为空串）
   const factory TransferEvent.progress({
     required String jobId,
     required String peer,
@@ -61,7 +61,7 @@ sealed class TransferEvent with _$TransferEvent {
     required String reason,
   }) = TransferEvent_Failed;
 
-  /// 接收端软限拒绝（512MiB；不落盘，发送端确定性失败）
+  /// 接收端软限拒绝（512MiB；流模式按已收字节数判定，不落盘，发送端确定性失败）
   const factory TransferEvent.rejected({
     required String jobId,
     required String peer,

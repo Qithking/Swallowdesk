@@ -1,35 +1,42 @@
-//! 批次③ cast 绑定包 e2e 测试（plan 批次③ TDD：帧回环/事件/deny/stop 双端/主动停止）。
+//! 批次③ cast 绑定包 e2e 测试（FFI 承载；批次③收尾从 FRB 真节点适配）。
 //!
-//! 拓扑（api 单节点约束，照抄 chat_fs.rs 模式）：A = api::init_with_ports 全局节点
-//! （绑定包 cast_provide/cast_watch/cast_stop 完整路径）；B = 外部 FabricNode（手动
-//! hub.provide 注入假帧模拟采集 / 手写观看读循环模拟 cast_watch 核心链路）。
+//! 拓扑（api 单节点约束）：A = api::init_with_ports 全局节点（cast_provide_inner/
+//! cast_watch/cast_stop/cast_stop_watch 完整路径）；B = FFI 直建外部节点（registry
+//! builtin=0 + ffi_cast_hub_new/ffi_registry_register_cast 注册 cast hub）。
 //!
-//! 方向语义：共享方 channel = 本端 short_id，观看方拨号 params=对端 short_id +
-//! op="provide" 信封（本机 viewer 消费对端 provide）。FrameSink.send 自动填 12B 头
-//! （stream=0 + seq 自增 + ts），观众端剥头后得裸载荷（seq 从 0 递增）。
+//! 断言语义与旧 FRB 版本对齐，适配差异（报告口径）：
+//! - B 端 provide 改 ffi_cast_provide 注册 channel（旧 B hub.provide），观众接入/
+//!   离开断言经 viewer_fn 观测态承接（旧 ProviderEvent 流）；
+//! - B 端观看改 ffi_open_tunnel + META 信封手写链路（旧 open_tunnel_stream），
+//!   B 收帧断言经 ffi_cast_parse_header 剥 12B 头承接；
+//! - t2 观众断开改 B 主动 ffi_session_close（旧写端 drop → EOF）；t4 会话结束
+//!   信号改 close_fn 触达或 CLOSE 帧抵达（旧 reader.next() 收敛）等价迁移。
 //!
 //! NODE 单例 runtime 约束：单 #[tokio::test] 顺序执行全部 body，禁止并发测试。
 
+use std::ffi::{c_char, c_void, CString};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use fabric::{
-    AuthConfig, CastConfig, CastHub, FabricNode, Frame, FrameKind, NodeConfig, PeerSection,
-    ProviderEvent, Registry, StreamCast, parse_frame_header, short_id_of, CAST_HEADER_LEN,
-};
-use fabric_flutter::{api, cast, files};
-use futures::{SinkExt, StreamExt};
+use fabric_flutter::{api, cast, ffi};
 
-/// 端口分配：48000 起，按 pid 分段 + 顺序递增（照抄 chat_fs.rs，各 body 间隔 24）
+const CAST_PROTO: &str = "/peercap/cast/1.0.0"; // 共享协议（cast::CAST_PROTO 同值）
+const KIND_DATA: u8 = 0x01; // 视频帧 kind
+const KIND_CLOSE: u8 = 0x02; // 会话关闭帧（SessionDataCbs data_fn 亦可能触达）
+const KIND_META: u8 = 0x05; // 角色信封（cast::KIND_META 同值）
+const CAST_HEADER_LEN: usize = 12; // 12B 帧头（stream+seq+ts u32 LE，基座口径）
+const DIAL_MS: u64 = 15_000; // 拨号超时（cast::DIAL_TIMEOUT 同值）
+
+/// 端口分配：48000 起，按 pid 分段 + 顺序递增（各 body 间隔 24 避残留）
 static PORT_SEQ: AtomicU16 = AtomicU16::new(0);
 fn next_port() -> u16 {
     let seq = PORT_SEQ.fetch_add(1, Ordering::Relaxed) as u32;
     (48000 + (std::process::id() % 300) * 24 + seq) as u16
 }
 
-/// A 实例 quic 端口（suite init 后登记；B 拨 A 构造地址用）
+/// A 实例 quic 端口（suite init 后登记；a_addr 构造用）
 static A_PORT: OnceLock<u16> = OnceLock::new();
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -38,7 +45,7 @@ fn temp_dir(tag: &str) -> PathBuf {
     d
 }
 
-/// A 的直拨地址（B 手写观看拨号用）
+/// A 的直拨地址（B cfg peers / B 出站拨号用）
 fn a_addr() -> String {
     format!(
         "/ip4/127.0.0.1/udp/{}/quic-v1/p2p/{}",
@@ -47,23 +54,128 @@ fn a_addr() -> String {
     )
 }
 
-/// op="provide" 角色信封（本机 viewer 消费对端 provide）
-fn op_provide() -> Frame {
-    Frame::new(FrameKind::Meta, 0, br#"{"op":"provide"}"#.to_vec()).unwrap()
+fn cstr(s: &str) -> CString {
+    CString::new(s).expect("测试字符串无 NUL")
 }
+
+// ---------- B 节点 JSON 查询 helper（chat_fs 同口径） ----------
+
+/// 两段式 JSON 查询（先探容量再取全文；返回去尾 NUL 的 Value）
+fn b_json(what: &str, f: impl Fn(*mut c_char, usize) -> i32) -> serde_json::Value {
+    let need = f(std::ptr::null_mut(), 0);
+    assert!(need > 0, "{what} 缓冲协商失败: rc={need}");
+    let mut buf = vec![0u8; need as usize];
+    ffi::check(f(buf.as_mut_ptr().cast(), buf.len()), what).unwrap();
+    buf.truncate(buf.len() - 1); // 去 NUL
+    serde_json::from_slice(&buf).unwrap_or_else(|e| panic!("{what} JSON 解析失败: {e}"))
+}
+
+/// B 自签临时口令（A→B 出站 AUTH 凭据，api::connect 用）
+fn b_token_create(node: u64) -> String {
+    let args = cstr(r#"{"name":"test","ttl_secs":600}"#);
+    let created = b_json("ffi_token_create", |o, c| unsafe {
+        ffi::ffi_token_create(node, args.as_ptr(), o, c)
+    });
+    created["plaintext"].as_str().expect("token plaintext").to_string()
+}
+
+/// 轮询 B 监听就绪（ac4 wait_listen 口径）→ 返回含 peer_id 的 status
+fn poll_listen_ready(node: u64) -> serde_json::Value {
+    for _ in 0..150 {
+        let st = b_json("ffi_status", |o, c| unsafe { ffi::ffi_status(node, o, c) });
+        let ready = st["listen_addrs"].as_array().is_some_and(|a| {
+            a.iter().any(|x| x.as_str().is_some_and(|s| s.contains("/quic-v1")))
+        });
+        if ready {
+            return st;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("B 节点监听未就绪（3s 超时）");
+}
+
+// ---------- B 端观测态与回调蹦床（'static 泄漏指针，进程级有效） ----------
+
+/// 共享端观测：观众接入/离开流水（true = Joined / false = Left，等价旧 ProviderEvent）
+struct BProvideObs {
+    viewers: Mutex<Vec<bool>>,
+}
+
+impl BProvideObs {
+    fn new() -> Self {
+        Self { viewers: Mutex::new(Vec::new()) }
+    }
+}
+
+/// 观看端观测：帧（kind, payload 回调期内拷贝）/ 关闭原因
+struct WatchObs {
+    frames: Mutex<Vec<(u8, Vec<u8>)>>,
+    closes: Mutex<Vec<String>>,
+}
+
+impl WatchObs {
+    fn new() -> Self {
+        Self { frames: Mutex::new(Vec::new()), closes: Mutex::new(Vec::new()) }
+    }
+}
+
+unsafe extern "C" fn b_provide_viewer(ud: *mut c_void, joined: i32, _peer: *const c_char) {
+    let obs = unsafe { &*(ud as *const BProvideObs) };
+    obs.viewers.lock().unwrap().push(joined != 0);
+}
+
+/// 反馈空实现（基座 fb 泵照常排空防缓冲积压，cast.rs provide_feedback 同口径）
+unsafe extern "C" fn b_provide_feedback(
+    _ud: *mut c_void,
+    _rtt_ms: u32,
+    _loss_ppm: u32,
+    _jitter_ms: u32,
+    _buf_ms: u32,
+) {
+}
+
+unsafe extern "C" fn b_watch_data(
+    ud: *mut c_void,
+    _session: u64,
+    kind: u8,
+    _flags: u8,
+    data: *const u8,
+    len: u32,
+) {
+    let obs = unsafe { &*(ud as *const WatchObs) };
+    let payload = if data.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(data, len as usize) }.to_vec()
+    };
+    obs.frames.lock().unwrap().push((kind, payload));
+}
+
+unsafe extern "C" fn b_watch_close(ud: *mut c_void, _session: u64, err: *const c_char) {
+    let obs = unsafe { &*(ud as *const WatchObs) };
+    let msg = if err.is_null() {
+        String::new()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(err) }.to_string_lossy().into_owned()
+    };
+    obs.closes.lock().unwrap().push(msg);
+}
+
+// ---------- B 实例装配与链路打通 ----------
 
 struct PeerB {
     short: String,
     token: String,
-    addr: String,
-    node: Arc<FabricNode>,
-    /// B 端 cast hub（body 内 provide 注册 channel = B short_id）
-    hub: Arc<CastHub>,
+    /// 节点 FFI 句柄（动作调用入参）
+    node: u64,
+    /// B 端 cast hub 句柄（b_provide 用；注册为基座 clone 非消费，RAII 随 PeerB 释放）
+    hub: ffi::handle::LightHandle,
+    _node: ffi::handle::NodeHandle,
 }
 
-/// 外部 B 实例：cast 转换器注册 + 可选预置 allow.toml（deny 用例只放行指定 proto）
-/// + 预置 A 出站凭据（chat_fs.rs 同款：B dial A 即发起 AUTH）
-async fn spawn_b(tag: &str, allow_proto: Option<&str>, a_token: &str) -> PeerB {
+/// 外部 B 实例：cast hub 注册 + 可选预置 allow.toml（deny 用例只放行指定协议）
+/// + cfg peers 预置 A 出站凭据 + 自签口令 + 监听就绪（chat_fs 装配口径 + cast）
+fn spawn_b(tag: &str, allow_proto: Option<&str>, a_token: &str) -> PeerB {
     let dir = temp_dir(tag);
     let port = next_port();
     // deny 用例才预置 allow.toml（激活文件模式 Gate）；正常用例缺省 AuthAllowGate
@@ -76,45 +188,85 @@ async fn spawn_b(tag: &str, allow_proto: Option<&str>, a_token: &str) -> PeerB {
         .unwrap();
         path
     });
-    let cfg = NodeConfig {
-        quic_port: port,
-        tcp_port: port,
-        mdns: false,
-        key_file: Some(dir.join("ed25519.key")),
-        allow_file,
-        ipc_sock: Some(dir.join("ipc.sock")),
-        auth: AuthConfig { tokens_file: Some(dir.join("tokens.toml")) },
-        peers: vec![PeerSection {
-            id: api::short_id(),
-            addr: a_addr(),
-            token: a_token.to_string(),
-            name: format!("app-{tag}"),
-        }],
-        ..NodeConfig::default()
+
+    // 测试注册表（builtin=0）：cast hub 注册（api 装配 cast::init_state 同口径）
+    let mut reg = 0u64;
+    ffi::check(unsafe { ffi::ffi_registry_new(0, &mut reg) }, "ffi_registry_new").unwrap();
+    let mut hub = 0u64;
+    ffi::check(unsafe { ffi::ffi_cast_hub_new(&mut hub) }, "ffi_cast_hub_new").unwrap();
+    ffi::check(
+        unsafe { ffi::ffi_registry_register_cast(reg, hub) },
+        "ffi_registry_register_cast",
+    )
+    .unwrap();
+    let hub = ffi::handle::LightHandle::wrap(hub);
+
+    // cfg = 基座 NodeConfig serde；peers 预置 A 凭据（B dial A 即发起 AUTH）
+    let mut cfg = serde_json::json!({
+        "quic_port": port,
+        "tcp_port": port,
+        "mdns": false,
+        "key_file": dir.join("ed25519.key").display().to_string(),
+        "ipc_sock": dir.join("ipc.sock").display().to_string(),
+        "auth": { "tokens_file": dir.join("tokens.toml").display().to_string() },
+        // 显式收口 B 临时目录（缺省落 ~/.fabric，沙箱不可写）
+        "group": { "enabled": true, "pool_file": dir.join("group_pool.toml").display().to_string() },
+        "peers": [ { "id": api::short_id(), "addr": a_addr(), "token": a_token, "name": format!("app-{tag}") } ],
+    });
+    // allow.toml 无条件收口 B 临时目录（None = 写空文件）：缺省落 ~/.fabric
+    // （沙箱不可写）→ 自动登记落盘失败，运行态重读以文件覆盖内存视图 → deny flaky；
+    // AUTH 自动登记对本目录落盘成功，Gate 语义不变
+    let allow_path = match allow_file {
+        Some(p) => p,
+        None => {
+            let p = dir.join("allow.toml");
+            std::fs::write(&p, "").unwrap();
+            p
+        }
     };
-    // B 自持 cast hub（StreamCast 显式注册，与 api 节点装配口径一致）
-    let hub = Arc::new(CastHub::new());
-    let mut registry = Registry::new();
-    registry
-        .register(Arc::new(StreamCast::with_hub(CastConfig::default(), hub.clone())))
-        .unwrap();
-    let (node, _rx) = FabricNode::new(cfg, None, registry).unwrap();
-    let short = short_id_of(&node.peer_id()).unwrap();
-    let token = node.token_create("test", 600).unwrap().1;
-    let addr = format!("/ip4/127.0.0.1/udp/{port}/quic-v1/p2p/{}", node.peer_id());
-    PeerB { short, token, addr, node, hub }
+    cfg["allow_file"] = serde_json::json!(allow_path.display().to_string());
+    let cfg_c = cstr(&cfg.to_string());
+    let mut node = 0u64;
+    ffi::check(
+        unsafe {
+            ffi::ffi_node_new(
+                cfg_c.as_ptr(),
+                reg,
+                ffi::NodeCbs { event_fn: None },
+                std::ptr::null_mut(),
+                &mut node,
+            )
+        },
+        "ffi_node_new",
+    )
+    .unwrap();
+    let reg_h = ffi::handle::RegistryHandle::wrap(reg);
+    let node_h = ffi::handle::NodeHandle::wrap(node);
+    drop(reg_h); // 成功 = 注册表已被基座消费（Drop 兜底 BAD_HANDLE 静默）
+
+    let token = b_token_create(node);
+    let st = poll_listen_ready(node);
+    let peer_id = st["peer_id"].as_str().expect("peer_id").to_string();
+    let short = api::short_id_of(&peer_id).unwrap_or_else(|| panic!("B 短码解析失败: {peer_id}"));
+    PeerB { short, token, node, hub, _node: node_h }
 }
 
-/// 打通 A↔B（双向 AUTH，chat_fs.rs link_ab 同款，注释详见彼处）
+/// 打通 A↔B（双向 AUTH，chat_fs link_ab 同款，注释详见彼处）
 async fn link_ab(tag: &str, allow_proto: Option<&str>) -> PeerB {
     let issued = api::temp_token_rotate(format!("b-{tag}"), 600).unwrap();
-    let b = spawn_b(tag, allow_proto, &issued.plaintext).await;
-    let node = api::node().unwrap();
-    node.add_credential(&b.short, &b.addr, &b.token, "swallowdesk");
-    node.dial(&b.addr).await.unwrap();
+    let b = spawn_b(tag, allow_proto, &issued.plaintext);
+    // B→A 直拨（FFI 同步调用独立线程）
+    let addr = a_addr();
+    let node = b.node;
+    tokio::task::spawn_blocking(move || {
+        let a = CString::new(addr).unwrap();
+        ffi::check(unsafe { ffi::ffi_dial(node, a.as_ptr(), DIAL_MS) }, "ffi_dial").unwrap();
+    })
+    .await
+    .unwrap();
+    // A→B 连接收口（A 持 B 口令出站 AUTH）
     api::connect(b.short.clone(), b.token.clone(), 15).await.unwrap();
-    b.node.dial(&a_addr()).await.unwrap();
-    // 等 B→A AUTH 完成：A 侧 grants 登记 B ≈ 放行就绪
+    // 等 A 侧 grants 登记 B（B→A AUTH 完成）
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         let ready = api::peers()
@@ -126,10 +278,30 @@ async fn link_ab(tag: &str, allow_proto: Option<&str>) -> PeerB {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    // 等 B 端 allow 登记 A（connect 收口语义不含反向 AUTH 竞态：A 为 Listener
+    // 侧时 A→B 方向 AUTH 由基座 add_credential 补发（异步），B 端 register_allow(A)
+    // 落地前其 Gate 空视图会拒 A 发起的业务子流；B 临时目录可写 → 落盘成功即
+    // 补发完成的可靠信号）
+    let me = api::peer_id();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let ents = b_json("ffi_allow_entries", |o, c| unsafe {
+            ffi::ffi_allow_entries(b.node, o, c)
+        });
+        let ready = ents.as_array().is_some_and(|a| {
+            a.iter().any(|e| e.get("peer").and_then(|p| p.as_str()) == Some(me.as_str()))
+        });
+        if ready || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     b
 }
 
-/// 按时间窗收集事件（照抄 chat_fs.rs recv_some）
+// ---------- 通用 helper ----------
+
+/// 按时间窗收集事件（broadcast 无历史；Lagged 跳过错失消息）
 async fn recv_some<T: Clone>(
     rx: &mut tokio::sync::broadcast::Receiver<T>,
     want: usize,
@@ -151,27 +323,131 @@ async fn recv_some<T: Clone>(
     got
 }
 
-/// B 手写观看（协议级模拟 cast_watch 核心链路）：拨 A + op=provide 信封，
-/// 返回读写端（B 作为观众：读 provider 帧下行，可选发 16B 反馈帧上行）
-async fn b_watch_a(b: &PeerB, a_short: &str) -> fabric::SessionIo {
-    let mut io = b
-        .node
-        .open_tunnel_stream(&a_addr(), cast::CAST_PROTO, a_short, Duration::from_secs(15))
-        .await
+/// B provide 注册（基座泵经自身 runtime 投递，spawn_blocking 与生产路径同口径）；
+/// 返回 FrameSink 句柄 guard（推帧用 raw()，Drop → ffi_handle_free）
+async fn b_provide(b: &PeerB, obs: &'static BProvideObs) -> ffi::handle::LightHandle {
+    let hub = b.hub.raw();
+    let channel = cstr(&b.short); // channel = 本端 short_id（共享方口径）
+    let cbs = ffi::CastProvideCbs {
+        feedback_fn: Some(b_provide_feedback),
+        viewer_fn: Some(b_provide_viewer),
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut sink = 0u64;
+        ffi::check(
+            unsafe {
+                ffi::ffi_cast_provide(
+                    hub,
+                    channel.as_ptr(),
+                    cbs,
+                    obs as *const BProvideObs as *mut c_void,
+                    &mut sink,
+                )
+            },
+            "ffi_cast_provide",
+        )
         .unwrap();
-    io.writer.send(op_provide()).await.unwrap();
-    io
+        ffi::handle::LightHandle::wrap(sink)
+    })
+    .await
+    .unwrap()
 }
+
+/// FrameSink 推裸帧（12B 头由基座 FrameSink 填；FFI 同步调用独立线程）
+async fn sink_push(sink: u64, data: &[u8]) {
+    let data = data.to_vec();
+    tokio::task::spawn_blocking(move || {
+        ffi::check(
+            unsafe { ffi::ffi_cast_sink_push(sink, data.as_ptr(), data.len() as u32) },
+            "ffi_cast_sink_push",
+        )
+        .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// B 手写观看（协议级模拟 cast_watch 核心链路）：ffi_open_tunnel 拨 A + META
+/// op=provide 信封（cast::cast_watch write_meta 同口径）；返回会话句柄
+/// （B 作为观众收 Data 帧 / 结束信号）
+async fn b_watch_a(b: &PeerB, obs: &'static WatchObs, a_short: &str) -> u64 {
+    let node = b.node;
+    let addr = cstr(&a_addr());
+    let proto = cstr(CAST_PROTO);
+    let target = cstr(a_short);
+    let cbs = ffi::SessionDataCbs { data_fn: Some(b_watch_data), close_fn: Some(b_watch_close) };
+    // 裸指针不可跨线程：转 usize 传递，闭包内还原（'static 泄漏指针，进程级有效）
+    let ud_addr = obs as *const WatchObs as usize;
+    let sess = tokio::task::spawn_blocking(move || {
+        let mut s = 0u64;
+        ffi::check(
+            unsafe {
+                ffi::ffi_open_tunnel(
+                    node,
+                    addr.as_ptr(),
+                    proto.as_ptr(),
+                    target.as_ptr(),
+                    DIAL_MS,
+                    cbs,
+                    ud_addr as *mut c_void,
+                    &mut s,
+                )
+            },
+            "ffi_open_tunnel",
+        )
+        .unwrap();
+        s
+    })
+    .await
+    .unwrap();
+    session_write(sess, KIND_META, 0, br#"{"op":"provide"}"#.to_vec()).await;
+    sess
+}
+
+/// 出站会话写一帧（FFI 同步调用独立线程）
+async fn session_write(sess: u64, kind: u8, flags: u8, payload: Vec<u8>) {
+    tokio::task::spawn_blocking(move || {
+        ffi::check(
+            unsafe { ffi::ffi_session_write(sess, kind, flags, payload.as_ptr(), payload.len() as u32) },
+            "ffi_session_write",
+        )
+        .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// 出站会话主动关闭（FFI 同步调用独立线程；String 参数跨 spawn_blocking）
+async fn session_close(sess: u64, reason: String) {
+    tokio::task::spawn_blocking(move || {
+        let r = CString::new(reason).unwrap();
+        ffi::check(unsafe { ffi::ffi_session_close(sess, r.as_ptr()) }, "ffi_session_close")
+            .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// 轮询观测态取首个 Data 帧（回调线程异步落）
+async fn wait_frame(obs: &WatchObs, dur: Duration) -> (u8, Vec<u8>) {
+    let deadline = tokio::time::Instant::now() + dur;
+    loop {
+        if let Some(f) = obs.frames.lock().unwrap().iter().find(|(k, _)| *k == KIND_DATA) {
+            return f.clone();
+        }
+        assert!(tokio::time::Instant::now() < deadline, "等待 B 端帧超时");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+// ---------- suite 与 body ----------
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cast_e2e_suite() {
-    // A = api 全局单节点（测试进程内 init 一次）；fs 接收目录指到 temp（api 装配 files）
-    let recv = temp_dir("recv");
-    std::fs::create_dir_all(&recv).unwrap();
-    files::init_recv_dir(recv);
+    // A = api 全局单节点（测试进程内 init 一次）
     let a_dir = temp_dir("a");
     let pa = next_port();
-    let info = api::init_with_ports(Some(a_dir.to_string_lossy().to_string()), pa, pa, None)
+    let info = api::init_with_ports(Some(a_dir.display().to_string()), pa, pa, None)
         .await
         .unwrap();
     let _ = A_PORT.set(info.quic_port);
@@ -186,16 +462,17 @@ async fn cast_e2e_suite() {
 /// t1 帧回环：B provide 注入假帧 → A cast_watch（绑定包读循环剥头）→ 帧流 seq 递增
 async fn body_frame_loopback() {
     let b = link_ab("cast-ok", None).await;
-    // B 注册 channel（=B short_id）：A 拨号 params=B short_id 命中
-    let (sink, _fb, _ev) = b.hub.provide(&b.short).unwrap();
+    let prov_obs: &'static BProvideObs = Box::leak(Box::new(BProvideObs::new()));
+    // B 注册 channel（=B short_id）：A 拨号 target=B short_id 命中
+    let sink = b_provide(&b, prov_obs).await;
     let mut frames = cast::subscribe_frame_bus().unwrap();
 
     cast::cast_watch(b.short.clone()).await.unwrap();
     // 等 A 读循环 + B 端观众会话 subscribe 完成（broadcast 无历史，防丢首帧）
     tokio::time::sleep(Duration::from_millis(200)).await;
-    sink.send(b"frame-0".to_vec()).unwrap();
-    sink.send(b"frame-1".to_vec()).unwrap();
-    sink.send(b"frame-2".to_vec()).unwrap();
+    sink_push(sink.raw(), b"frame-0").await;
+    sink_push(sink.raw(), b"frame-1").await;
+    sink_push(sink.raw(), b"frame-2").await;
 
     let got = recv_some(&mut frames, 3, Duration::from_secs(10)).await;
     assert_eq!(got.len(), 3, "应收到 3 帧，实际 {}", got.len());
@@ -210,26 +487,41 @@ async fn body_frame_loopback() {
 /// A 收 ViewerJoined{B} + B 收到帧 → B 主动断开 → A 收 ViewerLeft{B}
 async fn body_viewer_events() {
     let b = link_ab("cast-ev", None).await;
-    // 订阅先行（cast_provide_inner 内 ViewerJoined 由事件循环 publish，防丢）
+    let watch_obs: &'static WatchObs = Box::leak(Box::new(WatchObs::new()));
+    // 订阅先行（cast_provide_inner 内 ViewerJoined 由事件泵 publish，防丢）
     let mut events = cast::subscribe_cast_bus().unwrap();
-    // A provide（tier=None 只注册不采集，测试注入假帧）
-    let sink = cast::cast_provide_inner(None).await.unwrap().unwrap();
+    // A provide（tier=None 只注册不采集，测试注入假帧；sink 句柄保活至 body 尾）
+    let sink =
+        ffi::handle::LightHandle::wrap(cast::cast_provide_inner(None).await.unwrap().unwrap());
     let a_short = api::short_id();
 
     // B 手写观看 + 等观众会话就绪后注入一帧
-    let mut io = b_watch_a(&b, &a_short).await;
+    let sess = b_watch_a(&b, watch_obs, &a_short).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    sink.send(b"ev-frame".to_vec()).unwrap();
-    // B 收帧：12B 头（seq=0）+ 裸载荷
-    let f = tokio::time::timeout(Duration::from_secs(5), io.reader.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(f.kind, FrameKind::Data);
-    let (_, seq, _) = parse_frame_header(&f.payload).unwrap();
-    assert_eq!(seq, 0);
-    assert_eq!(&f.payload[CAST_HEADER_LEN..], b"ev-frame");
+    sink_push(sink.raw(), b"ev-frame").await;
+    // B 收帧：kind=Data + 12B 头（seq=0）+ 裸载荷
+    let (kind, payload) = wait_frame(watch_obs, Duration::from_secs(5)).await;
+    assert_eq!(kind, KIND_DATA, "B 观众应收 Data 帧");
+    assert!(payload.len() > CAST_HEADER_LEN, "帧应含 12B 头: {} B", payload.len());
+    let mut stream = 0u32;
+    let mut seq = 0u32;
+    let mut ts = 0u32;
+    ffi::check(
+        unsafe {
+            ffi::ffi_cast_parse_header(
+                payload.as_ptr(),
+                payload.len() as u32,
+                &mut stream,
+                &mut seq,
+                &mut ts,
+            )
+        },
+        "ffi_cast_parse_header",
+    )
+    .unwrap();
+    let _ = (stream, ts); // 本用例只断言 seq（头解析投影经绑定包帧流在 t1 覆盖）
+    assert_eq!(seq, 0, "首帧 seq 应为 0");
+    assert_eq!(&payload[CAST_HEADER_LEN..], b"ev-frame", "剥 12B 头后裸载荷应一致");
 
     // A 收 ViewerJoined（共享方弹窗提示）
     let got = recv_some(&mut events, 1, Duration::from_secs(5)).await;
@@ -240,8 +532,9 @@ async fn body_viewer_events() {
         got[0]
     );
 
-    // B 主动断开（写端 drop → provider 会话 EOF 退出）→ A 收 ViewerLeft
-    drop(io);
+    // B 主动断开（ffi_session_close → provider 会话退出；旧写端 drop EOF 等价迁移）
+    // → A 收 ViewerLeft
+    session_close(sess, "viewer done".to_string()).await;
     let got = recv_some(&mut events, 1, Duration::from_secs(5)).await;
     assert_eq!(got.len(), 1, "实际 {got:?}");
     assert!(
@@ -269,35 +562,40 @@ async fn body_cast_watch_deny() {
 }
 
 /// t4 cast_stop 双端停止（AC-4）：A provide → B 观看收帧 → A cast_stop（注销
-/// channel → 观众会话广播 Closed）→ B 读循环退出 + A 收 ViewerLeft
+/// channel → 观众会话广播 Closed）→ B 收结束信号 + A 收 ViewerLeft
 async fn body_stop_provider() {
     let b = link_ab("cast-stop", None).await;
+    let watch_obs: &'static WatchObs = Box::leak(Box::new(WatchObs::new()));
     // 订阅先行防丢 ViewerJoined
     let mut events = cast::subscribe_cast_bus().unwrap();
-    let sink = cast::cast_provide_inner(None).await.unwrap().unwrap();
+    let sink =
+        ffi::handle::LightHandle::wrap(cast::cast_provide_inner(None).await.unwrap().unwrap());
     let a_short = api::short_id();
 
-    let mut io = b_watch_a(&b, &a_short).await;
+    let sess = b_watch_a(&b, watch_obs, &a_short).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
-    sink.send(b"stop-frame".to_vec()).unwrap();
-    let f = tokio::time::timeout(Duration::from_secs(5), io.reader.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(f.kind, FrameKind::Data, "B 观看就绪旁证");
+    sink_push(sink.raw(), b"stop-frame").await;
+    let (kind, _) = wait_frame(watch_obs, Duration::from_secs(5)).await;
+    assert_eq!(kind, KIND_DATA, "B 观看就绪旁证");
 
-    // A cast_stop：采集标志 + hub.take_provider → B 观众会话退出
-    // tier=None 注入的 sink 由测试释放——等价生产采集循环退出时的 Sender drop
-    // （broadcast 任一克隆存活则观众帧流不 EOF，run_provider 永不退出）
+    // A cast_stop：采集标志 + hub.take_provider → B 观众会话退出；
+    // tier=None 注入的 sink 由测试释放——等价生产采集循环退出时的句柄释放
+    // （cast_stop 后基座可能已清 sink 句柄，重释 BAD_HANDLE 静默安全）
     cast::cast_stop().unwrap();
     drop(sink);
-    // B 读循环收 EOF 或 CLOSE（子流塌陷）
-    let ended = tokio::time::timeout(Duration::from_secs(5), io.reader.next()).await.unwrap();
-    assert!(
-        ended.is_none() || matches!(&ended, Some(Ok(f)) if f.kind == FrameKind::Close),
-        "B 应收会话结束信号，实际 {ended:?}"
-    );
+    // B 收会话结束信号（CLOSE 帧抵达或 close_fn 触达；旧 reader.next() 收敛
+    // EOF/CLOSE 的宽松口径等价迁移）
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let ended = loop {
+        let ok = !watch_obs.closes.lock().unwrap().is_empty()
+            || watch_obs.frames.lock().unwrap().iter().any(|(k, _)| *k == KIND_CLOSE);
+        if ok || tokio::time::Instant::now() >= deadline {
+            break ok;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(ended, "B 应收会话结束信号（CLOSE 帧或 close_fn）");
+
     // A 收齐 Joined + Left（Left 为 cast_stop 双端停止的共享方侧事件）
     let got = recv_some(&mut events, 2, Duration::from_secs(5)).await;
     assert_eq!(got.len(), 2, "实际 {got:?}");
@@ -307,31 +605,37 @@ async fn body_stop_provider() {
         "实际 {:?}",
         got[1]
     );
+    let _ = sess; // 会话随 provider 注销塌陷（close_fn 已触达即观测）
 }
 
 /// t5 cast_stop_watch 主动停止（AC-4 对端路径）：B provide → A cast_watch 收帧 →
 /// A cast_stop_watch（发 CLOSE）→ B（provider）收 ViewerLeft + A 不上抛 WatchEnded
 async fn body_stop_watch() {
     let b = link_ab("cast-stopw", None).await;
-    let (sink, _fb, mut b_ev) = b.hub.provide(&b.short).unwrap();
+    let prov_obs: &'static BProvideObs = Box::leak(Box::new(BProvideObs::new()));
+    let sink = b_provide(&b, prov_obs).await;
     let mut frames = cast::subscribe_frame_bus().unwrap();
     let mut events = cast::subscribe_cast_bus().unwrap();
 
     cast::cast_watch(b.short.clone()).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
-    sink.send(b"sw-frame".to_vec()).unwrap();
+    sink_push(sink.raw(), b"sw-frame").await;
     let got = recv_some(&mut frames, 1, Duration::from_secs(5)).await;
     assert_eq!(got.len(), 1, "A 观看收帧旁证，实际 {got:?}");
     assert_eq!(got[0].data, b"sw-frame".to_vec());
 
-    // A 主动停止观看 → 读循环发 CLOSE → B 会话退出 → ViewerLeft
+    // A 主动停止观看 → 读循环发 CLOSE → B 会话退出 → viewer_fn 记离开
     cast::cast_stop_watch(b.short.clone()).await.unwrap();
-    // B 侧先收接入事件（观看拨入时入队），再等停止后的 ViewerLeft
-    let ev = tokio::time::timeout(Duration::from_secs(5), b_ev.recv()).await.unwrap().unwrap();
-    assert!(matches!(ev, ProviderEvent::ViewerJoined { .. }), "接入事件: {ev:?}");
-    let ev = tokio::time::timeout(Duration::from_secs(5), b_ev.recv()).await.unwrap().unwrap();
-    assert!(matches!(ev, ProviderEvent::ViewerLeft { .. }), "实际 {ev:?}");
-    // A 主动路径不应上抛 WatchEnded（cast.rs 收尾 is_some 防双事件口径）
+    // B 侧先收接入事件（观看拨入时泵入队），再等停止后的离开
+    // （旧 ProviderEvent::ViewerJoined 再 ViewerLeft 序列等价迁移）
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while prov_obs.viewers.lock().unwrap().len() < 2 {
+        assert!(tokio::time::Instant::now() < deadline, "B 应收接入+离开两条观众事件");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let viewers = prov_obs.viewers.lock().unwrap().clone();
+    assert_eq!(viewers, vec![true, false], "应先 ViewerJoined 再 ViewerLeft，实际 {viewers:?}");
+    // A 主动路径不应上抛 WatchEnded（cast.rs 收尾表条目先行移除防双事件口径）
     let got = recv_some(&mut events, 1, Duration::from_secs(2)).await;
     assert!(got.is_empty(), "主动停止不应产生 WatchEnded: {got:?}");
 }

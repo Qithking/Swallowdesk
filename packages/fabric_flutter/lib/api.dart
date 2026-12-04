@@ -9,10 +9,10 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'api.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `ensure_member_conn`, `group_peers_load_from`, `group_peers_load`, `group_peers_save`, `member_snapshot`, `min_opt`, `peer_addr_of`, `quad_dto`, `session_dto`, `short_of`, `src_used_of`, `status_dto`
+// These functions are ignored because they are not marked as `pub`: `cjson`, `cstr`, `dirs_fabric_dir`, `ensure_member_conn`, `event_trampoline`, `group_peers_load_from`, `group_peers_load`, `group_peers_save`, `json_call_act`, `json_call`, `member_snapshot`, `min_opt`, `new_registry`, `peer_addr_of`, `quad_dto`, `session_dto`, `short_of`, `spawn_task`, `status_dto`, `usage_ttl_opt`, `usage_views_of`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `EventBus`, `GroupPeerFile`, `GroupPeerRec`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`
-// These functions are ignored (category: IgnoreBecauseExplicitAttribute): `grants_tree`, `group_entries_dto`, `group_members_dto`, `init_with_ports`, `node`, `out_stats_tree`, `peer_id_of_addr`, `shares_tree`, `use_stats_tree`
+// These functions are ignored (category: IgnoreBecauseExplicitAttribute): `grants_tree`, `group_entries_dto`, `group_members_dto`, `init_with_ports`, `node`, `out_stats_tree`, `peer_id_of_addr`, `shares_tree`, `short_id_of`, `use_stats_tree`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`, `new`, `publish`, `subscribe`
 
 /// 初始化基座节点（进程内自起，桌面端标准形态 R3）：data_dir 缺省 `~/.fabric`。
@@ -72,11 +72,10 @@ Future<TokenDto> tokenFixedSet({
 /// 一步式：mDNS 发现等待（known_peers 中 short_id 命中即得对端地址；2026-12-01 用户
 /// 决策移除地址输入——设备代码 id 为唯一对接凭证、不限局域网，requirement §11 2.7；
 /// v1 实现同网段 mDNS 发现，跨网段 rendezvous 属后续批次）→ 登记出站凭据（short_id
-/// 索引）→ dial →
-/// 等待 AUTH 验证。出站验证由基座自动发起（ConnectionEstablished → run_auth_client，
-/// 凭据按对端短 id 命中才发起）。断连事实走事件总线订阅（口令错时对端验证失败快速
-/// 断连，Connected 可能一闪而过，轮询 peer_state 会错过瞬态——auth_flow
-/// TC-F-AUTH-02 同口径）。
+/// 索引）→ dial（FFI spawn_blocking，内部 block_on）→ 等待 AUTH 验证。出站验证由
+/// 基座自动发起（ConnectionEstablished → run_auth_client，凭据按对端短 id 命中才发起）。
+/// 断连事实走事件总线订阅（口令错时对端验证失败快速断连，Connected 可能一闪而过，
+/// 轮询 peer_state 会错过瞬态——auth_flow TC-F-AUTH-02 同口径）。
 /// 错误段位：AUTH-001 = 口令被拒（对端验证失败断连）；NET-001 = 同网段未发现 /
 /// 对端不可达 / 超时。成功返回对端完整 PeerId（recents 记录与联调断言用）。
 Future<String> connect({
@@ -160,8 +159,6 @@ Future<TokenCreated> groupRotate() =>
 Future<GroupViewDto> groupMyView() =>
     RustLib.instance.api.crateApiGroupMyView();
 
-/// 入组（成员）：addr 须含 /p2p/ 段 → 凭据登记 + group_peers.toml 落盘（幂等 upsert）
-/// → dial → AUTH（通过即自动入组 4.7.3）→ 快照返回（组 id = G 短 id）
 /// 入组（成员面）：凭组口令 + G 地址 → AUTH 通过自动入组（4.7.3）→ 快照。
 /// addr 为空走发现驱动（connect 阶段1 同款：组短 id 反查 known_peers，UI 凭组 id 入组）；
 /// 显式地址直拨（双实例联调）。成功后条目落盘 group_peers.toml（重启重连）。

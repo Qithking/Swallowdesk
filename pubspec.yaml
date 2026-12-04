@@ -73,6 +73,27 @@ flutter:
   # the material Icons class.
   uses-material-design: true
 
+  # 2026-12-03 三端 UI 对齐：打包统一字体（Noto Sans SC = 思源黑体同源，
+  # JetBrains Mono 等宽），macOS/Windows/Linux 渲染一致；
+  # 运行时 fontFamily 统一 SwallowSans / SwallowMono（见 theme.dart）
+  fonts:
+    - family: SwallowSans
+      fonts:
+        - asset: assets/fonts/NotoSansSC-Regular.otf
+        - asset: assets/fonts/NotoSansSC-Medium.otf
+          weight: 500
+        - asset: assets/fonts/NotoSansSC-Bold.otf
+          weight: 700
+    - family: SwallowMono
+      fonts:
+        - asset: assets/fonts/JetBrainsMono-Regular.ttf
+        - asset: assets/fonts/JetBrainsMono-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/JetBrainsMono-SemiBold.ttf
+          weight: 600
+        - asset: assets/fonts/JetBrainsMono-Bold.ttf
+          weight: 700
+
   # To add assets to your application, add an assets section, like this:
   # assets:
   #   - images/a_dot_burr.jpeg

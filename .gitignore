@@ -50,3 +50,6 @@ app.*.map.json
 
 # Rust 构建产物（绑定包 cdylib workspace，迁移 2026-12-03）
 /target/
+
+# 基座 fabric-ffi 静态库（构建产物，经 scripts/build_fabric_ffi.sh 拷入，批次 2）
+native/fabric_flutter/vendor/

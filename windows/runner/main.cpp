@@ -25,9 +25,11 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
   FlutterWindow window(project);
+  // 2026-12-03 三端 UI 对齐：初始尺寸对齐 macOS（1180×760），标题统一产品名；
+  // 居中由 Dart 侧 WindowOptions.center 保证
   Win32Window::Point origin(10, 10);
-  Win32Window::Size size(1280, 720);
-  if (!window.Create(L"swallowdesk", origin, size)) {
+  Win32Window::Size size(1180, 760);
+  if (!window.Create(L"Swallowdesk", origin, size)) {
     return EXIT_FAILURE;
   }
   window.SetQuitOnClose(true);

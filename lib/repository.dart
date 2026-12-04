@@ -5,6 +5,7 @@
 /// 演示数据源并显式标注（演示断层处理原则：禁止静默混用）。
 library;
 
+import 'dart:io' show File, Platform; // 三端 dylib 加载链（平台判定 + exe 目录拼接）
 import 'dart:typed_data' show Uint8List; // CastFrameView 帧载荷类型
 
 import 'package:fabric_flutter/fabric_flutter.dart' as fab;
@@ -684,15 +685,29 @@ class FabricRepository implements AppRepository {
     _libReady = true;
   }
 
-  /// macOS 动态库加载链：bundle Frameworks（@executable_path 展开，dlopen 原生
-  /// 支持）→ 裸名兜底 → framework 形态兜底（Windows/Linux 产物矩阵属批次⑧）
+  /// 三端动态库加载链（2026-12-03 三端 CI 前置；加载逻辑已覆盖三端，
+  /// Windows/Linux 的 dylib 产物来源随 137 基座通用二进制落地）：
+  /// - macOS：bundle Frameworks（@executable_path 展开，dlopen 原生支持）→
+  ///   裸名兜底 → framework 形态兜底
+  /// - Windows：exe 同目录显式拼接（LoadLibrary 搜索序含应用目录，双保险）→ 裸名
+  /// - Linux：bundle/lib（RPATH $ORIGIN/lib；DynamicLibrary.open 不展开
+  ///   $ORIGIN，需按 resolvedExecutable 显式拼接）→ 裸名兜底
   frb.ExternalLibrary _openDylib() {
-    const stem = 'libfabric_flutter.dylib';
-    const candidates = [
-      '@executable_path/../Frameworks/$stem',
-      stem,
-      'fabric_flutter.framework/fabric_flutter',
-    ];
+    final exeDir = File(Platform.resolvedExecutable).parent.path;
+    final List<String> candidates;
+    switch (Platform.operatingSystem) {
+      case 'windows':
+        candidates = ['$exeDir/fabric_flutter.dll', 'fabric_flutter.dll'];
+      case 'linux':
+        candidates = ['$exeDir/lib/libfabric_flutter.so', 'libfabric_flutter.so'];
+      default: // macos
+        const stem = 'libfabric_flutter.dylib';
+        candidates = [
+          '@executable_path/../Frameworks/$stem',
+          stem,
+          'fabric_flutter.framework/fabric_flutter',
+        ];
+    }
     Object? last;
     for (final path in candidates) {
       try {
@@ -701,7 +716,9 @@ class FabricRepository implements AppRepository {
         last = e;
       }
     }
-    throw StateError('基座动态库未找到（$candidates），请先运行 scripts/build_macos_dylib.sh：$last');
+    // macOS 本地开发引导保留；Win/Linux 的 dylib 归位见 CI 方案（.work/）
+    final hint = Platform.isMacOS ? '，请先运行 scripts/build_macos_dylib.sh' : '';
+    throw StateError('基座动态库未找到（$candidates）$hint：$last');
   }
 
   @override

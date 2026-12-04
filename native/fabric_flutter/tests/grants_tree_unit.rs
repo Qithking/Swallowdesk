@@ -4,8 +4,8 @@
 //! 即无入口"死锁；方向过滤只列 out 使反向拨入（in）的共享端无动作入口。PF v1.7
 //! AUTH 握手双向交换 capabilities 后，子行改由对端能力驱动 + 记账 merge。
 
-use fabric::{GroupUsageAgg, PeerView, SessionView};
 use fabric_flutter::api::grants_tree;
+use fabric_flutter::ffi::dto::{GroupUsageAgg, PeerView, SessionView};
 
 /// PeerView 构造 helper（缺省字段按运行态最小集）
 fn pv(peer_id: &str, direction: &str, capabilities: Vec<String>) -> PeerView {

@@ -9,28 +9,29 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'cast.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `capture_loop`, `cast_bus`, `cast_state`, `encode_frame`, `frame_bus`, `init_state`, `spawn_capture`, `tier_params`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CastState`, `ProvideHandle`, `WatchHandle`
+// These functions are ignored because they are not marked as `pub`: `capture_loop`, `cast_bus`, `cast_state`, `encode_frame`, `frame_bus`, `init_state`, `provide_feedback`, `provide_viewer`, `remove_watch`, `spawn_capture`, `tier_params`, `watch_in_close`, `watch_in_data`, `write_meta`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CastState`, `ProvideHandle`, `WatchCtx`, `WatchHandle`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `fmt`, `fmt`
-// These functions are ignored (category: IgnoreBecauseExplicitAttribute): `cast_provide_inner`, `subscribe_cast_bus`, `subscribe_frame_bus`, `test_ctx`
+// These functions are ignored (category: IgnoreBecauseExplicitAttribute): `cast_provide_inner`, `subscribe_cast_bus`, `subscribe_frame_bus`
 
 /// 开启屏幕共享（决议 1 档位：0=480p@10 / 1=720p@15 / 2=1080p@15）。
-/// 注册 channel（=本端 short_id）+ 启动采集循环直入 FrameSink；观众接入/断开
+/// 注册 channel（=本端 short_id）+ 启动采集循环直入基座 FrameSink；观众接入/断开
 /// 经事件流上抛（ViewerJoined/ViewerLeft，决议 4 弹窗提示）。
 Future<void> castProvide({required int tier}) =>
     RustLib.instance.api.crateCastCastProvide(tier: tier);
 
-/// 停止屏幕共享（stop 双端停止：注销 channel → frames Sender drop →
-/// 既有观众会话广播 Closed 退出；采集循环随标志退出）
+/// 停止屏幕共享（stop 双端停止：注销 channel → 既有观众会话广播 Closed 退出；
+/// sink 句柄随 Handle 释放，FrameSink drop → 泵收敛；采集循环随标志退出）
 Future<void> castStop() => RustLib.instance.api.crateCastCastStop();
 
 /// 观看对端屏幕（决议 4：Gate allow 直接可看、无请求-同意信令）。
-/// 拨号对端（params=channel=对端 short_id）发 op="provide" 信封，
-/// 帧经读循环剥 12B 头后推帧流（subscribe_cast_frames 渲染）。
+/// 拨号对端（target=channel=对端 short_id）发 META 信封 `{"op":"provide"}`，
+/// DATA 帧经 ffi_cast_parse_header 剥 12B 头后推帧流（subscribe_cast_frames 渲染）。
 Future<void> castWatch({required String shortId}) =>
     RustLib.instance.api.crateCastCastWatch(shortId: shortId);
 
-/// 停止观看（stop 双端停止的对端主动路径：notify 读循环发 CLOSE → 对端退出）
+/// 停止观看（stop 双端停止的对端主动路径：ffi_session_close 发 CLOSE →
+/// 对端退出 → ViewerLeft 双端停止；表条目先行移除，收尾事件不上抛）
 Future<void> castStopWatch({required String shortId}) =>
     RustLib.instance.api.crateCastCastStopWatch(shortId: shortId);
 

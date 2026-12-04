@@ -1,31 +1,41 @@
-//! cast 绑定包（plan 批次③）：`/peercap/cast/1.0.0` 上层屏幕共享（桌面三平台统一）。
+//! cast 绑定包（批次③）：`/peercap/cast/1.0.0` 上层屏幕共享（桌面三平台统一，FFI 承载）。
 //!
 //! 方向语义（基座 StreamCast，PF v1.6 §8.7.3）：
-//! - 共享方（被看端）：cast_provide 注册 channel（=本端 short_id）+ 采集帧直入 FrameSink，
-//!   被动等观众拨入（对端发 op="provide" 信封）；ViewerJoined/Left 经事件流上抛（决议 4 弹窗）
-//! - 观看方：cast_watch 拨号对端（params=channel=对端 short_id）发 op="provide" 信封，
-//!   自管读循环剥 12B 帧头后经帧流推 Dart（Image.memory 渲染）；
-//!   cast_stop_watch 发 CLOSE → 对端会话退出 → ViewerLeft 双端停止（AC-4）；
+//! - 共享方（被看端）：cast_provide 经 ffi_cast_provide 注册 channel（=本端 short_id），
+//!   观众接入/断开由基座 ev 泵经 viewer_fn 回调上抛（决议 4 弹窗）；采集线程经
+//!   ffi_cast_sink_push 推裸 JPEG 帧（12B 头由基座 FrameSink 填）。
+//! - 观看方：cast_watch 经 ffi_open_tunnel 拨号对端（target=channel=对端 short_id），
+//!   发 META 信封 `{"op":"provide"}`（本机 viewer 消费对端 provide——基座 StreamCast
+//!   run() 口径核实：对端 run_provider 接 channel=params，op="watch" 是对端 provider
+//!   主动拨入推流路径，观看方拨号恒发 op="provide"）；DATA 帧经 ffi_cast_parse_header
+//!   剥 12B 头后推帧流（Image.memory 渲染）；cast_stop_watch 发 CLOSE → 对端退出
+//!   → ViewerLeft 双端停止（AC-4）。观看端不反馈帧（run_provider 空闲踢基于
+//!   反馈帧超时——旧行为等价保持）。
 //!
 //! 档位（决议 1）：0=480p@10fps / 1=720p@15fps（默认）/ 2=1080p@15fps，JPEG q70。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ffi::{c_char, c_void};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use fabric::{
-    CastConfig, CastHub, Frame, FrameKind, FrameSink, Limits, PeerId, ProviderEvent, Registry,
-    SessionCtx, SessionStats, StreamCast, parse_frame_header, short_id_of, CAST_HEADER_LEN,
-};
-use futures::{SinkExt, StreamExt};
-use tokio::sync::Notify;
-
+use crate::api::{cstr, node, peer_addr_of, short_id_of};
 use crate::bus::Bus;
+use crate::ffi::{self, CastProvideCbs, SessionDataCbs, handle::LightHandle};
 use crate::frb_generated::StreamSink;
 
 /// 协议名（基座 StreamCast 注册名；Gate target=channel 名模式）
 pub const CAST_PROTO: &str = "/peercap/cast/1.0.0";
+
+/// 帧类型（ffi/mod.rs SessionDataCbs 注释口径）：META = 角色信封
+pub(crate) const KIND_META: u8 = 0x05;
+
+/// 12B 帧头长（stream u32 + seq u32 + ts_ms u32 LE；基座 CAST_HEADER_LEN）
+const CAST_HEADER_LEN: usize = 12;
+
+/// 成功码（ffi/mod.rs 未导出常量，数值口径与基座 error.rs 对齐）
+const FFI_OK: i32 = 0;
 
 /// 出站拨号/会话建立超时
 const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -73,26 +83,41 @@ static CAST_BUS: OnceLock<Bus<CastEventDto>> = OnceLock::new();
 /// 观看方向帧总线（读循环 → Dart 帧流）
 static FRAME_BUS: OnceLock<Bus<CastFrameDto>> = OnceLock::new();
 
+/// 观看会话共享态（会话级，SessionDataCbs ud = Arc 托管引用：open_tunnel 前先行装配，
+/// close_fn 首次触发经 Arc::from_raw 释放；peer 供帧 from 字段归属）
+struct WatchCtx {
+    /// 共享方设备代码（CastFrameDto.from / WatchEnded.peer）
+    peer: String,
+    /// 基座会话句柄（写方向/主动关闭；0 = 未登记/已拆除）
+    session: AtomicU64,
+    /// 会话已关闭（close_fn 幂等释放 + 事件去重判据）
+    closed: AtomicBool,
+}
+
+/// 观看会话表条目（cast_stop_watch 取会话句柄主动关闭）
+struct WatchHandle {
+    /// 会话共享态（与回调 ud 同源）
+    ctx: Arc<WatchCtx>,
+}
+
 /// 本端共享句柄（provide 中）
 struct ProvideHandle {
     /// channel 名（=本端 short_id）
     channel: String,
     /// 采集循环停止标志
     stop: Arc<AtomicBool>,
-}
-
-/// 观看会话表条目（停止信号；writer 在读循环内持锁）
-struct WatchHandle {
-    /// 停止信号（cast_stop_watch notify → 读循环发 CLOSE 后退出）
-    stop: Arc<Notify>,
+    /// 基座 FrameSink 句柄（RAII 保活不读取：cast_stop 时随句柄 Drop → ffi_handle_free；
+    /// tier=None 测试路径所有权移交调用方，此处为 None）
+    #[allow(dead_code)]
+    sink: Option<LightHandle>,
 }
 
 struct CastState {
-    /// 与 StreamCast 转换器共享的 hub（provide 注册、观众事件/反馈来源）
-    hub: Arc<CastHub>,
+    /// 基座 CastHub 句柄（进程级永驻，与节点同生命周期；注册时被基座消费引用）
+    hub: LightHandle,
     /// 本端共享句柄（None = 未共享）
     provide: Mutex<Option<ProvideHandle>>,
-    /// 本端观看表（peer → 停止信号）
+    /// 本端观看表（peer → 会话态）
     watches: Mutex<HashMap<String, WatchHandle>>,
 }
 
@@ -113,16 +138,41 @@ fn cast_state() -> anyhow::Result<Arc<CastState>> {
         .ok_or_else(|| anyhow::anyhow!("基座节点未初始化，请先调用 init"))
 }
 
+// ---------- 共享方回调（ud = null：静态总线自足，无悬垂面） ----------
+
+/// 观众接入/断开（基座 ev 泵回调线程，须快速返回）；joined 非零 = 接入
+unsafe extern "C" fn provide_viewer(_ud: *mut c_void, joined: i32, peer: *const c_char) {
+    let Ok(p) = unsafe { std::ffi::CStr::from_ptr(peer) }.to_str() else { return };
+    let peer = short_id_of(p).unwrap_or_else(|| p.to_string());
+    cast_bus().publish(if joined != 0 {
+        CastEventDto::ViewerJoined { peer }
+    } else {
+        CastEventDto::ViewerLeft { peer }
+    });
+}
+
+/// 反馈空实现（v1 不展示延迟；基座 fb 泵照常排空防缓冲积压）
+unsafe extern "C" fn provide_feedback(
+    _ud: *mut c_void,
+    _rtt_ms: u32,
+    _loss_ppm: u32,
+    _jitter_ms: u32,
+    _buf_ms: u32,
+) {
+}
+
 // ---------- init 注册 ----------
 
-/// init 注册入口（api.rs init_with_ports 装配时调用）：CastHub 自持注入 StreamCast
-/// （核实结论 b：Registry::builtin 的 StreamCast 内部 hub 不可得，必须 with_hub 自持）
-pub(crate) fn init_state(registry: &mut Registry) -> anyhow::Result<()> {
-    let hub = Arc::new(CastHub::new());
-    let conv = StreamCast::with_hub(CastConfig::default(), hub.clone());
-    registry
-        .register(Arc::new(conv))
-        .map_err(|e| anyhow::anyhow!("cast 转换器注册失败: {e}"))?;
+/// init 注册入口（api.rs init_with_ports 装配时调用）：基座 CastHub + StreamCast 注入。
+/// hub 句柄进程级永驻（CastState 持 RAII，进程退出随状态释放）。
+pub(crate) fn init_state(registry: u64) -> anyhow::Result<()> {
+    let mut hub = 0u64;
+    ffi::check(unsafe { ffi::ffi_cast_hub_new(&mut hub) }, "ffi_cast_hub_new")?;
+    let hub = LightHandle::wrap(hub);
+    ffi::check(
+        unsafe { ffi::ffi_registry_register_cast(registry, hub.raw()) },
+        "ffi_registry_register_cast",
+    )?;
     CAST_STATE
         .set(Arc::new(CastState {
             hub,
@@ -136,156 +186,215 @@ pub(crate) fn init_state(registry: &mut Registry) -> anyhow::Result<()> {
 // ---------- 共享方（被看端） ----------
 
 /// 开启屏幕共享（决议 1 档位：0=480p@10 / 1=720p@15 / 2=1080p@15）。
-/// 注册 channel（=本端 short_id）+ 启动采集循环直入 FrameSink；观众接入/断开
+/// 注册 channel（=本端 short_id）+ 启动采集循环直入基座 FrameSink；观众接入/断开
 /// 经事件流上抛（ViewerJoined/ViewerLeft，决议 4 弹窗提示）。
 pub async fn cast_provide(tier: u32) -> anyhow::Result<()> {
-    cast_provide_inner(Some(tier)).await?;
-    Ok(())
+    cast_provide_inner(Some(tier)).await.map(|_| ())
 }
 
-/// 内部装配（tier=None 时只注册不采集，供测试注入假帧 / 本地预览扩展）
+/// 内部装配（tier=None 时只注册不采集，供测试注入假帧 / 本地预览扩展；
+/// 返回基座 FrameSink 裸句柄，所有权移交调用方——ffi_handle_free 释放）
 #[flutter_rust_bridge::frb(ignore)]
-pub async fn cast_provide_inner(tier: Option<u32>) -> anyhow::Result<Option<FrameSink>> {
+pub async fn cast_provide_inner(tier: Option<u32>) -> anyhow::Result<Option<u64>> {
     let st = cast_state()?;
-    let mut g = st.provide.lock().unwrap();
-    if g.is_some() {
-        anyhow::bail!("本端已在屏幕共享中（cast_stop 后可重新开启）");
-    }
     let channel = crate::api::short_id();
-    let (sink, mut fb_rx, mut ev_rx) =
-        st.hub.provide(&channel).map_err(|e| anyhow::anyhow!("cast channel 注册失败: {e}"))?;
+    let channel_c = cstr(&channel)?;
     let stop = Arc::new(AtomicBool::new(false));
-    // 观众接入/断开事件 → 事件总线（PeerId → short_id 字符串）
-    tokio::spawn(async move {
-        loop {
-            let ev = match ev_rx.recv().await {
-                Some(ev) => ev,
-                None => break, // channel 关闭（hub.provide 接收端已取走或丢弃）
-            };
-            match ev {
-                ProviderEvent::ViewerJoined { peer } => {
-                    cast_bus().publish(CastEventDto::ViewerJoined {
-                        peer: short_id_of(peer.as_str())
-                            .unwrap_or_else(|| peer.as_str().to_string()),
-                    });
-                }
-                ProviderEvent::ViewerLeft { peer } => {
-                    cast_bus().publish(CastEventDto::ViewerLeft {
-                        peer: short_id_of(peer.as_str())
-                            .unwrap_or_else(|| peer.as_str().to_string()),
-                    });
-                }
-            }
+    // 占位防并发注册（查重语义保持）；guard 不跨 await（FRB wrap_async 要求 future Send）
+    {
+        let mut g = st.provide.lock().unwrap();
+        if g.is_some() {
+            anyhow::bail!("本端已在屏幕共享中（cast_stop 后可重新开启）");
         }
-    });
-    // 反馈通道排空（v1 不展示延迟，防 64 缓冲满）
-    tokio::spawn(async move {
-        while fb_rx.recv().await.is_some() {}
-    });
-    // sink 单一所有权：tier=Some 采集独占（Ok(None)）；tier=None 测试注入独占（Ok(Some)）
+        *g = Some(ProvideHandle { channel: channel.clone(), stop: stop.clone(), sink: None });
+    }
+    // 共享端注册（ffi_cast_provide 内部 block_on 建 ev/fb 泵 → spawn_blocking）；
+    // ud = null：viewer_fn/feedback_fn 均不引用 ud，无悬垂面
+    let hub_raw = st.hub.raw();
+    let cbs = CastProvideCbs {
+        feedback_fn: Some(provide_feedback),
+        viewer_fn: Some(provide_viewer),
+    };
+    let sink = tokio::task::spawn_blocking(move || {
+        let mut sink = 0u64;
+        let rc = unsafe {
+            ffi::ffi_cast_provide(hub_raw, channel_c.as_ptr(), cbs, std::ptr::null_mut(), &mut sink)
+        };
+        ffi::check(rc, "ffi_cast_provide")?;
+        anyhow::Ok(sink)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("cast 注册任务失败: {e}"));
+    let sink = match sink {
+        Ok(Ok(s)) => s,
+        Err(e) | Ok(Err(e)) => {
+            *st.provide.lock().unwrap() = None; // 注册失败回滚占位（可重试）
+            return Err(e);
+        }
+    };
     match tier {
         Some(t) => {
             spawn_capture(sink, t, stop.clone());
-            *g = Some(ProvideHandle { channel, stop });
+            *st.provide.lock().unwrap() =
+                Some(ProvideHandle { channel, stop, sink: Some(LightHandle::wrap(sink)) });
             Ok(None)
         }
         None => {
-            *g = Some(ProvideHandle { channel, stop });
-            Ok(Some(sink))
+            *st.provide.lock().unwrap() = Some(ProvideHandle { channel, stop, sink: None });
+            Ok(Some(sink)) // 所有权移交调用方（测试注入路径）
         }
     }
 }
 
-/// 停止屏幕共享（stop 双端停止：注销 channel → frames Sender drop →
-/// 既有观众会话广播 Closed 退出；采集循环随标志退出）
+/// 停止屏幕共享（stop 双端停止：注销 channel → 既有观众会话广播 Closed 退出；
+/// sink 句柄随 Handle 释放，FrameSink drop → 泵收敛；采集循环随标志退出）
 pub fn cast_stop() -> anyhow::Result<()> {
     let st = cast_state()?;
     let Some(handle) = st.provide.lock().unwrap().take() else {
         return Ok(()); // 幂等：未共享时无操作
     };
     handle.stop.store(true, Ordering::Release);
-    st.hub.take_provider(&handle.channel);
+    let channel_c = cstr(&handle.channel)?;
+    // 返回值是结果语义非错误码：1 = 本机持有并已拆，0 = 不持有（基座 stream_cast 口径）
+    let taken =
+        unsafe { ffi::ffi_cast_take_provider(st.hub.raw(), channel_c.as_ptr()) };
+    anyhow::ensure!(taken == 0 || taken == 1, "ffi_cast_take_provider 失败: rc={taken}");
+    drop(handle); // sink 句柄 RAII 释放
     Ok(())
 }
 
 // ---------- 观看方 ----------
 
 /// 观看对端屏幕（决议 4：Gate allow 直接可看、无请求-同意信令）。
-/// 拨号对端（params=channel=对端 short_id）发 op="provide" 信封，
-/// 帧经读循环剥 12B 头后推帧流（subscribe_cast_frames 渲染）。
+/// 拨号对端（target=channel=对端 short_id）发 META 信封 `{"op":"provide"}`，
+/// DATA 帧经 ffi_cast_parse_header 剥 12B 头后推帧流（subscribe_cast_frames 渲染）。
 pub async fn cast_watch(short_id: String) -> anyhow::Result<()> {
     let st = cast_state()?;
     if st.watches.lock().unwrap().contains_key(&short_id) {
         anyhow::bail!("已在观看 {short_id} 的屏幕");
     }
-    let node = crate::api::node()?;
-    let addr = crate::api::peer_addr_of(&node, &short_id, DIAL_TIMEOUT).await?;
-    // 出站拨号：发起方 Gate 判定（proto=cast，target=channel=对端 short_id）
-    let io = node
-        .open_tunnel_stream(&addr, CAST_PROTO, &short_id, DIAL_TIMEOUT)
-        .await
-        .map_err(|e| anyhow::anyhow!("拨号 {short_id} 失败: {e}"))?;
-    // 角色信封：op=provide（本机 viewer 消费对端 provide；基座 StreamCast::open 读首帧定角色）
-    let mut writer = io.writer;
-    let op = Frame::new(FrameKind::Meta, 0, br#"{"op":"provide"}"#.to_vec())
-        .map_err(|e| anyhow::anyhow!("cast 信封构造失败: {e}"))?;
-    writer.send(op).await.map_err(|e| anyhow::anyhow!("cast 信封发送失败: {e}"))?;
-    // 停止信号登记 + 读循环接管（writer move 进循环，停止时发 CLOSE 双端退出）
-    let stop = Arc::new(Notify::new());
-    st.watches.lock().unwrap().insert(short_id.clone(), WatchHandle { stop: stop.clone() });
-    let peer = short_id.clone();
-    let st = st.clone(); // 读循环持 Arc 访问观看表（对端断开或停止时清理登记）
-    tokio::spawn(async move {
-        let mut reason = "对端断开".to_string();
-        let mut writer = writer;
-        let mut reader = io.reader;
-        loop {
-            let item = tokio::select! {
-                item = reader.next() => item,
-                _ = stop.notified() => {
-                    reason = "已停止观看".to_string();
-                    // CLOSE 立即通知对端（run_provider 退出 → ViewerLeft 上抛，双端停止）
-                    if let Ok(f) = Frame::close("停止观看") {
-                        let _ = writer.send(f).await;
-                    }
-                    break;
-                }
-            };
-            match item {
-                Some(Ok(frame)) => match frame.kind {
-                    FrameKind::Close => {
-                        reason = "对端停止共享".to_string();
-                        break;
-                    }
-                    FrameKind::Data if frame.payload.len() >= CAST_HEADER_LEN => {
-                        // 12B 头（stream+seq+ts_ms）后即 JPEG payload；头解析失败整帧丢弃
-                        if let Some((_, seq, _)) = parse_frame_header(&frame.payload) {
-                            frame_bus().publish(CastFrameDto {
-                                from: peer.clone(),
-                                seq,
-                                data: frame.payload[CAST_HEADER_LEN..].to_vec(),
-                            });
-                        }
-                    }
-                    _ => {}
-                },
-                Some(Err(_)) => break,
-                None => break,
-            }
-        }
-        // 会话收尾：仅当表条目仍在（非 cast_stop_watch 主动路径）时上抛结束事件
-        if st.watches.lock().unwrap().remove(&peer).is_some() {
-            cast_bus().publish(CastEventDto::WatchEnded { peer, reason });
-        }
+    let node = node()?;
+    let addr = peer_addr_of(node, &short_id, DIAL_TIMEOUT).await?;
+    // 出站会话：ud = WatchCtx Arc 托管引用（open_tunnel 前先行装配，帧可在
+    // 返回前到达；close_fn 首次触发释放）。裸指针以 usize 跨 spawn_blocking。
+    let ctx = Arc::new(WatchCtx {
+        peer: short_id.clone(),
+        session: AtomicU64::new(0),
+        closed: AtomicBool::new(false),
     });
+    let ud = Arc::into_raw(ctx.clone()) as *mut WatchCtx as *mut c_void as usize;
+    let cbs = SessionDataCbs { data_fn: Some(watch_in_data), close_fn: Some(watch_in_close) };
+    let (a, p, t) = (cstr(&addr)?, cstr(CAST_PROTO)?, cstr(&short_id)?);
+    // last_error 是线程局部：须在产生 rc 的同线程取回（spawn_blocking 跨线程读恒为空）；
+    // 句柄在闭包内声明并返回带出（u64 是 Copy，外层变量经 move 捕获的是副本，写不回去）
+    let (rc, last, sess) = tokio::task::spawn_blocking(move || unsafe {
+        let mut sess = 0u64;
+        let rc = ffi::ffi_open_tunnel(
+            node, a.as_ptr(), p.as_ptr(), t.as_ptr(),
+            DIAL_TIMEOUT.as_millis() as u64, cbs, ud as *mut c_void, &mut sess,
+        );
+        (rc, ffi::last_error(), sess)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("观看任务失败: {e}"))?;
+    anyhow::ensure!(rc == 0, "拨号 {short_id} 失败: rc={rc}（{last}）");
+    ctx.session.store(sess, Ordering::SeqCst);
+    st.watches.lock().unwrap().insert(short_id.clone(), WatchHandle { ctx: ctx.clone() });
+    // 角色信封（META 帧）：op=provide（本机 viewer 消费对端 provide；基座口径核实）。
+    // 失败收尾：主动关会话（未登记表条目，close_fn 查表无条目 → 无事件，等价旧路径）
+    if let Err(e) = write_meta(sess).await {
+        let _ = tokio::task::spawn_blocking(move || unsafe {
+            ffi::ffi_session_close(sess, b"cast watch setup\0".as_ptr().cast())
+        })
+        .await;
+        return Err(e);
+    }
     Ok(())
 }
 
-/// 停止观看（stop 双端停止的对端主动路径：notify 读循环发 CLOSE → 对端退出）
+/// 会话写一帧（ffi_session_write 内部 block_on → spawn_blocking）
+async fn write_meta(sess: u64) -> anyhow::Result<()> {
+    let envelope: &[u8] = br#"{"op":"provide"}"#;
+    let payload = envelope.to_vec();
+    let rc = tokio::task::spawn_blocking(move || unsafe {
+        ffi::ffi_session_write(sess, KIND_META, 0, payload.as_ptr(), payload.len() as u32)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("cast 信封发送失败: {e}"))?;
+    ffi::check(rc, "ffi_session_write").map_err(|e| anyhow::anyhow!("cast 信封发送失败: {e}"))
+}
+
+/// 观看读回调（基座泵线程，须快速返回）：DATA 剥 12B 头推帧流；CLOSE 上抛结束事件
+unsafe extern "C" fn watch_in_data(
+    ud: *mut c_void, _session: u64, kind: u8, _flags: u8, data: *const u8, len: u32,
+) {
+    let ctx = unsafe { &*(ud as *const WatchCtx) };
+    if kind == 0x02 {
+        // 对端 CLOSE（对端停止共享）：上抛结束事件（cast_stop_watch 主动路径已
+        // 先移除表条目，此处查表以表为准，与旧读循环 remove 判据等价）
+        if remove_watch(&ctx.peer) {
+            cast_bus().publish(CastEventDto::WatchEnded {
+                peer: ctx.peer.clone(),
+                reason: "对端停止共享".to_string(),
+            });
+        }
+        return;
+    }
+    if kind != 0x01 || data.is_null() || (len as usize) < CAST_HEADER_LEN {
+        return;
+    }
+    // 12B 头（stream+seq+ts_ms LE）后即 JPEG payload；头解析失败整帧丢弃
+    let (mut _stream, mut seq, mut _ts) = (0u32, 0u32, 0u32);
+    let rc = unsafe { ffi::ffi_cast_parse_header(data, len, &mut _stream, &mut seq, &mut _ts) };
+    if rc != FFI_OK {
+        return;
+    }
+    let payload = unsafe { std::slice::from_raw_parts(data.add(CAST_HEADER_LEN), (len as usize) - CAST_HEADER_LEN) };
+    frame_bus().publish(CastFrameDto {
+        from: ctx.peer.clone(),
+        seq,
+        data: payload.to_vec(),
+    });
+}
+
+/// 观看会话关闭回调（EOF/本地拆除/对端断开；幂等释放 ud 托管引用）
+unsafe extern "C" fn watch_in_close(ud: *mut c_void, _session: u64, _err: *const c_char) {
+    let ctx = unsafe { &*(ud as *const WatchCtx) };
+    // 首次关闭才释放托管引用（close_fn 可能多次触达时防双 from_raw）
+    if !ctx.closed.swap(true, Ordering::SeqCst) {
+        drop(unsafe { Arc::from_raw(ud as *const WatchCtx) });
+    }
+    // 会话终结（表条目仍在 = 非主动停止路径）：上抛结束事件
+    if ctx.session.swap(0, Ordering::SeqCst) != 0 && remove_watch(&ctx.peer) {
+        cast_bus().publish(CastEventDto::WatchEnded {
+            peer: ctx.peer.clone(),
+            reason: "对端断开".to_string(),
+        });
+    }
+}
+
+/// 观看表移除（返回 true = 本调用移除，非 cast_stop_watch 已先行）
+fn remove_watch(peer: &str) -> bool {
+    match CAST_STATE.get() {
+        Some(st) => st.watches.lock().unwrap().remove(peer).is_some(),
+        None => false,
+    }
+}
+
+/// 停止观看（stop 双端停止的对端主动路径：ffi_session_close 发 CLOSE →
+/// 对端退出 → ViewerLeft 双端停止；表条目先行移除，收尾事件不上抛）
 pub async fn cast_stop_watch(short_id: String) -> anyhow::Result<()> {
     let st = cast_state()?;
-    if let Some(h) = st.watches.lock().unwrap().remove(&short_id) {
-        h.stop.notify_one();
+    let Some(h) = st.watches.lock().unwrap().remove(&short_id) else {
+        return Ok(()); // 幂等：未观看时无操作
+    };
+    let sess = h.ctx.session.swap(0, Ordering::SeqCst);
+    if sess != 0 {
+        let reason = b"stop watch\0";
+        let _ = tokio::task::spawn_blocking(move || unsafe {
+            ffi::ffi_session_close(sess, reason.as_ptr().cast())
+        })
+        .await;
     }
     Ok(())
 }
@@ -346,7 +455,7 @@ fn tier_params(tier: u32) -> (u32, u32) {
 }
 
 /// 启动采集线程（同步循环：Capturer 阻塞取帧 + 编码，不经 async runtime）
-fn spawn_capture(sink: FrameSink, tier: u32, stop: Arc<AtomicBool>) {
+fn spawn_capture(sink: u64, tier: u32, stop: Arc<AtomicBool>) {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     {
         let (target_h, fps) = tier_params(tier);
@@ -366,10 +475,11 @@ fn spawn_capture(sink: FrameSink, tier: u32, stop: Arc<AtomicBool>) {
     }
 }
 
-/// 采集循环（桌面三平台）：xcap 截屏（RGBA 直出）+ 等比缩放 → JPEG q70 → FrameSink
+/// 采集循环（桌面三平台）：xcap 截屏（RGBA 直出）+ 等比缩放 → JPEG q70 →
+/// ffi_cast_sink_push 推裸帧（12B 头由基座 FrameSink 填）
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn capture_loop(
-    sink: FrameSink,
+    sink: u64,
     target_h: u32,
     fps: u32,
     stop: Arc<AtomicBool>,
@@ -391,9 +501,12 @@ fn capture_loop(
             Err(e) => break Err(anyhow::anyhow!("截屏失败（macOS 需屏幕录制授权）: {e}")),
         };
         let jpeg = encode_frame(&rgba, target_h)?;
-        // broadcast 无活跃 receiver（观众尚未接入）时 send 必 Err——属常态而非
-        // 注销信号，丢帧继续采集待观众；cast_stop 经 stop 标志在循环头退出
-        let _ = sink.send(jpeg);
+        // 推送失败（缓冲满/cast_stop 已注销）属常态而非采集错误——丢帧继续；
+        // cast_stop 经 stop 标志在循环头退出
+        let _ = ffi::check(
+            unsafe { ffi::ffi_cast_sink_push(sink, jpeg.as_ptr(), jpeg.len() as u32) },
+            "ffi_cast_sink_push",
+        );
         std::thread::sleep(interval);
     }
 }
@@ -419,20 +532,4 @@ fn encode_frame(rgba: &image::RgbaImage, target_h: u32) -> anyhow::Result<Vec<u8
         enc.encode(rgba.as_raw(), w, h, ExtendedColorType::Rgba8)?;
     }
     Ok(out)
-}
-
-// ---------- 测试辅助 ----------
-
-/// 会话上下文构造（duplex 测试共用；peer 不合法时 short_id_of 走 fallback）
-#[flutter_rust_bridge::frb(ignore)]
-pub fn test_ctx(peer: &str, proto: &str, params: &str) -> SessionCtx {
-    SessionCtx {
-        session_id: 1,
-        peer: PeerId::new(peer.to_string()),
-        proto: proto.to_string(),
-        params: params.to_string(),
-        limits: Limits::default(),
-        stats: Arc::new(SessionStats::default()),
-        on_violation: None,
-    }
 }

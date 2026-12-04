@@ -1,27 +1,37 @@
 //! 绑定注解层（FR-BIND-01）：进程内自起基座节点 + 全局单节点（ADR Option A）。
 //!
-//! 生命周期：`init()` 一次装配 `FabricNode`（缺省 Gate = AuthAllowGate：口令 + allow 准入），
-//! 存入 `OnceLock` 后全 API 共享；事件 Receiver 由消费任务接管防堵事件循环
-//! （批次②升级为 broadcast 分发）。DTO 手写在本文件（NodeEventDto 等批次②补充）。
+//! 生命周期：`init()` 一次装配基座节点（缺省 Gate = AuthAllowGate：口令 + allow 准入），
+//! 经 C ABI FFI（批次③：fabric path 依赖切换为静态链接 fabric-ffi）创建，句柄存
+//! `OnceLock` 后全 API 共享；节点事件由基座事件泵常驻推送（回调 → broadcast 分发）。
+//! DTO 手写在本文件；FFI JSON 形状权威 = 基座 ffi/dto.rs（本地镜像 crate::ffi::dto）。
 
+use std::ffi::{c_char, c_void, CString};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use fabric::{
-    short_id_of, AllowEntry, AuthConfig, FabricNode, GroupConfig, GroupEntry, GroupMember,
-    GroupRole, GroupUsageAgg, NodeConfig, NodeEvent, PeerSection, PeerView, Registry, SessionView,
-    SharedState, TokenRecord,
-};
+use sha2::{Digest, Sha256};
 
-/// 全局单节点（一个应用进程一个基座节点，ADR Option A）
-static NODE: OnceLock<Arc<FabricNode>> = OnceLock::new();
+use crate::ffi::{self, dto as fdto};
+
+/// 全局单节点（一个应用进程一个基座节点，ADR Option A；句柄 RAII，Drop = 停机）
+static NODE: OnceLock<ffi::handle::NodeHandle> = OnceLock::new();
 /// 本机短 id（init 时算一次缓存，避免每次 SHA-256 重算）
 static SHORT_ID: OnceLock<String> = OnceLock::new();
 /// 全局事件总线（init 装配；subscribe_events 与未来多消费者共用）
 static EVENT_BUS: OnceLock<EventBus> = OnceLock::new();
 /// data_dir 保存点（init 记录；group_peers.toml 等绑定层自管文件的父目录）
 static FABRIC_DIR: OnceLock<PathBuf> = OnceLock::new();
+/// 宿主 runtime 句柄（init 时存入；FFI 回调线程不在宿主 reactor 上下文，
+/// 各模块在回调里 spawn 读循环任务须经此 Handle）
+static RT: OnceLock<tokio::runtime::Handle> = OnceLock::new();
+
+/// 宿主 reactor 上下文 spawn（FFI 回调线程专用；init 前不存在 Handle，直接放弃）
+pub(crate) fn spawn_task<F: std::future::Future<Output = ()> + Send + 'static>(fut: F) {
+    if let Some(h) = RT.get() {
+        let _ = h.spawn(fut);
+    }
+}
 
 /// init 装配结果（身份面 + 监听端口）
 #[derive(Clone)]
@@ -89,8 +99,8 @@ pub struct TokenDto {
     pub created_at: u64,
 }
 
-impl From<TokenRecord> for TokenDto {
-    fn from(rec: TokenRecord) -> Self {
+impl From<fdto::TokenRecord> for TokenDto {
+    fn from(rec: fdto::TokenRecord) -> Self {
         Self {
             id: rec.id,
             name: rec.name,
@@ -108,8 +118,8 @@ pub struct TokenCreated {
     pub plaintext: String,
 }
 
-impl From<&PeerView> for PeerDto {
-    fn from(v: &PeerView) -> Self {
+impl From<&fdto::PeerView> for PeerDto {
+    fn from(v: &fdto::PeerView) -> Self {
         Self {
             short_id: v.short_id.clone(),
             peer_id: v.peer_id.clone(),
@@ -123,7 +133,7 @@ impl From<&PeerView> for PeerDto {
     }
 }
 
-fn session_dto(s: &SessionView) -> SessionDto {
+fn session_dto(s: &fdto::SessionView) -> SessionDto {
     SessionDto {
         proto: s.proto.clone(),
         direction: s.direction.clone(),
@@ -133,7 +143,7 @@ fn session_dto(s: &SessionView) -> SessionDto {
     }
 }
 
-/// 基座事件（Dart 映射面，FR-BIND-04 消费面）：六变体与 NodeEvent 一一对应。
+/// 基座事件（Dart 映射面，FR-BIND-04 消费面）：七变体与基座 NodeEvent 一一对应。
 /// 上下线变体仅携带 peer_id——触发器原则：事件只驱动 Dart 侧重拉快照，不携带状态。
 #[derive(Debug, Clone)]
 pub enum NodeEventDto {
@@ -172,51 +182,33 @@ pub enum NodeEventDto {
     },
 }
 
-impl From<NodeEvent> for NodeEventDto {
-    fn from(ev: NodeEvent) -> Self {
+impl From<fdto::NodeEvent> for NodeEventDto {
+    fn from(ev: fdto::NodeEvent) -> Self {
         match ev {
-            NodeEvent::PeerConnected(p) => Self::PeerConnected {
-                peer_id: p.as_str().to_string(),
-            },
-            NodeEvent::PeerDisconnected(p) => Self::PeerDisconnected {
-                peer_id: p.as_str().to_string(),
-            },
-            NodeEvent::StreamInbound { peer, proto } => Self::StreamInbound {
-                peer_id: peer.as_str().to_string(),
+            fdto::NodeEvent::PeerConnected(p) => Self::PeerConnected { peer_id: p },
+            fdto::NodeEvent::PeerDisconnected(p) => Self::PeerDisconnected { peer_id: p },
+            fdto::NodeEvent::StreamInbound { peer, proto } => Self::StreamInbound {
+                peer_id: peer,
                 proto,
             },
-            NodeEvent::Violation { peer, kind, count } => Self::Violation {
-                peer_id: peer.as_str().to_string(),
-                kind,
-                count,
-            },
-            NodeEvent::SessionClosed {
-                peer,
-                proto,
-                reason,
-                bytes_tx,
-                bytes_rx,
-            } => Self::SessionClosed {
-                peer_id: peer.as_str().to_string(),
-                proto,
-                reason,
-                bytes_tx,
-                bytes_rx,
-            },
-            NodeEvent::AddressChanged(addrs) => Self::AddressChanged { addrs },
-            NodeEvent::PeerVerified(p) => Self::PeerVerified {
-                peer_id: p.as_str().to_string(),
-            },
+            fdto::NodeEvent::Violation { peer, kind, count } => {
+                Self::Violation { peer_id: peer, kind, count }
+            }
+            fdto::NodeEvent::SessionClosed { peer, proto, reason, bytes_tx, bytes_rx } => {
+                Self::SessionClosed { peer_id: peer, proto, reason, bytes_tx, bytes_rx }
+            }
+            fdto::NodeEvent::AddressChanged(addrs) => Self::AddressChanged { addrs },
+            fdto::NodeEvent::PeerVerified(p) => Self::PeerVerified { peer_id: p },
         }
     }
 }
 
-/// 事件总线（批次②）：节点 mpsc 单消费 → broadcast 多订阅者分发。
+/// 事件总线（批次②）：节点事件泵单回调 → broadcast 多订阅者分发。
 /// lag 容错靠订阅方重拉全量快照兜底（触发器原则），Rust 侧只保证不炸不断流。
 #[flutter_rust_bridge::frb(ignore)]
 #[derive(Clone)]
 pub struct EventBus {
-    tx: tokio::sync::broadcast::Sender<NodeEvent>,
+    tx: tokio::sync::broadcast::Sender<fdto::NodeEvent>,
 }
 
 impl EventBus {
@@ -226,19 +218,19 @@ impl EventBus {
     }
 
     /// 新开一个订阅者（broadcast 语义：各自独立缓冲，互不影响）
-    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<NodeEvent> {
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<fdto::NodeEvent> {
         self.tx.subscribe()
     }
 
     /// 发布事件（无订阅者时 send 返回 Err，忽略即可）
-    pub fn publish(&self, event: NodeEvent) {
+    pub fn publish(&self, event: fdto::NodeEvent) {
         let _ = self.tx.send(event);
     }
 }
 
-fn status_dto(s: &SharedState) -> StatusDto {
+fn status_dto(s: fdto::NodeState) -> StatusDto {
     StatusDto {
-        peer_id: s.peer_id.clone(),
+        peer_id: s.peer_id,
         quic_port: s.quic_port,
         tcp_port: s.tcp_port,
         connections_active: s.connections_active as u32,
@@ -246,28 +238,83 @@ fn status_dto(s: &SharedState) -> StatusDto {
         sessions_active: s.sessions_active as u32,
         total_bytes_tx: s.total_bytes_tx,
         total_bytes_rx: s.total_bytes_rx,
-        listen_addrs: s.listen_addrs.clone(),
+        listen_addrs: s.listen_addrs,
     }
 }
 
-/// 取全局节点（未 init 时报错；chat/fs 拨号路径与测试共用）
-/// （frb ignore：Arc<FabricNode> 不可跨 FFI，Dart 走顶层 api 函数；pub 供集成测试直接操作节点）
+// ---------- FFI 调用辅助 ----------
+
+/// FFI JSON 查询两段式：out=NULL 协商所需字节数 → 分配复调 → DTO 反序列化。
+/// 仅限幂等查询——探询本身就是一次真实调用，非幂等动作（签发/撤销/轮换/登记）
+/// 会被执行两次且二次结果值可能翻转（bool/Option），缓冲协商随之失配；
+/// 动作型一律走 json_call_act。仅限基座纯同步函数；
+/// 异步动作（dial/wait/组 client）须包 spawn_blocking（ffi/mod.rs 约束）。
 #[flutter_rust_bridge::frb(ignore)]
-pub fn node() -> anyhow::Result<Arc<FabricNode>> {
+pub(crate) fn json_call<T: serde::de::DeserializeOwned>(
+    what: &str,
+    mut call: impl FnMut(*mut c_char, usize) -> i32,
+) -> anyhow::Result<T> {
+    let need = call(std::ptr::null_mut(), 0);
+    anyhow::ensure!(need > 0, "{what} 缓冲协商失败: rc={need}");
+    let mut buf = vec![0u8; need as usize];
+    ffi::check(call(buf.as_mut_ptr().cast(), buf.len()), what)?;
+    buf.truncate(buf.len() - 1); // 去掉 NUL
+    Ok(serde_json::from_slice(&buf)?)
+}
+
+/// 动作型 FFI JSON 调用（单次调用，禁用两段式探询——探询即真实执行动作，
+/// 重复执行会使结果值翻转或重复签发，见 json_call 注释）。预分配 4KiB 缓冲，
+/// 结果超限以 rc=-3 明确失败（动作型返回值均为小 JSON，无静默截断风险）。
+#[flutter_rust_bridge::frb(ignore)]
+pub(crate) fn json_call_act<T: serde::de::DeserializeOwned>(
+    what: &str,
+    mut call: impl FnMut(*mut c_char, usize) -> i32,
+) -> anyhow::Result<T> {
+    const CAP: usize = 4 * 1024;
+    let mut buf = vec![0u8; CAP];
+    ffi::check(call(buf.as_mut_ptr().cast(), CAP), what)?;
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(CAP);
+    Ok(serde_json::from_slice(&buf[..len])?)
+}
+
+/// serde Value → C 入参字符串（语句内即用即弃，调用方须在同表达式内取 as_ptr）
+#[flutter_rust_bridge::frb(ignore)]
+pub(crate) fn cjson(v: &serde_json::Value) -> anyhow::Result<CString> {
+    CString::new(serde_json::to_vec(v)?).map_err(|_| anyhow::anyhow!("入参含 NUL"))
+}
+
+/// C 入参字符串（&str 直转）
+#[flutter_rust_bridge::frb(ignore)]
+pub(crate) fn cstr(s: &str) -> anyhow::Result<CString> {
+    CString::new(s).map_err(|_| anyhow::anyhow!("字符串含 NUL: {s}"))
+}
+
+/// PeerId → 设备代码（基座 short_id_of 语义本地复刻：sha256(bs58_decode(peer)) 前 8 字节 hex）。
+/// 解析失败（非法 PeerId）返回 None，调用方按需回退。（frb ignore：不进 Dart 绑定面，
+/// pub 供集成测试双实例拓扑取外部节点短码）
+#[flutter_rust_bridge::frb(ignore)]
+pub fn short_id_of(peer: &str) -> Option<String> {
+    let raw = bs58::decode(peer).into_vec().ok()?;
+    let digest = Sha256::digest(&raw);
+    Some(digest[..8].iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// 取全局节点裸句柄（未 init 时报错；chat/fs/rc 拨号路径与测试共用）
+/// （frb ignore：句柄 u64 可跨 FFI；pub 供集成测试直接操作节点）
+#[flutter_rust_bridge::frb(ignore)]
+pub fn node() -> anyhow::Result<u64> {
     NODE.get()
-        .cloned()
+        .map(|h| h.raw())
         .ok_or_else(|| anyhow::anyhow!("基座节点未初始化，请先调用 init"))
 }
 
 /// 按 short_id 反查对端拨号地址（connect phase1 同款轮询；对端拨入登记后可达）
-pub(crate) async fn peer_addr_of(
-    node: &Arc<FabricNode>,
-    short_id: &str,
-    timeout: Duration,
-) -> anyhow::Result<String> {
+pub(crate) async fn peer_addr_of(node: u64, short_id: &str, timeout: Duration) -> anyhow::Result<String> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        for (pid, addrs) in node.known_peers() {
+        let known: fdto::KnownPeers =
+            json_call("ffi_known_peers", |o, c| unsafe { ffi::ffi_known_peers(node, o, c) })?;
+        for (pid, addrs) in known {
             if short_id_of(&pid).as_deref() == Some(short_id) {
                 if let Some(a) = addrs.first() {
                     return Ok(if a.contains("/p2p/") {
@@ -281,8 +328,17 @@ pub(crate) async fn peer_addr_of(
         if tokio::time::Instant::now() >= deadline {
             anyhow::bail!("未发现设备 {short_id}（known_peers 无匹配）");
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// 事件泵回调（基座 runtime 线程执行，须快速返回）：JSON 解析 + 总线发布（均同步操作）。
+/// ud = init 泄漏的 EventBus 指针（节点进程级永驻，与节点生命周期同长，无需回收）。
+unsafe extern "C" fn event_trampoline(ud: *mut c_void, event_json: *const c_char) {
+    let Ok(s) = std::ffi::CStr::from_ptr(event_json).to_str() else { return };
+    let Ok(ev) = serde_json::from_str::<fdto::NodeEvent>(s) else { return };
+    let bus = unsafe { &*(ud as *const EventBus) };
+    bus.publish(ev);
 }
 
 /// 初始化基座节点（进程内自起，桌面端标准形态 R3）：data_dir 缺省 `~/.fabric`。
@@ -305,39 +361,32 @@ pub async fn init_with_ports(
     }
     let dir: PathBuf = data_dir
         .map(PathBuf::from)
-        .unwrap_or_else(NodeConfig::default_fabric_dir);
+        .unwrap_or_else(|| dirs_fabric_dir());
     std::fs::create_dir_all(&dir)?;
 
     // 凭据/授权/IPC 全部收口 data_dir（与 serve 常驻进程隔离，R3）
     // 设备别名（2026-12-03）：trim 后空白按未设置处理（广播空 agent_version = 无别名）
     let alias = alias.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
-    let cfg = NodeConfig {
-        quic_port,
-        tcp_port,
-        key_file: Some(dir.join("ed25519.key")),
-        allow_file: Some(dir.join("allow.toml")),
-        ipc_sock: Some(dir.join("ipc.sock")),
-        auth: AuthConfig {
-            tokens_file: Some(dir.join("tokens.toml")),
-        },
-        // 组角色恒开（批次⑤ AC-4）：桌面节点 = 应用内常驻节点，天然承载组管理员
-        // （空池仅管理员首条；组口令记录存在 = 已创建，plan R1 核实结论）
-        group: GroupConfig {
-            enabled: true,
-            pool_file: Some(dir.join("group_pool.toml")),
-        },
+    // cfg = 基座 NodeConfig serde 全字段（可缺省；路径 = 字符串）；
+    // 组角色恒开（批次⑤ AC-4）：桌面节点 = 应用内常驻节点，天然承载组管理员
+    // （空池仅管理员首条；组口令记录存在 = 已创建，plan R1 核实结论）
+    // mDNS 开启：设备代码 id = 唯一对接凭证、不限局域网（requirement §11 2.7）
+    let cfg = serde_json::json!({
+        "quic_port": quic_port,
+        "tcp_port": tcp_port,
+        "key_file": dir.join("ed25519.key").display().to_string(),
+        "allow_file": dir.join("allow.toml").display().to_string(),
+        "ipc_sock": dir.join("ipc.sock").display().to_string(),
+        "auth": { "tokens_file": dir.join("tokens.toml").display().to_string() },
+        "group": { "enabled": true, "pool_file": dir.join("group_pool.toml").display().to_string() },
         // 加入的组恢复：group_peers.toml → targets（add_credential 内存态重启重建）
-        peers: group_peers_load_from(&dir)
+        "peers": group_peers_load_from(&dir)
             .into_iter()
-            .map(|r| PeerSection { id: r.id, addr: r.addr, token: r.token, name: r.name })
-            .collect(),
-        // mDNS 开启：设备代码 id = 唯一对接凭证、不限局域网（requirement §11 2.7，设计之初原则）；
-        // v1 实现同网段 mDNS 自动发现，跨网段 rendezvous 属后续批次
-        mdns: true,
-        // 设备别名广播（2026-12-03）：identify agent_version 载荷
-        alias,
-        ..NodeConfig::default()
-    };
+            .map(|r| serde_json::json!({"id": r.id, "addr": r.addr, "token": r.token, "name": r.name}))
+            .collect::<Vec<_>>(),
+        "mdns": true,
+        "alias": alias,
+    });
 
     let _ = FABRIC_DIR.set(dir);
 
@@ -345,37 +394,59 @@ pub async fn init_with_ports(
     crate::files::init_recv_dir(crate::files::default_recv_dir());
 
     // gate=None → 基座缺省 AuthAllowGate（口令 + allow 准入语义）；
-    // 上层应用转换器注册（plan 批次②步骤3）：chat/fs 绑定包装配进应用注册表
-    let mut registry = Registry::new();
-    crate::chat::init_state(Arc::new(crate::chat::ChatConverter::new()), &mut registry)?;
-    crate::files::init_state(Arc::new(crate::files::FsConverter::new()), &mut registry)?;
-    crate::cast::init_state(&mut registry)?;
-    // 批次② rc 远控（PF v1.8 §8.7.5）：enigo 真实注入器装配进应用注册表
-    crate::rc::init_state(&mut registry)?;
-    let (node, mut event_rx) = FabricNode::new(cfg, None, registry)
-        .map_err(|e| anyhow::anyhow!("基座节点装配失败: {e}"))?;
+    // 上层应用转换器注册（plan 批次②步骤3）：chat/fs/rc/cast 绑定包装配进应用注册表
+    let registry = ffi::handle::RegistryHandle::wrap(new_registry()?);
+    crate::chat::init_state(registry.raw())?;
+    crate::files::init_state(registry.raw())?;
+    crate::cast::init_state(registry.raw())?;
+    crate::rc::init_state(registry.raw())?;
 
-    // 批次②事件源接线：mpsc 单消费 → broadcast 多订阅者分发（替换批次①临时丢弃循环）
+    // 事件总线先行装配：node_new 返回后基座事件泵立即可能在别的线程回调
+    let _ = RT.set(tokio::runtime::Handle::current());
     let bus = EventBus::new(256);
     let _ = EVENT_BUS.set(bus.clone());
-    tokio::spawn(async move {
-        while let Some(ev) = event_rx.recv().await {
-            bus.publish(ev);
-        }
-    });
+    // ud 携带总线指针：进程级泄漏一次引用计数（节点永驻；事件泵停机后指针不再使用）；
+    // 以 usize 跨 spawn_blocking（裸指针 upvar 非 Send，闭包内还原）
+    let ud = Arc::into_raw(Arc::new(bus)) as *mut c_void as usize;
+    let cfg_c = CString::new(cfg.to_string())?;
+    let registry_raw = registry.raw();
 
-    let peer_id = node.peer_id();
-    let short = short_id_of(&peer_id).unwrap_or_default();
-    let info = InitInfo {
-        peer_id,
-        short_id: short.clone(),
-        quic_port,
-        tcp_port,
-    };
+    // ffi_node_new 内部 block_on 构造节点 → 禁止 async 上下文直调，包 spawn_blocking；
+    // registry 成功被基座消费移除（Drop 兜底再 free = BAD_HANDLE，静默）；失败路径 guard Drop 兜底
+    let (rc, node_h) = tokio::task::spawn_blocking(move || {
+        let mut h = 0u64;
+        let cbs = ffi::NodeCbs { event_fn: Some(event_trampoline) };
+        let rc = unsafe { ffi::ffi_node_new(cfg_c.as_ptr(), registry_raw, cbs, ud as *mut c_void, &mut h) };
+        (rc, h)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("节点装配任务失败: {e}"))?;
+    drop(registry); // 成功 = 句柄已消费（BAD_HANDLE 静默）；失败 = 兜底释放注册表
+    ffi::check(rc, "ffi_node_new")?;
+    let node = ffi::handle::NodeHandle::wrap(node_h);
+
+    let st: fdto::NodeState =
+        json_call("ffi_status", |o, c| unsafe { ffi::ffi_status(node.raw(), o, c) })?;
+    let short = short_id_of(&st.peer_id).unwrap_or_default();
+    let info = InitInfo { peer_id: st.peer_id, short_id: short.clone(), quic_port, tcp_port };
 
     let _ = NODE.set(node);
     let _ = SHORT_ID.set(short);
     Ok(info)
+}
+
+/// `~/.fabric` 缺省目录（基座 NodeConfig::default_fabric_dir 等价：HOME 环境变量）。
+/// 跨平台 HOME 缺失时回退当前目录（与原基座行为一致，测试显式传 data_dir 不触达）。
+fn dirs_fabric_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".fabric")
+}
+
+/// 应用注册表创建（非内建：chat/fs/rc/cast 转换器经 ffi_registry_register_converter 注册）
+fn new_registry() -> anyhow::Result<u64> {
+    let mut h = 0u64;
+    ffi::check(unsafe { ffi::ffi_registry_new(0, &mut h) }, "ffi_registry_new")?;
+    Ok(h)
 }
 
 /// 事件流（批次②步骤1，AC-6）：订阅全局事件总线，经 FRB 流推给 Dart。
@@ -409,17 +480,23 @@ pub fn short_id() -> String {
 
 /// 本机完整 PeerId（未 init 返回空串）
 pub fn peer_id() -> String {
-    NODE.get().map(|n| n.peer_id()).unwrap_or_default()
+    status().map(|s| s.peer_id).unwrap_or_default()
 }
 
 /// 运行态快照（status 面板数据源）
 pub fn status() -> anyhow::Result<StatusDto> {
-    Ok(status_dto(&node()?.state()))
+    let node = node()?;
+    let st: fdto::NodeState =
+        json_call("ffi_status", |o, c| unsafe { ffi::ffi_status(node, o, c) })?;
+    Ok(status_dto(st))
 }
 
 /// 对端连接视图（传输页设备列表数据源）
 pub fn peers() -> anyhow::Result<Vec<PeerDto>> {
-    Ok(node()?.peers_snapshot().iter().map(PeerDto::from).collect())
+    let node = node()?;
+    let views: Vec<fdto::PeerView> =
+        json_call("ffi_peers_snapshot", |o, c| unsafe { ffi::ffi_peers_snapshot(node, o, c) })?;
+    Ok(views.iter().map(PeerDto::from).collect())
 }
 
 /// 轮换临时口令（批次③步骤1，首页「刷新口令」与启动签发共用）：
@@ -427,34 +504,45 @@ pub fn peers() -> anyhow::Result<Vec<PeerDto>> {
 /// 新设备须凭新口令 AUTH。明文仅本次返回（TokenStore 只存 hash）。
 pub fn temp_token_rotate(name: String, expires_secs: u32) -> anyhow::Result<TokenCreated> {
     let node = node()?;
-    for old in node.token_list().iter().filter(|t| !t.fixed) {
-        node.token_revoke(&old.id).map_err(|e| anyhow::anyhow!(e))?;
+    for old in token_list()?.iter().filter(|t| !t.fixed) {
+        let args = cjson(&serde_json::json!({ "id": old.id }))?;
+        let ok: bool = json_call_act("ffi_token_revoke", |o, c| unsafe {
+            ffi::ffi_token_revoke(node, args.as_ptr(), o, c)
+        })?;
+        let _ = ok;
     }
-    let (rec, plain) = node
-        .token_create(&name, expires_secs as u64)
-        .map_err(|e| anyhow::anyhow!(e))?;
-    Ok(TokenCreated {
-        token: rec.into(),
-        plaintext: plain,
-    })
+    let args = cjson(&serde_json::json!({ "name": name, "ttl_secs": expires_secs }))?;
+    let created: fdto::TokenCreated = json_call_act("ffi_token_create", |o, c| unsafe {
+        ffi::ffi_token_create(node, args.as_ptr(), o, c)
+    })?;
+    Ok(TokenCreated { token: created.record.into(), plaintext: created.plaintext })
 }
 
 /// 口令条目清单（不含哈希与明文）
 pub fn token_list() -> anyhow::Result<Vec<TokenDto>> {
-    Ok(node()?.token_list().into_iter().map(TokenDto::from).collect())
+    let node = node()?;
+    let recs: Vec<fdto::TokenRecord> =
+        json_call("ffi_token_list", |o, c| unsafe { ffi::ffi_token_list(node, o, c) })?;
+    Ok(recs.into_iter().map(TokenDto::from).collect())
 }
 
 /// 撤销口令（撤销不存在 id 返回 false）
 pub fn token_revoke(id: String) -> anyhow::Result<bool> {
-    node()?.token_revoke(&id).map_err(|e| anyhow::anyhow!(e))
+    let node = node()?;
+    let args = cjson(&serde_json::json!({ "id": id }))?;
+    json_call_act("ffi_token_revoke", |o, c| unsafe {
+        ffi::ffi_token_revoke(node, args.as_ptr(), o, c)
+    })
 }
 
 /// 设置/轮换设备固定口令（2026-12-03 首页「固定口令」基座能力）：用户自设明文，
 /// 覆盖既有设备固定口令（临时口令/组口令不受影响），永久有效；明文不落盘不回显。
 pub fn token_fixed_set(name: String, plaintext: String) -> anyhow::Result<TokenDto> {
-    let rec = node()?
-        .token_fixed_set(&name, &plaintext)
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let node = node()?;
+    let args = cjson(&serde_json::json!({ "name": name, "plaintext": plaintext }))?;
+    let rec: fdto::TokenRecord = json_call_act("ffi_token_fixed_set", |o, c| unsafe {
+        ffi::ffi_token_fixed_set(node, args.as_ptr(), o, c)
+    })?;
     Ok(rec.into())
 }
 
@@ -463,11 +551,10 @@ pub fn token_fixed_set(name: String, plaintext: String) -> anyhow::Result<TokenD
 /// 一步式：mDNS 发现等待（known_peers 中 short_id 命中即得对端地址；2026-12-01 用户
 /// 决策移除地址输入——设备代码 id 为唯一对接凭证、不限局域网，requirement §11 2.7；
 /// v1 实现同网段 mDNS 发现，跨网段 rendezvous 属后续批次）→ 登记出站凭据（short_id
-/// 索引）→ dial →
-/// 等待 AUTH 验证。出站验证由基座自动发起（ConnectionEstablished → run_auth_client，
-/// 凭据按对端短 id 命中才发起）。断连事实走事件总线订阅（口令错时对端验证失败快速
-/// 断连，Connected 可能一闪而过，轮询 peer_state 会错过瞬态——auth_flow
-/// TC-F-AUTH-02 同口径）。
+/// 索引）→ dial（FFI spawn_blocking，内部 block_on）→ 等待 AUTH 验证。出站验证由
+/// 基座自动发起（ConnectionEstablished → run_auth_client，凭据按对端短 id 命中才发起）。
+/// 断连事实走事件总线订阅（口令错时对端验证失败快速断连，Connected 可能一闪而过，
+/// 轮询 peer_state 会错过瞬态——auth_flow TC-F-AUTH-02 同口径）。
 /// 错误段位：AUTH-001 = 口令被拒（对端验证失败断连）；NET-001 = 同网段未发现 /
 /// 对端不可达 / 超时。成功返回对端完整 PeerId（recents 记录与联调断言用）。
 pub async fn connect(short_id: String, token: String, timeout_secs: u32) -> anyhow::Result<String> {
@@ -479,22 +566,26 @@ pub async fn connect(short_id: String, token: String, timeout_secs: u32) -> anyh
 
     // 阶段 1：mDNS 发现等待——known_peers（发现即登记 PeerId→地址）按 short_id 反查。
     // short_id 是 PeerId 单向哈希无法反推，依赖发现事件回填映射；100ms 轮询至 deadline。
-    let (peer, addr) = tokio::time::timeout_at(deadline, async {
+    let found = tokio::time::timeout_at(deadline, async {
         loop {
-            for (pid, addrs) in node.known_peers() {
+            let known: fdto::KnownPeers = json_call("ffi_known_peers", |o, c| unsafe {
+                ffi::ffi_known_peers(node, o, c)
+            })?;
+            if let Some(pair) = known.into_iter().find_map(|(pid, addrs)| {
                 if short_id_of(&pid).as_deref() == Some(short_id.as_str()) {
-                    if let Some(a) = addrs.first() {
-                        return (pid, a.clone());
-                    }
+                    addrs.first().cloned().map(|a| (pid, a))
+                } else {
+                    None
                 }
+            }) {
+                return Ok::<_, anyhow::Error>(pair);
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
-    .map_err(|_| {
-        anyhow::anyhow!("NET-001 同网段未发现设备 {short_id}（对端未运行或不在同一网络）")
-    })?;
+    .map_err(|_| anyhow::anyhow!("NET-001 同网段未发现设备 {short_id}（对端未运行或不在同一网络）"))??;
+    let (peer, addr) = found;
 
     // 阶段 2：登记凭据 + 拨号 + 等待 AUTH 验证（deadline 与阶段 1 共享，发现耗时计入总窗）
     let full_addr = if addr.contains("/p2p/") {
@@ -502,22 +593,32 @@ pub async fn connect(short_id: String, token: String, timeout_secs: u32) -> anyh
     } else {
         format!("{addr}/p2p/{peer}")
     };
-    node.add_credential(&short_id, &full_addr, &token, "swallowdesk");
-    node.dial(&full_addr)
-        .await
-        .map_err(|e| anyhow::anyhow!("NET-001 拨号失败: {e}"))?;
+    let cred = cjson(&serde_json::json!({
+        "short_id": short_id, "addr": full_addr, "token": token, "name": "swallowdesk",
+    }))?;
+    ffi::check(unsafe { ffi::ffi_add_credential(node, cred.as_ptr()) }, "ffi_add_credential")?;
+    // dial/wait_connected 内部 block_on → spawn_blocking（超时计入总 deadline 口径）
+    let addr_c = cstr(&full_addr)?;
+    let ms = timeout_secs as u64 * 1000;
+    let rc = tokio::task::spawn_blocking(move || unsafe {
+        ffi::ffi_dial(node, addr_c.as_ptr(), ms)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("NET-001 拨号任务失败: {e}"))?;
+    ffi::check(rc, "ffi_dial").map_err(|e| anyhow::anyhow!("NET-001 拨号失败: {e}"))?;
 
     let mut rx = bus.subscribe();
     let mut saw_connected = false;
     loop {
-        if node.is_verified(&peer) {
+        let peer_c = cstr(&peer)?;
+        if unsafe { ffi::ffi_is_verified(node, peer_c.as_ptr()) } == 1 {
             return Ok(peer);
         }
         // 事件驱动断连事实 + 50ms 轮询兜底（Lagged 漏事件时仍能凭超时退出）
         tokio::select! {
             ev = rx.recv() => match ev {
-                Ok(NodeEvent::PeerConnected(p)) if p.as_str() == peer => saw_connected = true,
-                Ok(NodeEvent::PeerDisconnected(p)) if p.as_str() == peer => anyhow::bail!(
+                Ok(fdto::NodeEvent::PeerConnected(p)) if p == peer => saw_connected = true,
+                Ok(fdto::NodeEvent::PeerDisconnected(p)) if p == peer => anyhow::bail!(
                     "AUTH-001 口令验证未通过，对端断开了连接（口令错误或凭据失效）"
                 ),
                 _ => {}
@@ -579,12 +680,28 @@ pub struct GrantChildDto {
     pub last_at: u64,
 }
 
+/// usage_ttl 透传映射：0 = 不过期/未设置（7.4 口径）→ None（DTO 直出不过滤，
+/// 基座历史条目可含 0 值；None = 未设置的展示语义由本层收口）
+fn usage_ttl_opt(v: Option<u64>) -> Option<u64> {
+    v.filter(|&s| s > 0)
+}
+
 /// 源端树映射纯函数：分组 + 子行解析 + 通配扩展 + 记账事实。
 /// - 分组键 = (proto, target)，保持登记序；组内到期取最早非空（保守展示）；
 /// - 通配条目（peer="*"，组授权）扩展为快照内全部对端；
 /// - 离线对端 short_id 回退 sha 派生；被用次数接快照 as_source 四元组。
 #[flutter_rust_bridge::frb(ignore)]
-pub fn shares_tree(entries: &[AllowEntry], peers: &[PeerView]) -> Vec<ShareDto> {
+pub fn shares_tree(entries: &[fdto::AllowEntry], peers: &[fdto::PeerView]) -> Vec<ShareDto> {
+    // used 事实源 = 快照 PeerView.usage.as_source（PeerDto 窄化不带 usage，此处以视图对账）
+    let src_used = |peer_id: &str| -> u64 {
+        peers
+            .iter()
+            .find(|v| v.peer_id == peer_id)
+            .and_then(|v| v.usage.as_ref())
+            .map(|u| u.as_source.count)
+            .unwrap_or(0)
+    };
+    let pdtos: Vec<PeerDto> = peers.iter().map(PeerDto::from).collect();
     // 分组阶段：保持登记序建组，组内到期取最早非空
     let mut groups: Vec<ShareDto> = Vec::new();
     for e in entries {
@@ -612,20 +729,16 @@ pub fn shares_tree(entries: &[AllowEntry], peers: &[PeerView]) -> Vec<ShareDto> 
                 group.children.push(ShareChildDto {
                     peer_id: p.peer_id.clone(),
                     short_id: p.short_id.clone(),
-                    usage_ttl: e.usage_ttl,
-                    used: src_used_of(p),
+                    usage_ttl: usage_ttl_opt(e.usage_ttl),
+                    used: src_used(&p.peer_id),
                 });
             }
         } else if !group.children.iter().any(|c| c.peer_id == e.peer) {
             group.children.push(ShareChildDto {
                 peer_id: e.peer.clone(),
-                short_id: short_of(&e.peer, peers),
-                usage_ttl: e.usage_ttl,
-                used: peers
-                    .iter()
-                    .find(|p| p.peer_id == e.peer)
-                    .map(src_used_of)
-                    .unwrap_or(0),
+                short_id: short_of(&e.peer, &pdtos),
+                usage_ttl: usage_ttl_opt(e.usage_ttl),
+                used: src_used(&e.peer),
             });
         }
     }
@@ -638,14 +751,17 @@ pub fn shares_tree(entries: &[AllowEntry], peers: &[PeerView]) -> Vec<ShareDto> 
 /// 记账有但能力无（旧版本对端无 capabilities 上报）→ 回退记账行（向后兼容）。
 /// 对端授权清单本体 v1 不可读（无远端 allow 读取协议），能力集即对端注册事实。
 #[flutter_rust_bridge::frb(ignore)]
-pub fn grants_tree(peers: &[PeerView], consumer_usage: &[GroupUsageAgg]) -> Vec<GrantDto> {
+pub fn grants_tree(
+    peers: &[fdto::PeerView],
+    consumer_usage: &[fdto::GroupUsageAgg],
+) -> Vec<GrantDto> {
     peers
         .iter()
         .map(|p| {
             let mut children: Vec<GrantChildDto> = Vec::new();
             // 能力行：对端 AUTH 上报的注册协议集（used=0 = 尚未使用的事实）
             for proto in &p.capabilities {
-                if children.iter().any(|c| &c.proto == proto) {
+                if children.iter().any(|c| c.proto == *proto) {
                     continue;
                 }
                 children.push(GrantChildDto { proto: proto.clone(), used: 0, last_at: 0 });
@@ -683,13 +799,9 @@ fn min_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     }
 }
 
-fn src_used_of(p: &PeerView) -> u64 {
-    p.usage.as_ref().map(|u| u.as_source.count).unwrap_or(0)
-}
-
 /// 对端 short id：快照直取；非快照对端走 sha 派生；解析失败（非法 PeerId，
 /// 运行态条目均为真实 PeerId，仅 CLI 手输异常触达）回退原串前 16 位作展示占位
-fn short_of(peer: &str, peers: &[PeerView]) -> String {
+fn short_of(peer: &str, peers: &[PeerDto]) -> String {
     peers
         .iter()
         .find(|p| p.peer_id == peer)
@@ -701,17 +813,26 @@ fn short_of(peer: &str, peers: &[PeerView]) -> String {
 /// 源端树（设备页「我的设备」tab）：allow.toml 重读后映射（CLI 直写文件即时可见）
 pub async fn allow_entries() -> anyhow::Result<Vec<ShareDto>> {
     let node = node()?;
-    let entries = node.allow_entries();
-    let peers = node.peers_snapshot();
-    Ok(shares_tree(&entries, &peers))
+    let entries: Vec<fdto::AllowEntry> =
+        json_call("ffi_allow_entries", |o, c| unsafe { ffi::ffi_allow_entries(node, o, c) })?;
+    let views: Vec<fdto::PeerView> =
+        json_call("ffi_peers_snapshot", |o, c| unsafe { ffi::ffi_peers_snapshot(node, o, c) })?;
+    // used 事实源 = 快照 PeerView.usage.as_source（shares_tree 直接对账，无回填）
+    Ok(shares_tree(&entries, &views))
 }
 
 /// 消费端树（设备页「连接设备」tab）：快照 out 方向对端 + 本端消费记账视图
 pub async fn grants() -> anyhow::Result<Vec<GrantDto>> {
     let node = node()?;
-    let peers = node.peers_snapshot();
-    let consumer = node.usage_views().1;
-    Ok(grants_tree(&peers, &consumer))
+    let views: Vec<fdto::PeerView> =
+        json_call("ffi_peers_snapshot", |o, c| unsafe { ffi::ffi_peers_snapshot(node, o, c) })?;
+    let (_, consumer) = usage_views_of(node)?;
+    Ok(grants_tree(&views, &consumer))
+}
+
+/// usage 双视图（源端聚合[], 消费端聚合[]）
+fn usage_views_of(node: u64) -> anyhow::Result<(Vec<fdto::GroupUsageAgg>, Vec<fdto::GroupUsageAgg>)> {
+    json_call("ffi_usage_views", |o, c| unsafe { ffi::ffi_usage_views(node, o, c) })
 }
 
 /// 添加权限：peer×proto×target + 双 TTL（秒；0 = 不过期不设置），与 CLI allow add 同落盘路径
@@ -723,14 +844,22 @@ pub async fn allow_add(
     share_ttl_secs: u64,
 ) -> anyhow::Result<()> {
     let node = node()?;
-    node.allow_add(&peer_id, &proto, &target, usage_ttl_secs, share_ttl_secs)
+    let args = cjson(&serde_json::json!({
+        "peer": peer_id, "proto": proto, "target": target,
+        "usage_ttl_secs": usage_ttl_secs, "share_ttl_secs": share_ttl_secs,
+    }))?;
+    ffi::check(unsafe { ffi::ffi_allow_add(node, args.as_ptr()) }, "ffi_allow_add")
         .map_err(|e| anyhow::anyhow!("AUTH-002 allow 登记失败: {e}"))
 }
 
 /// 续期：重置该消费端匹配条目的使用墙钟（0 命中 = 无匹配条目）
 pub async fn allow_renew(peer_id: String, proto: String, target: String) -> anyhow::Result<()> {
     let node = node()?;
-    if node.allow_renew(&peer_id, &proto, &target) == 0 {
+    let args = cjson(&serde_json::json!({ "peer": peer_id, "proto": proto, "target": target }))?;
+    let n: u64 = json_call_act("ffi_allow_renew", |o, c| unsafe {
+        ffi::ffi_allow_renew(node, args.as_ptr(), o, c)
+    })?;
+    if n == 0 {
         anyhow::bail!("AUTH-002 无匹配 allow 条目，续期未执行");
     }
     Ok(())
@@ -739,7 +868,11 @@ pub async fn allow_renew(peer_id: String, proto: String, target: String) -> anyh
 /// 回收：精确匹配移除；peer_id="*" 时同组跨端下线（设备页一级行回收）
 pub async fn allow_revoke(peer_id: String, proto: String, target: String) -> anyhow::Result<()> {
     let node = node()?;
-    if node.allow_revoke(&peer_id, &proto, &target) == 0 {
+    let args = cjson(&serde_json::json!({ "peer": peer_id, "proto": proto, "target": target }))?;
+    let n: u64 = json_call_act("ffi_allow_revoke", |o, c| unsafe {
+        ffi::ffi_allow_revoke(node, args.as_ptr(), o, c)
+    })?;
+    if n == 0 {
         anyhow::bail!("AUTH-002 无匹配 allow 条目，回收未执行");
     }
     Ok(())
@@ -822,7 +955,7 @@ pub struct UseRowDto {
 /// 源端统计树映射纯函数：proto 维度建组（跨 target 求和、last_at 取 max）→
 /// consumer 维度「谁在使用」明细（次数降序 + 短 id 快照解析）。proto 字典序稳定输出。
 #[flutter_rust_bridge::frb(ignore)]
-pub fn out_stats_tree(source: &[GroupUsageAgg], peers: &[PeerView]) -> Vec<OutStatDto> {
+pub fn out_stats_tree(source: &[fdto::GroupUsageAgg], peers: &[PeerDto]) -> Vec<OutStatDto> {
     // 阶段 1：proto 建组 + 四元组求和
     let mut out: Vec<OutStatDto> = Vec::new();
     for a in source {
@@ -876,7 +1009,7 @@ pub fn out_stats_tree(source: &[GroupUsageAgg], peers: &[PeerView]) -> Vec<OutSt
 /// 消费端统计树映射纯函数：owner 维度建卡（四元组求和）→ proto 维度行
 /// （跨 target 求和）；行/卡按次数降序。
 #[flutter_rust_bridge::frb(ignore)]
-pub fn use_stats_tree(consumer: &[GroupUsageAgg], peers: &[PeerView]) -> Vec<UseStatDto> {
+pub fn use_stats_tree(consumer: &[fdto::GroupUsageAgg], peers: &[PeerDto]) -> Vec<UseStatDto> {
     // 阶段 1：owner 建卡 + 四元组求和
     let mut out: Vec<UseStatDto> = Vec::new();
     for a in consumer {
@@ -926,44 +1059,46 @@ pub fn use_stats_tree(consumer: &[GroupUsageAgg], peers: &[PeerView]) -> Vec<Use
 }
 
 /// UsageQuad → DTO 转换
-fn quad_dto(q: &fabric::UsageQuad) -> UsageQuadDto {
+fn quad_dto(q: &fdto::UsageQuad) -> UsageQuadDto {
     UsageQuadDto { count: q.count, bytes: q.bytes, secs: q.secs, last_at: q.last_at }
 }
 
 /// 源端统计视图（统计页「我的统计」AC-5）：我开通出去的权限被用量
 pub async fn usage_out_stats() -> anyhow::Result<Vec<OutStatDto>> {
     let node = node()?;
-    let (source, _) = node.usage_views();
-    let peers = node.peers_snapshot();
+    let (source, _) = usage_views_of(node)?;
+    let peers = peers()?;
     Ok(out_stats_tree(&source, &peers))
 }
 
 /// 消费端统计视图（统计页「使用统计」AC-5）：我使用别人的用量（按设备聚合）
 pub async fn usage_use_stats() -> anyhow::Result<Vec<UseStatDto>> {
     let node = node()?;
-    let (_, consumer) = node.usage_views();
-    let peers = node.peers_snapshot();
+    let (_, consumer) = usage_views_of(node)?;
+    let peers = peers()?;
     Ok(use_stats_tree(&consumer, &peers))
 }
 
 /// 单对端双向用量汇总（源端视角 as_source / 消费端视角 as_consumer，四元组×2）
 pub async fn usage_peer_summary(peer_id: String) -> anyhow::Result<PeerUsageDto> {
     let node = node()?;
-    let s = node.usage_peer_summary(&peer_id);
+    let args = cjson(&serde_json::json!({ "peer": peer_id }))?;
+    let s: fdto::PeerUsageSummary = json_call("ffi_usage_peer_summary", |o, c| unsafe {
+        ffi::ffi_usage_peer_summary(node, args.as_ptr(), o, c)
+    })?;
     Ok(PeerUsageDto {
         as_source: quad_dto(&s.as_source),
         as_consumer: quad_dto(&s.as_consumer),
     })
 }
 
-
 // ===== 分组域（批次⑤ AC-4）：G 面权威视图 + 成员面快照/动作 =====
 //
 // 组承载（plan R1 核实结论）：组角色 = NodeConfig.group.enabled（节点构造时定型），
 // 桌面节点 init 恒以 G 角色起（空池仅管理员首条；组口令记录存在 = 已创建）；
 // 「创建分组」= 签发组口令（固定 id "group"，明文一次性）+ 组 id = 本端短 id；
-// 成员动作走 client 函数（group_snapshot/register/revoke/leave，fabric:: 全路径
-// 调用避免与本模块同名 API 冲突），需与 G 已认证连接。
+// 成员动作走 FFI 组协议 client（group_snapshot/register/revoke_remote/leave，
+// 内部 block_on → 一律 spawn_blocking），需与 G 已认证连接。
 
 /// 加入的组条目（data_dir/group_peers.toml，[[peer]] 同 fabric.toml 格式；
 /// add_credential 仅内存 upsert → init 重载 targets + 成员动作定位 G 地址/口令）
@@ -1063,15 +1198,15 @@ pub struct GroupViewDto {
 
 /// 成员表映射（G 面与成员面共用；角色位 → admin/member 字符串）
 #[flutter_rust_bridge::frb(ignore)]
-pub fn group_members_dto(members: &[GroupMember]) -> Vec<GroupMemberDto> {
+pub fn group_members_dto(members: &[fdto::GroupMember]) -> Vec<GroupMemberDto> {
     members
         .iter()
         .map(|m| GroupMemberDto {
             peer_id: m.peer_id.clone(),
             short_id: m.short_id.clone(),
             role: match m.role {
-                GroupRole::Admin => "admin".into(),
-                GroupRole::Member => "member".into(),
+                fdto::GroupRole::Admin => "admin".into(),
+                fdto::GroupRole::Member => "member".into(),
             },
             joined_at: m.joined_at,
         })
@@ -1080,7 +1215,7 @@ pub fn group_members_dto(members: &[GroupMember]) -> Vec<GroupMemberDto> {
 
 /// 池条目映射（owner 短 id 经快照/sha 派生；「我共享的」由展示层比对 owner == peer_id()）
 #[flutter_rust_bridge::frb(ignore)]
-pub fn group_entries_dto(entries: &[GroupEntry], peers: &[PeerView]) -> Vec<GroupEntryDto> {
+pub fn group_entries_dto(entries: &[fdto::GroupEntry], peers: &[PeerDto]) -> Vec<GroupEntryDto> {
     entries
         .iter()
         .map(|e| GroupEntryDto {
@@ -1111,71 +1246,102 @@ pub fn peer_id_of_addr(addr: &str) -> anyhow::Result<String> {
 
 /// 「创建分组」判定：组口令记录存在（cli issue_group_token 同口径）
 pub fn group_created() -> anyhow::Result<bool> {
-    Ok(node()?.group_created())
+    let node = node()?;
+    let m = cstr("group_created")?;
+    let args = cstr("{}")?;
+    json_call("ffi_call_json", |o, c| unsafe {
+        ffi::ffi_call_json(node, m.as_ptr(), args.as_ptr(), o, c)
+    })
 }
 
 /// 创建分组（签发组口令，明文一次性；已创建报错——轮换走 group_rotate）
 pub fn group_create() -> anyhow::Result<TokenCreated> {
     let node = node()?;
-    let (rec, plain) = node
-        .group_token_issue()
-        .map_err(|e| anyhow::anyhow!("GROUP-001 {e}"))?;
-    Ok(TokenCreated { token: rec.into(), plaintext: plain })
+    let m = cstr("group_token_issue")?;
+    let args = cstr("{}")?;
+    let created: fdto::TokenCreated = json_call_act("ffi_call_json", |o, c| unsafe {
+        ffi::ffi_call_json(node, m.as_ptr(), args.as_ptr(), o, c)
+    })
+    .map_err(|e| anyhow::anyhow!("GROUP-001 {e}"))?;
+    Ok(TokenCreated { token: created.record.into(), plaintext: created.plaintext })
 }
 
 /// 组口令轮换（管理员；新明文一次性；基座断开全部成员连接并复位组认证态，4.7.2）
 pub fn group_rotate() -> anyhow::Result<TokenCreated> {
     let node = node()?;
-    let plain = node.group_rotate().map_err(|e| anyhow::anyhow!("GROUP-003 {e}"))?;
-    let rec = node
-        .token_list()
+    let plain: String = json_call_act("ffi_group_rotate", |o, c| unsafe {
+        ffi::ffi_group_rotate(node, o, c)
+    })
+    .map_err(|e| anyhow::anyhow!("GROUP-003 {e}"))?;
+    let rec = token_list()?
         .into_iter()
         .find(|t| t.id == "group")
         .ok_or_else(|| anyhow::anyhow!("GROUP-003 轮换后组口令记录缺失"))?;
-    Ok(TokenCreated { token: rec.into(), plaintext: plain })
+    Ok(TokenCreated { token: rec, plaintext: plain })
 }
 
 /// 我的组视图（G 面权威视图；未创建组 = 仅管理员首条 + 空池，UI 以 group_created 决定展示）
 pub fn group_my_view() -> anyhow::Result<GroupViewDto> {
     let node = node()?;
-    let (rev, members, entries) = node.group_view();
-    let peers = node.peers_snapshot();
+    let view: fdto::GroupView =
+        json_call("ffi_group_view", |o, c| unsafe { ffi::ffi_group_view(node, o, c) })?;
+    let peers = peers()?;
     Ok(GroupViewDto {
         id: short_id(),
         role: "admin".into(),
-        revision: rev,
-        members: group_members_dto(&members),
-        entries: group_entries_dto(&entries, &peers),
+        revision: view.revision,
+        members: group_members_dto(&view.members),
+        entries: group_entries_dto(&view.entries, &peers),
     })
 }
 
 /// 成员动作前置：确保与 G 已认证连接（已认证短路；重复拨号属正常竞态，Err 忽略）
-async fn ensure_member_conn(node: &FabricNode, g_addr: &str, timeout_secs: u64) -> anyhow::Result<()> {
+async fn ensure_member_conn(node: u64, g_addr: &str, timeout_secs: u64) -> anyhow::Result<()> {
     let pid = peer_id_of_addr(g_addr)?;
-    if node.is_verified(&pid) {
+    let pid_c = cstr(&pid)?;
+    if unsafe { ffi::ffi_is_verified(node, pid_c.as_ptr()) } == 1 {
         return Ok(());
     }
-    let _ = node.dial(g_addr).await;
-    node.wait_verified(&pid, Duration::from_secs(timeout_secs))
-        .await
+    // dial Err 忽略（重复拨号竞态属正常）；wait_verified 同步断言认证态
+    let addr = g_addr.to_string();
+    tokio::task::spawn_blocking(move || unsafe {
+        let a = CString::new(addr).ok()?;
+        let rc = ffi::ffi_dial(node, a.as_ptr(), 0);
+        if rc == 0 { None } else { Some(rc) }
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("dial 任务失败: {e}"))?;
+    let a = CString::new(g_addr).map_err(|_| anyhow::anyhow!("地址含 NUL"))?;
+    let rc = tokio::task::spawn_blocking(move || unsafe {
+        ffi::ffi_wait_verified(node, a.as_ptr(), timeout_secs * 1000)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("wait_verified 任务失败: {e}"))?;
+    ffi::check(rc, "ffi_wait_verified")
         .map_err(|e| anyhow::anyhow!("GROUP-001 与组管理员认证未完成（对端离线或口令失效）: {e}"))
 }
 
 /// 成员面快照拉取（需与 G 已认证；G 离线 → Err 透传由调用方决定展示）
-async fn member_snapshot(node: &FabricNode, g_addr: &str) -> anyhow::Result<GroupViewDto> {
+async fn member_snapshot(node: u64, g_addr: &str) -> anyhow::Result<GroupViewDto> {
     let pid = peer_id_of_addr(g_addr)?;
-    let snap = fabric::group_snapshot(node, g_addr).await.map_err(anyhow::Error::msg)?;
+    let a = CString::new(g_addr).map_err(|_| anyhow::anyhow!("地址含 NUL"))?;
+    let snap: fdto::GroupView = tokio::task::spawn_blocking(move || {
+        json_call::<fdto::GroupView>("ffi_group_snapshot", |o, c| unsafe {
+            ffi::ffi_group_snapshot(node, a.as_ptr(), 0, o, c)
+        })
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("组快照任务失败: {e}"))??;
+    let peers = peers()?;
     Ok(GroupViewDto {
         id: short_id_of(&pid).unwrap_or_default(),
         role: "member".into(),
         revision: snap.revision,
         members: group_members_dto(&snap.members),
-        entries: group_entries_dto(&snap.entries, &node.peers_snapshot()),
+        entries: group_entries_dto(&snap.entries, &peers),
     })
 }
 
-/// 入组（成员）：addr 须含 /p2p/ 段 → 凭据登记 + group_peers.toml 落盘（幂等 upsert）
-/// → dial → AUTH（通过即自动入组 4.7.3）→ 快照返回（组 id = G 短 id）
 /// 入组（成员面）：凭组口令 + G 地址 → AUTH 通过自动入组（4.7.3）→ 快照。
 /// addr 为空走发现驱动（connect 阶段1 同款：组短 id 反查 known_peers，UI 凭组 id 入组）；
 /// 显式地址直拨（双实例联调）。成功后条目落盘 group_peers.toml（重启重连）。
@@ -1190,12 +1356,17 @@ pub async fn group_join(
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs as u64);
         let found = tokio::time::timeout_at(deadline, async {
             loop {
-                for (pid, addrs) in node.known_peers() {
+                let known: fdto::KnownPeers = json_call("ffi_known_peers", |o, c| unsafe {
+                    ffi::ffi_known_peers(node, o, c)
+                })?;
+                if let Some(pair) = known.into_iter().find_map(|(pid, addrs)| {
                     if short_id_of(&pid).as_deref() == Some(group_id.as_str()) {
-                        if let Some(a) = addrs.first() {
-                            return (pid, a.clone());
-                        }
+                        addrs.first().cloned().map(|a| (pid, a))
+                    } else {
+                        None
                     }
+                }) {
+                    return Ok::<_, anyhow::Error>(pair);
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -1203,7 +1374,7 @@ pub async fn group_join(
         .await
         .map_err(|_| {
             anyhow::anyhow!("NET-001 同网段未发现组 {group_id}（G 节点未运行或不在同一网络）")
-        })?;
+        })??;
         let (peer, a) = found;
         if a.contains("/p2p/") { a } else { format!("{a}/p2p/{peer}") }
     } else {
@@ -1212,13 +1383,21 @@ pub async fn group_join(
     let pid = peer_id_of_addr(&addr)?;
     let g_short = short_id_of(&pid)
         .ok_or_else(|| anyhow::anyhow!("GROUP-001 组地址身份解析失败"))?;
-    node.add_credential(&g_short, &addr, &token, "group");
-    node.dial(&addr)
-        .await
-        .map_err(|e| anyhow::anyhow!("GROUP-001 拨号失败: {e}"))?;
+    let cred =
+        cjson(&serde_json::json!({ "short_id": g_short, "addr": addr, "token": token, "name": "group" }))?;
+    ffi::check(unsafe { ffi::ffi_add_credential(node, cred.as_ptr()) }, "ffi_add_credential")?;
+    let addr_c = cstr(&addr)?;
+    let ms = timeout_secs as u64 * 1000;
+    let rc = tokio::task::spawn_blocking(move || unsafe {
+        ffi::ffi_dial(node, addr_c.as_ptr(), ms)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("GROUP-001 拨号任务失败: {e}"))?;
+    ffi::check(rc, "ffi_dial").map_err(|e| anyhow::anyhow!("GROUP-001 拨号失败: {e}"))?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs as u64);
     while tokio::time::Instant::now() < deadline {
-        if node.is_verified(&pid) {
+        let pid_c = cstr(&pid)?;
+        if unsafe { ffi::ffi_is_verified(node, pid_c.as_ptr()) } == 1 {
             let mut recs = group_peers_load();
             let rec = GroupPeerRec { id: g_short, addr: addr.clone(), token, name: "group".into() };
             match recs.iter_mut().find(|r| r.id == rec.id) {
@@ -1226,7 +1405,7 @@ pub async fn group_join(
                 None => recs.push(rec),
             }
             group_peers_save(&recs)?;
-            return member_snapshot(&node, &addr).await;
+            return member_snapshot(node, &addr).await;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -1239,10 +1418,9 @@ pub async fn group_joined_views() -> anyhow::Result<Vec<(String, Option<GroupVie
     let recs = group_peers_load();
     let mut futs = Vec::with_capacity(recs.len());
     for rec in recs {
-        let node = node.clone();
         futs.push(tokio::spawn(async move {
-            let view = match ensure_member_conn(&node, &rec.addr, 5).await {
-                Ok(()) => member_snapshot(&node, &rec.addr).await.ok(),
+            let view = match ensure_member_conn(node, &rec.addr, 5).await {
+                Ok(()) => member_snapshot(node, &rec.addr).await.ok(),
                 Err(_) => None,
             };
             (rec.id, view)
@@ -1266,37 +1444,69 @@ pub async fn group_grant(
 ) -> anyhow::Result<u64> {
     let node = node()?;
     if group_id == short_id() {
-        return node
-            .group_grant(&proto, &target, usage_ttl_secs, share_ttl_secs)
-            .map_err(|e| anyhow::anyhow!("GROUP-002 组池登记失败（{}）", e.code()));
+        let args = cjson(&serde_json::json!({
+            "proto": proto, "target": target,
+            "usage_ttl_secs": usage_ttl_secs, "share_ttl_secs": share_ttl_secs,
+        }))?;
+        return json_call_act::<u64>("ffi_group_grant", |o, c| unsafe {
+            ffi::ffi_group_grant(node, args.as_ptr(), o, c)
+        })
+        .map_err(|e| anyhow::anyhow!("GROUP-002 组池登记失败: {e}"));
     }
     let rec = group_peers_load()
         .into_iter()
         .find(|r| r.id == group_id)
         .ok_or_else(|| anyhow::anyhow!("GROUP-002 未加入该组: {group_id}"))?;
-    ensure_member_conn(&node, &rec.addr, 10).await?;
-    fabric::group_register(&node, &rec.addr, &proto, &target, usage_ttl_secs, share_ttl_secs)
-        .await
-        .map_err(|e| anyhow::anyhow!("GROUP-002 组池登记失败: {e}"))
+    ensure_member_conn(node, &rec.addr, 10).await?;
+    let addr = rec.addr;
+    let rev = tokio::task::spawn_blocking(move || {
+        let (a, p, t) = (
+            CString::new(addr).map_err(|_| anyhow::anyhow!("地址含 NUL"))?,
+            CString::new(proto).map_err(|_| anyhow::anyhow!("proto 含 NUL"))?,
+            CString::new(target).map_err(|_| anyhow::anyhow!("target 含 NUL"))?,
+        );
+        let mut rev = 0u64;
+        let rc = unsafe {
+            ffi::ffi_group_register(node, a.as_ptr(), p.as_ptr(), t.as_ptr(), usage_ttl_secs, share_ttl_secs, 0, &mut rev)
+        };
+        ffi::check(rc, "ffi_group_register").map(|_| rev)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("组池登记任务失败: {e}"))?
+    .map_err(|e| anyhow::anyhow!("GROUP-002 组池登记失败: {e}"))?;
+    Ok(rev)
 }
 
 /// 组池撤销（自己的组 = G 本机动作；加入的组 = 成员面 group_revoke；条目不存在返回 None）
 pub async fn group_revoke(group_id: String, proto: String, target: String) -> anyhow::Result<Option<u64>> {
     let node = node()?;
     if group_id == short_id() {
-        return node
-            .group_revoke(&proto, &target)
-            .map_err(|e| anyhow::anyhow!("GROUP-002 组池撤销失败（{}）", e.code()));
+        let args = cjson(&serde_json::json!({ "proto": proto, "target": target }))?;
+        return json_call_act::<Option<u64>>("ffi_group_revoke", |o, c| unsafe {
+            ffi::ffi_group_revoke(node, args.as_ptr(), o, c)
+        })
+        .map_err(|e| anyhow::anyhow!("GROUP-002 组池撤销失败: {e}"));
     }
     let rec = group_peers_load()
         .into_iter()
         .find(|r| r.id == group_id)
         .ok_or_else(|| anyhow::anyhow!("GROUP-002 未加入该组: {group_id}"))?;
-    ensure_member_conn(&node, &rec.addr, 10).await?;
-    fabric::group_revoke(&node, &rec.addr, &proto, &target)
-        .await
-        .map(Some)
-        .map_err(|e| anyhow::anyhow!("GROUP-002 组池撤销失败: {e}"))
+    ensure_member_conn(node, &rec.addr, 10).await?;
+    let addr = rec.addr;
+    let rev = tokio::task::spawn_blocking(move || {
+        let (a, p, t) = (
+            CString::new(addr).map_err(|_| anyhow::anyhow!("地址含 NUL"))?,
+            CString::new(proto).map_err(|_| anyhow::anyhow!("proto 含 NUL"))?,
+            CString::new(target).map_err(|_| anyhow::anyhow!("target 含 NUL"))?,
+        );
+        let mut rev = 0u64;
+        let rc = unsafe { ffi::ffi_group_revoke_remote(node, a.as_ptr(), p.as_ptr(), t.as_ptr(), 0, &mut rev) };
+        ffi::check(rc, "ffi_group_revoke_remote").map(|_| rev)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("组池撤销任务失败: {e}"))?
+    .map_err(|e| anyhow::anyhow!("GROUP-002 组池撤销失败: {e}"))?;
+    Ok(Some(rev))
 }
 
 /// 退出分组（成员面；管理员不可退出——基座 Leave 对 G 自身拒绝）。
@@ -1307,10 +1517,17 @@ pub async fn group_leave(group_id: String) -> anyhow::Result<u64> {
         .into_iter()
         .find(|r| r.id == group_id)
         .ok_or_else(|| anyhow::anyhow!("GROUP-001 未加入该组: {group_id}"))?;
-    ensure_member_conn(&node, &rec.addr, 10).await?;
-    let rev = fabric::group_leave(&node, &rec.addr)
-        .await
-        .map_err(|e| anyhow::anyhow!("GROUP-001 退出分组失败: {e}"))?;
+    ensure_member_conn(node, &rec.addr, 10).await?;
+    let addr = rec.addr;
+    let rev = tokio::task::spawn_blocking(move || {
+        let a = CString::new(addr).map_err(|_| anyhow::anyhow!("地址含 NUL"))?;
+        let mut rev = 0u64;
+        let rc = unsafe { ffi::ffi_group_leave(node, a.as_ptr(), 0, &mut rev) };
+        ffi::check(rc, "ffi_group_leave").map(|_| rev)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("退出分组任务失败: {e}"))?
+    .map_err(|e| anyhow::anyhow!("GROUP-001 退出分组失败: {e}"))?;
     let recs: Vec<GroupPeerRec> = group_peers_load().into_iter().filter(|r| r.id != group_id).collect();
     group_peers_save(&recs)?;
     Ok(rev)
@@ -1322,6 +1539,9 @@ pub fn group_remove_member(group_id: String, target_short_id: String) -> anyhow:
     if group_id != short_id() {
         anyhow::bail!("GROUP-001 仅组管理员（自己的组）可移除成员");
     }
-    node.group_remove_member(&target_short_id)
-        .map_err(|e| anyhow::anyhow!("GROUP-001 移除成员失败（{}）", e.code()))
+    let args = cjson(&serde_json::json!({ "short_id": target_short_id }))?;
+    json_call_act::<Option<u64>>("ffi_group_remove_member", |o, c| unsafe {
+        ffi::ffi_group_remove_member(node, args.as_ptr(), o, c)
+    })
+    .map_err(|e| anyhow::anyhow!("GROUP-001 移除成员失败: {e}"))
 }

@@ -91,8 +91,9 @@ const List<BoxShadow> shadowH = [
   BoxShadow(color: Color(0x1a1c2430), offset: Offset(0, 12), blurRadius: 28),
 ];
 
-/// 等宽数字/代码字体（原型 ui-monospace,Menlo）。
-const monoFamily = 'Menlo';
+/// 等宽数字/代码字体（2026-12-03 三端对齐：原 Menlo 为 macOS 专属，
+/// 改用打包的 JetBrains Mono，三端渲染一致）
+const monoFamily = 'SwallowMono';
 TextStyle mono(double size,
     {FontWeight w = FontWeight.w500, Color? color}) {
   return TextStyle(
@@ -117,7 +118,10 @@ ThemeData appTheme(bool dark) {
     ),
     scaffoldBackgroundColor: AppColors.bg,
     splashFactory: NoSplash.splashFactory, // 桌面端去水波纹，贴近原型 transition
-    fontFamily: '-apple-system',
+    // 2026-12-03 三端 UI 对齐：原 '-apple-system' 仅 macOS 可解析（Win/Linux
+    // 回退系统字体导致视觉差异），改用打包的 Noto Sans SC；fallback 兜底缺字形场景
+    fontFamily: 'SwallowSans',
+    fontFamilyFallback: const ['PingFang SC', 'Microsoft YaHei UI', 'Noto Sans CJK SC'],
   );
   return base.copyWith(
     textSelectionTheme: TextSelectionThemeData(

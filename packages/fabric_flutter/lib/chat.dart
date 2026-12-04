@@ -7,22 +7,23 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `chat_bus`, `chat_state`, `encode_msg`, `init_state`, `next_id`, `now_millis`, `parse_msg`, `pump`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `ChatConverter`, `ChatSession`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `abort`, `clone`, `describe`, `fmt`, `open`, `proto`
-// These functions are ignored (category: IgnoreBecauseExplicitAttribute): `attach`, `has_session`, `new`, `send_text`, `subscribe_chat_bus`, `test_ctx`
+// These functions are ignored because they are not marked as `pub`: `chat_bus`, `chat_in_close`, `chat_in_data`, `chat_in_open`, `chat_out_close`, `chat_out_data`, `chat_state`, `encode_payload`, `init_state`, `mark_closed`, `new`, `next_id`, `now_millis`, `parse_msg`, `pop`, `pump_loop`, `push`, `queue_of_session`, `send_via`, `session_raw`, `shutdown`, `write`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `ChatState`, `SessionQueue`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `fmt`
+// These functions are ignored (category: IgnoreBecauseExplicitAttribute): `subscribe_chat_bus`
+// These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `has_session`
 
 /// Dart 侧消息流（OS 线程阻塞转发，api.rs subscribe_events 同款模式）
 Stream<ChatMsgEvent> subscribeChatEvents() =>
     RustLib.instance.api.crateChatSubscribeChatEvents();
 
-/// 发送一条聊天文本（复用既有会话，含对端拨入的；否则反查地址拨号建会话）
-Future<String> chatSend({required String shortId, required String text}) =>
-    RustLib.instance.api.crateChatChatSend(shortId: shortId, text: text);
-
 /// 会话表查询（未 init 报错）
 Future<bool> chatHasSession({required String shortId}) =>
     RustLib.instance.api.crateChatChatHasSession(shortId: shortId);
+
+/// 发送一条聊天文本（复用既有会话，含对端拨入的；否则反查地址拨号建会话）
+Future<String> chatSend({required String shortId, required String text}) =>
+    RustLib.instance.api.crateChatChatSend(shortId: shortId, text: text);
 
 /// 一条聊天消息事件（CHAT_BUS 承载；from = 发送方设备代码）
 class ChatMsgEvent {

@@ -1,14 +1,15 @@
-//! rc 绑定包（批次②）：`/peercap/rc/1.0.0` 远程控制输入事件承载（PF v1.8 §8.7.5）。
+//! rc 绑定包（批次③）：`/peercap/rc/1.0.0` FFI 泵模式远控输入事件承载（PF v1.8 §8.7.5）。
 //!
 //! 方向语义（对齐 chat：无角色协商信封，open 即事件流）：
-//! - 被控端（拨入）：open → ControlledStart 事件上抛（弹窗提示）→ 读循环逐信封
-//!   解析 → 限速（240 事件/秒滑动窗口）→ 归一化坐标换算 → enigo 注入；
-//!   非法信封违规计数 3 次断连（FR-SESS-04）；注入失败上抛 InjectError 引导事件，
-//!   连续失败 5 次断会话；CLOSE/EOM/断连 → ControlledStop 上抛
-//! - 控制端（拨出）：rc_control 拨号建会话 → rc_send_event 逐事件发信封；
-//!   rc_stop_control 发 CLOSE 停止；控制端方向不读事件（v1 断开靠发送失败感知）
-//! - 一键断开（被控端）：rc_disconnect 遍历全部被控会话发 CLOSE + aborts 强拆
-//!   （对齐 chat FR-SESS-08 撤销路径）
+//! - 被控端（拨入）：converter 注册（data_fn 泵模式）→ open → ControlledStart 事件上抛
+//!   （弹窗提示）→ 读循环逐信封解析 → 限速（240 事件/秒滑动窗口）→ 归一化坐标换算 →
+//!   enigo 注入；非法信封违规计数 3 次断连（FR-SESS-04，FFI 治理面）；注入失败上抛
+//!   InjectError 引导事件，连续失败 5 次断会话；CLOSE/EOM/对端 EOF → ControlledStop 上抛
+//! - 控制端（拨出）：rc_control 拨号建会话（open_tunnel Pumped）→ rc_send_event 逐事件
+//!   发信封；rc_stop_control 主动拆除（ffi_session_close 发 CLOSE）；控制端方向不读
+//!   事件（v1 断开靠发送失败感知，drain 任务耗干帧防积压）
+//! - 一键断开（被控端）：rc_disconnect 遍历全部被控会话先记原因再拆除（对齐 chat
+//!   FR-SESS-08 撤销路径）
 //!
 //! 信封（DATA payload）：`[len u32 LE][UTF-8 JSON]`，事件集 v1 六类：
 //! `{"t":"mm","x","y"}`（0-1 归一化）/ `{"t":"md"|"mu","x","y","b"}`（0左1右2中）/
@@ -19,18 +20,15 @@
 //! 004 注入失败 / 005 信封非法。
 
 use std::collections::{HashMap, VecDeque};
+use std::ffi::{c_char, c_void};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
-use fabric::{
-    short_id_of, Converter, FabricError, Frame, FrameCodec, FrameKind, Registry, SessionCtx,
-    SessionIo,
-};
-use futures::{SinkExt, StreamExt};
-use tokio_util::codec::{FramedRead, FramedWrite};
-
+use crate::api::{cstr, node, peer_addr_of, short_id_of};
 use crate::bus::Bus;
+use crate::chat::{SessionQueue, FLAG_EOM, KIND_CLOSE, KIND_DATA};
+use crate::ffi::{self, ConverterCbs, SessionDataCbs};
 use crate::frb_generated::StreamSink;
 use crate::rinj::{EnigoInjector, FailInjector, InputInjector, RcAction};
 
@@ -70,16 +68,16 @@ pub enum RcEventDto {
     },
 }
 
-/// 事件总线（被控端 open/pump 与测试共用）
+/// 事件总线（被控端 pump 与测试共用）
 static RC_BUS: OnceLock<Bus<RcEventDto>> = OnceLock::new();
-/// 全局 rc 转换器句柄（init 注册时存入；rc_control/rc_send_event 使用）
-static RC_STATE: OnceLock<Arc<RcConverter>> = OnceLock::new();
+/// 全局 rc 状态（init 注册时存入；rc_control/rc_send_event 使用）
+static RC_STATE: OnceLock<Arc<RcState>> = OnceLock::new();
 
 fn rc_bus() -> &'static Bus<RcEventDto> {
     RC_BUS.get_or_init(|| Bus::new(64))
 }
 
-fn rc_state() -> anyhow::Result<Arc<RcConverter>> {
+fn rc_state() -> anyhow::Result<Arc<RcState>> {
     RC_STATE
         .get()
         .cloned()
@@ -126,12 +124,12 @@ pub(crate) enum RcEvent {
     KeyUp { ch: Option<char>, hid: Option<u32> },
 }
 
-/// 构造 DATA 信封帧：`[len u32 LE][JSON UTF-8]`
-pub(crate) fn encode_envelope(payload_json: &str) -> Result<Frame, FabricError> {
+/// 编码 DATA 信封 payload：`[len u32 LE][JSON UTF-8]`
+pub(crate) fn encode_payload(payload_json: &str) -> Vec<u8> {
     let mut payload = Vec::with_capacity(4 + payload_json.len());
     payload.extend_from_slice(&(payload_json.len() as u32).to_le_bytes());
     payload.extend_from_slice(payload_json.as_bytes());
-    Ok(Frame::data(payload)?)
+    payload
 }
 
 /// 解析信封 payload → 事件；Err 文案用于违规计数（RC-005）
@@ -231,8 +229,6 @@ fn to_abs(norm: f64, full: f64) -> i32 {
     (norm.clamp(0.0, 1.0) * full).round() as i32
 }
 
-// ---------- 转换器 ----------
-
 /// 滑动窗口限速：窗口内最多 max 个事件，超限等待滑出
 struct RateWindow {
     max: u32,
@@ -266,82 +262,48 @@ impl RateWindow {
     }
 }
 
-// ---------- 转换器 ----------
+// ---------- FFI 泵模式状态 ----------
 
-/// 会话条目（写半部收口；读循环只持 reader）
-pub(crate) struct RcSession {
-    writer: tokio::sync::Mutex<FramedWrite<tokio::io::WriteHalf<fabric::RawStream>, FrameCodec>>,
+/// 被控端会话条目（队列 + 拆除原因；一键断开/Gate 撤回先记原因再拆，ControlledStop 文案取此）
+pub(crate) struct ControlledSession {
+    /// 控制方设备代码（ControlledStart/Stop 事件字段）
+    pub(crate) peer: String,
+    /// FFI 泵共享队列
+    pub(crate) q: Arc<SessionQueue>,
+    /// 拆除原因（关闭回调携带 / 一键断开先行记录）
+    pub(crate) reason: Mutex<String>,
 }
 
-/// 强拆信号 + 拆除原因（abort 先写原因再通知，ControlledStop 文案取此）
-struct AbortHandle {
-    sig: tokio::sync::Notify,
-    reason: Mutex<String>,
-}
-
-impl AbortHandle {
-    fn new() -> Self {
-        Self { sig: tokio::sync::Notify::new(), reason: Mutex::new(String::new()) }
-    }
-    fn set_reason(&self, reason: &str) {
-        *self.reason.lock().unwrap() = reason.to_string();
-    }
-    fn reason(&self) -> String {
-        self.reason.lock().unwrap().clone()
-    }
-}
-
-/// rc 转换器：控制端会话表 + 被控端会话/强拆表 + 拨号串行化
-pub struct RcConverter {
+/// rc 全局状态：注入器 + 控制端会话表 + 被控端会话表 + 拨号串行化
+#[flutter_rust_bridge::frb(ignore)]
+pub struct RcState {
     injector: Arc<dyn InputInjector>,
-    /// 控制端会话表：对端设备代码 → 会话（rc_send_event 复用）
-    sessions: Mutex<HashMap<String, Arc<RcSession>>>,
-    /// 被控端会话表：session_id → 会话（一键断开发 CLOSE 用）
-    controlled: Mutex<HashMap<String, Arc<RcSession>>>,
-    /// 被控端强拆信号：session_id → 信号（Gate 撤回/一键断开）
-    aborts: Mutex<HashMap<String, Arc<AbortHandle>>>,
+    /// 控制端会话表：对端设备代码 → 队列（rc_send_event 复用）
+    sessions: Mutex<HashMap<String, Arc<SessionQueue>>>,
+    /// 被控端会话表：session_id → 条目（一键断开/close 回调定位用）
+    controlled: Mutex<HashMap<String, Arc<ControlledSession>>>,
     /// 拨号串行化（防并发 rc_control 双拨对端产生双会话）
     dial_guard: tokio::sync::Mutex<()>,
 }
 
-impl RcConverter {
-    /// （frb ignore：Dart 面只经顶层 api 操作）
-    #[flutter_rust_bridge::frb(ignore)]
-    pub fn new(injector: Arc<dyn InputInjector>) -> Self {
+impl RcState {
+    fn new(injector: Arc<dyn InputInjector>) -> Self {
         Self {
             injector,
             sessions: Mutex::new(HashMap::new()),
             controlled: Mutex::new(HashMap::new()),
-            aborts: Mutex::new(HashMap::new()),
             dial_guard: tokio::sync::Mutex::new(()),
         }
     }
 
-    /// 控制端会话表查询（测试断言复用语义 + rc_control 双检）
-    #[flutter_rust_bridge::frb(ignore)]
+    /// 控制端会话表查询（rc_control 双检）
     pub fn has_session(&self, peer_short: &str) -> bool {
         self.sessions.lock().unwrap().contains_key(peer_short)
     }
 
     /// 被控端会话数（测试断言一键断开清表）
-    #[flutter_rust_bridge::frb(ignore)]
     pub fn controlled_count(&self) -> usize {
         self.controlled.lock().unwrap().len()
-    }
-
-    /// 控制端方向注册会话：writer 入表 + 读循环接管（对齐 chat attach）
-    #[flutter_rust_bridge::frb(ignore)]
-    pub fn attach(self: &Arc<Self>, peer_short: &str, io: SessionIo) {
-        let sess = Arc::new(RcSession { writer: tokio::sync::Mutex::new(io.writer) });
-        self.sessions.lock().unwrap().insert(peer_short.to_string(), sess);
-        // 读循环（控制端 v1 不读事件：CLOSE/断开即退出清表，断开靠 rc_send_event 报错感知）
-        let me = self.clone();
-        let peer = peer_short.to_string();
-        tokio::spawn(async move {
-            let mut reader = io.reader;
-            while reader.next().await.is_some() {} // 只耗干到断开
-            me.sessions.lock().unwrap().remove(&peer);
-        });
     }
 
     /// 执行一条线上事件：坐标换算 + 注入（md/mu 先移动后按下/释放，rustdesk 口径）
@@ -380,552 +342,304 @@ impl RcConverter {
         }
     }
 
-    /// 被控端读循环：逐信封注入；返回结束原因（open 据此上抛 ControlledStop）
+    /// 违规上报（FFI 治理面，仅入站会话有效；返回 true = 超限须再 session_close 断连）
+    fn report_violation(&self, q: &SessionQueue, msg: &str) -> bool {
+        let session = q.session_raw();
+        if session == 0 {
+            return false;
+        }
+        match cstr(msg) {
+            Ok(k) => {
+                let rc = unsafe { ffi::ffi_session_report_violation(session, k.as_ptr()) };
+                rc == 1
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// 被控端读循环：逐信封注入；返回（结束原因，是否需本地拆除）。
+    /// EOF（close_fn 已触发）/对端 CLOSE/EOM → 基座泵自行收尾（不 close）；
+    /// 违规超限（RC-005）/注入失败（RC-004）→ 本地主动拆除。
     async fn pump_controlled(
         &self,
-        ctx: &SessionCtx,
-        mut reader: FramedRead<tokio::io::ReadHalf<fabric::RawStream>, FrameCodec>,
-        abort: Arc<AbortHandle>,
-    ) -> String {
+        q: &SessionQueue,
+        tear_reason: &Mutex<String>,
+    ) -> (String, bool) {
         let mut rate = RateWindow::new(RATE_MAX_EVENTS, RATE_WINDOW);
         let mut fail_streak = 0u32;
         loop {
-            let item = tokio::select! {
-                item = reader.next() => item,
-                // 强拆（FR-SESS-08）：一键断开/Gate 撤回，原因取 handle 记录
-                _ = abort.sig.notified() => return abort.reason(),
+            let Some((kind, flags, payload)) = q.pop().await else {
+                // EOF 或本地强拆：原因取先行记录（一键断开/Gate 撤回），无记录 = 连接断开
+                let r = tear_reason.lock().unwrap().clone();
+                return (if r.is_empty() { "连接断开".into() } else { r }, false);
             };
-            match item {
-                Some(Ok(frame)) => match frame.kind {
-                    FrameKind::Close => return "控制方已结束控制".into(),
-                    FrameKind::Data => {
-                        match parse_event(&frame.payload) {
-                            Ok(ev) => {
-                                rate.acquire().await;
-                                if let Err(msg) = self.apply(&ev).await {
-                                    fail_streak += 1;
-                                    rc_bus().publish(RcEventDto::InjectError {
-                                        message: msg.to_string(),
-                                    });
-                                    if fail_streak >= MAX_INJECT_FAILS {
-                                        return "连续注入失败断开（RC-004）".into();
-                                    }
-                                } else {
-                                    fail_streak = 0;
+            match kind {
+                KIND_DATA => {
+                    match parse_event(&payload) {
+                        Ok(ev) => {
+                            rate.acquire().await;
+                            if let Err(msg) = self.apply(&ev).await {
+                                fail_streak += 1;
+                                rc_bus().publish(RcEventDto::InjectError {
+                                    message: msg.to_string(),
+                                });
+                                if fail_streak >= MAX_INJECT_FAILS {
+                                    return ("连续注入失败断开（RC-004）".into(), true);
                                 }
-                            }
-                            Err(detail) => {
-                                // 非法信封：违规计数（累计 3 次断连 FR-SESS-04）
-                                if ctx.report_violation(format!("RC-005 信封非法: {detail}")) {
-                                    return "协议违规断连（RC-005 违规累计 3 次）".into();
-                                }
+                            } else {
+                                fail_streak = 0;
                             }
                         }
-                        if frame.is_eom() {
-                            return "控制方已结束控制".into();
+                        Err(detail) => {
+                            // 非法信封：违规计数（累计 3 次断连 FR-SESS-04）
+                            if self.report_violation(
+                                q,
+                                &format!("RC-005 信封非法: {detail}"),
+                            ) {
+                                return (
+                                    "协议违规断连（RC-005 违规累计 3 次）".into(),
+                                    true,
+                                );
+                            }
                         }
                     }
-                    _ => {} // Ping/Meta 等 rc v1 不处理，忽略
-                },
-                Some(Err(e)) => {
-                    if ctx.report_violation(e.to_string()) {
-                        return "协议违规断连（违规累计 3 次）".into();
+                    if flags & FLAG_EOM != 0 {
+                        return ("控制方已结束控制".into(), false);
                     }
                 }
-                None => return "连接断开".into(),
+                KIND_CLOSE => return ("控制方已结束控制".into(), false),
+                _ => {} // Ping/Meta 等 rc v1 不处理，忽略
             }
         }
     }
+
+    /// 被控端会话任务：pump → 本地拆除（如需）→ 双清 → ControlledStop 上抛
+    /// （in_open 蹦床与模块测试共用入口）
+    pub(crate) async fn controlled_session_task(
+        state: Arc<RcState>,
+        sid: String,
+        cs: Arc<ControlledSession>,
+    ) {
+        let (reason, need_close) =
+            state.pump_controlled(&cs.q, &cs.reason).await;
+        if need_close {
+            cs.q.shutdown(&reason).await;
+        }
+        state.controlled.lock().unwrap().remove(&sid);
+        rc_bus().publish(RcEventDto::ControlledStop { peer: cs.peer.clone(), reason });
+    }
+
+    /// 控制端 drain：耗干入站帧到关闭（v1 不读事件，防队列积压），退出清表
+    async fn drain_out(&self, peer: String, q: Arc<SessionQueue>) {
+        while q.pop().await.is_some() {}
+        self.sessions.lock().unwrap().remove(&peer);
+    }
 }
 
-#[async_trait]
-impl Converter for RcConverter {
-    fn proto(&self) -> &str {
-        RC_PROTO
+// ---------- FFI 蹦床 ----------
+
+// 出站（ud = Arc<SessionQueue>，open_tunnel 先行装配）
+unsafe extern "C" fn rc_out_data(
+    ud: *mut c_void, _session: u64, kind: u8, flags: u8, data: *const u8, len: u32,
+) {
+    let q = unsafe { &*(ud as *const SessionQueue) };
+    let payload =
+        if data.is_null() || len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(data, len as usize) } };
+    q.push(kind, flags, payload);
+}
+
+unsafe extern "C" fn rc_out_close(ud: *mut c_void, _session: u64, _err: *const c_char) {
+    let q = unsafe { &*(ud as *const SessionQueue) };
+    if q.mark_closed() {
+        drop(unsafe { Arc::from_raw(ud as *const SessionQueue) });
     }
+}
 
-    fn describe(&self) -> String {
-        "rc 远控输入通道（上层应用协议，绑定包承载，PF v1.8 §8.7.5）".into()
+// 入站（ud = RcState 静态指针，converter 永驻进程）
+unsafe extern "C" fn rc_in_open(ud: *mut c_void, session: u64, ctx_json: *const c_char) {
+    let state = unsafe { &*(ud as *const RcState) };
+    let Ok(ctx) = (unsafe { std::ffi::CStr::from_ptr(ctx_json) }).to_str()
+        .map(|s| serde_json::from_str::<serde_json::Value>(s))
+        .unwrap_or_else(|_| Ok(serde_json::Value::Null))
+    else {
+        return;
+    };
+    let peer_full = ctx.get("peer").and_then(|v| v.as_str()).unwrap_or("");
+    if peer_full.is_empty() {
+        return; // 无 peer 无法归属，放弃消费（会话随基座泵自行收尾）
     }
-
-    /// 拨入会话（被控端）：身份解析 → 登记 → ControlledStart → 读循环 → 双清 → ControlledStop。
-    /// open 返回即会话结束（converter.rs:111-124 契约）。
-    async fn open(&self, ctx: SessionCtx, io: SessionIo) -> Result<(), FabricError> {
-        let from = short_id_of(ctx.peer.as_str())
-            .unwrap_or_else(|| ctx.peer.as_str().to_string());
-        let sid = ctx.session_id.to_string();
-        let abort = Arc::new(AbortHandle::new());
-        let sess = Arc::new(RcSession { writer: tokio::sync::Mutex::new(io.writer) });
-        self.controlled.lock().unwrap().insert(sid.clone(), sess);
-        self.aborts.lock().unwrap().insert(sid.clone(), abort.clone());
-
-        rc_bus().publish(RcEventDto::ControlledStart { peer: from.clone() });
-        let reason = self.pump_controlled(&ctx, io.reader, abort).await;
-
-        // 退出双清（会话表 + 强拆表）
-        self.controlled.lock().unwrap().remove(&sid);
-        self.aborts.lock().unwrap().remove(&sid);
-        rc_bus().publish(RcEventDto::ControlledStop { peer: from, reason });
-        Ok(())
-    }
-
-    /// Gate 撤回/本地拆除强拆（FR-SESS-08）：先记原因再通知读循环退出
-    fn abort(&self, session_id: &str) {
-        if let Some(h) = self.aborts.lock().unwrap().get(session_id) {
-            h.set_reason("授权撤销，会话被拆除");
-            h.sig.notify_one();
+    let from = short_id_of(peer_full).unwrap_or_else(|| peer_full.to_string());
+    let q = Arc::new(SessionQueue::new());
+    q.session.store(session, Ordering::SeqCst);
+    let sid = ctx
+        .get("session_id")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(session)
+        .to_string();
+    let cs = Arc::new(ControlledSession {
+        peer: from.clone(),
+        q: q.clone(),
+        reason: Mutex::new(String::new()),
+    });
+    state.controlled.lock().unwrap().insert(sid.clone(), cs.clone());
+    rc_bus().publish(RcEventDto::ControlledStart { peer: from });
+    // 读循环接管（回调线程经 init 存入的 Handle spawn）；退出双清 + ControlledStop
+    crate::api::spawn_task(async move {
+        // 读循环需要 Arc<RcState>：从 init 装配的全局句柄取（ud 泄漏指针不可
+        // Arc::from_raw，那会消耗托管引用使后续回调悬垂）
+        if let Some(st) = RC_STATE.get() {
+            RcState::controlled_session_task(st.clone(), sid, cs).await;
         }
+    });
+}
+
+unsafe extern "C" fn rc_in_data(
+    ud: *mut c_void, session: u64, kind: u8, flags: u8, data: *const u8, len: u32,
+) {
+    let state = unsafe { &*(ud as *const RcState) };
+    let payload =
+        if data.is_null() || len == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(data, len as usize) } };
+    if let Some(cs) = state.controlled.lock().unwrap().get(&session.to_string()).cloned() {
+        cs.q.push(kind, flags, payload);
+    }
+}
+
+unsafe extern "C" fn rc_in_close(ud: *mut c_void, session: u64, err: *const c_char) {
+    let state = unsafe { &*(ud as *const RcState) };
+    if let Some(cs) = state.controlled.lock().unwrap().get(&session.to_string()).cloned() {
+        // 基座拆除原因（Gate 撤回/违规强拆文案）先行记录，ControlledStop 取此
+        if !err.is_null() {
+            let msg = unsafe { std::ffi::CStr::from_ptr(err) }.to_string_lossy().to_string();
+            if !msg.is_empty() {
+                *cs.reason.lock().unwrap() = msg;
+            }
+        }
+        cs.q.mark_closed();
     }
 }
 
 // ---------- init 注册 + 顶层 API ----------
 
-/// init 注册入口（api.rs init_with_ports 装配时调用）。
+/// init 注册入口（api.rs init_with_ports 装配时调用；ud = RcState 泄漏指针）。
 /// 注入器构造失败（如 macOS 无辅助功能权限）不阻断 init：降级 FailInjector，
 /// 注入报 RC-004 引导文案（用户决议 2026-12-03）
-pub(crate) fn init_state(registry: &mut Registry) -> anyhow::Result<()> {
+pub(crate) fn init_state(registry: u64) -> anyhow::Result<()> {
     let injector: Arc<dyn InputInjector> = match EnigoInjector::new() {
         Ok(e) => Arc::new(e),
         Err(e) => Arc::new(FailInjector(e.to_string())),
     };
-    let conv = Arc::new(RcConverter::new(injector));
-    registry
-        .register(conv.clone())
-        .map_err(|e| anyhow::anyhow!("rc 转换器注册失败: {e}"))?;
-    let _ = RC_STATE.set(conv);
+    let state = Arc::new(RcState::new(injector));
+    let ud = Arc::into_raw(state.clone()) as *mut RcState as *mut c_void;
+    let cbs = ConverterCbs {
+        open_fn: Some(rc_in_open),
+        data_fn: Some(rc_in_data),
+        close_fn: Some(rc_in_close),
+    };
+    ffi::check(
+        unsafe { ffi::ffi_registry_register_converter(registry, cstr(RC_PROTO)?.as_ptr(), cbs, ud) },
+        "rc 转换器注册",
+    )?;
+    let _ = RC_STATE.set(state);
     Ok(())
 }
 
 /// 控制端：与被控端建立控制会话（已存在则幂等复用）
 pub async fn rc_control(short_id: String) -> anyhow::Result<()> {
-    let conv = rc_state()?;
-    if conv.has_session(&short_id) {
+    let state = rc_state()?;
+    if state.has_session(&short_id) {
         return Ok(());
     }
     // 拨号路径（串行化防并发双拨产生双会话）；双检防等待期间另一请求已建会话
-    let _guard = conv.dial_guard.lock().await;
-    if conv.has_session(&short_id) {
+    let _guard = state.dial_guard.lock().await;
+    if state.has_session(&short_id) {
         return Ok(());
     }
-    let node = crate::api::node()?;
-    let addr = crate::api::peer_addr_of(&node, &short_id, DIAL_TIMEOUT)
+    let node = node()?;
+    let addr = peer_addr_of(node, &short_id, DIAL_TIMEOUT)
         .await
         .map_err(|e| anyhow::anyhow!("RC-001 拨号失败: {e}"))?;
-    let io = node
-        .open_tunnel_stream(&addr, RC_PROTO, "*", DIAL_TIMEOUT)
-        .await
-        .map_err(|e| anyhow::anyhow!("RC-001 拨号失败: {e}"))?;
-    conv.attach(&short_id, io);
+    let q = Arc::new(SessionQueue::new());
+    // Pumped：帧可在 open_tunnel 返回前到达 → 回调 ud 先行装配
+    // （裸指针不可跨 spawn_blocking：以 usize 携带、闭包内还原）
+    let ud = Arc::into_raw(q.clone()) as *mut SessionQueue as *mut c_void as usize;
+    let cbs = SessionDataCbs { data_fn: Some(rc_out_data), close_fn: Some(rc_out_close) };
+    let (a, p, t) = (cstr(&addr)?, cstr(RC_PROTO)?, cstr("*")?);
+    // 句柄在闭包内声明并返回带出（u64 是 Copy，外层变量经 move 捕获的是副本，写不回去）
+    let (rc, sess) = tokio::task::spawn_blocking(move || unsafe {
+        let mut sess = 0u64;
+        let rc = ffi::ffi_open_tunnel(
+            node, a.as_ptr(), p.as_ptr(), t.as_ptr(),
+            DIAL_TIMEOUT.as_millis() as u64, cbs, ud as *mut c_void, &mut sess,
+        );
+        (rc, sess)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("RC-001 拨号任务失败: {e}"))?;
+    ffi::check(rc, "ffi_open_tunnel").map_err(|e| anyhow::anyhow!("RC-001 拨号失败: {e}"))?;
+    q.session.store(sess, Ordering::SeqCst);
+    state.sessions.lock().unwrap().insert(short_id.clone(), q.clone());
+    // 控制端 v1 不读事件：drain 耗干到关闭（退出清表）
+    let st = state.clone();
+    let peer = short_id.clone();
+    crate::api::spawn_task(async move {
+        st.drain_out(peer, q).await;
+    });
     Ok(())
 }
 
 /// 控制端：发送一条输入事件（payload 为事件 JSON 文本，控制端只打包信封）
 pub async fn rc_send_event(short_id: String, payload: String) -> anyhow::Result<()> {
-    let conv = rc_state()?;
+    let state = rc_state()?;
     // 边界校验：JSON 合法才发（避免浪费对端违规计数）
     if serde_json::from_str::<serde_json::Value>(&payload).is_err() {
         anyhow::bail!("RC-003 事件 JSON 非法");
     }
-    let sess = conv
+    let q = state
         .sessions
         .lock()
         .unwrap()
         .get(&short_id)
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("RC-002 与 {short_id} 无控制会话"))?;
-    let frame = encode_envelope(&payload)?;
-    sess.writer
-        .lock()
-        .await
-        .send(frame)
+    let frame = encode_payload(&payload);
+    q.write(KIND_DATA, 0, &frame)
         .await
         .map_err(|e| anyhow::anyhow!("RC-003 事件发送失败: {e}"))?;
     Ok(())
 }
 
-/// 控制端：主动停止对某对端的控制（发 CLOSE → 对端 ControlledStop）
+/// 控制端：主动停止对某对端的控制（ffi_session_close 发 CLOSE → 对端 ControlledStop）
 pub async fn rc_stop_control(short_id: String) -> anyhow::Result<()> {
-    let conv = rc_state()?;
-    let sess = conv
+    let state = rc_state()?;
+    let q = state
         .sessions
         .lock()
         .unwrap()
         .remove(&short_id)
         .ok_or_else(|| anyhow::anyhow!("RC-002 与 {short_id} 无控制会话"))?;
-    let _ = sess
-        .writer
-        .lock()
-        .await
-        .send(Frame::close("")?)
-        .await
-        .map_err(|e| anyhow::anyhow!("RC-003 关闭帧发送失败: {e}"));
-    Ok(()) // sess Arc 释放 → 子流关闭
-}
-
-/// 被控端：一键断开全部控制会话（发 CLOSE + aborts 强拆，FR-SESS-08）
-pub async fn rc_disconnect() -> anyhow::Result<()> {
-    let conv = rc_state()?;
-    let items: Vec<(Arc<RcSession>, Arc<AbortHandle>)> = {
-        let ctrl = conv.controlled.lock().unwrap();
-        let ab = conv.aborts.lock().unwrap();
-        ctrl.iter()
-            .filter_map(|(sid, s)| ab.get(sid).map(|h| (s.clone(), h.clone())))
-            .collect()
-    };
-    if items.is_empty() {
-        anyhow::bail!("RC-002 当前无被控会话");
-    }
-    for (sess, h) in items {
-        h.set_reason("一键断开");
-        // notify 先行：pump 的 select 在 CLOSE 帧与强拆信号同时就绪时随机分支，
-        // 先 notify 保证 reason 稳定为「一键断开」（sess clone 持有，CLOSE 照发）
-        h.sig.notify_one();
-        // CLOSE 尽力而为；失败不阻断强拆语义
-        if let Ok(frame) = Frame::close("") {
-            let _ = sess.writer.lock().await.send(frame).await;
-        }
-    }
+    // 发 CLOSE + 停泵；对端收 CLOSE 帧结束会话（reason 文案对端固定）
+    q.shutdown("本地停止").await;
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    /// 信封字节构造（测试专用：[len u32 LE][JSON]）
-    fn env(json: &str) -> Vec<u8> {
-        let mut p = (json.len() as u32).to_le_bytes().to_vec();
-        p.extend_from_slice(json.as_bytes());
-        p
+/// 被控端：一键断开全部控制会话（先记原因再拆除，FR-SESS-08）
+pub async fn rc_disconnect() -> anyhow::Result<()> {
+    let state = rc_state()?;
+    let items: Vec<(String, Arc<ControlledSession>)> = state
+        .controlled
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(sid, cs)| (sid.clone(), cs.clone()))
+        .collect();
+    if items.is_empty() {
+        anyhow::bail!("RC-002 当前无被控会话");
     }
-
-    fn env_frame(json: &str) -> Frame {
-        encode_envelope(json).unwrap()
+    for (_sid, cs) in items {
+        // 原因先行记录（pump EOF 分支取此文案，保证 reason 稳定为「一键断开」）；
+        // shutdown 发 CLOSE（控制端 drain 感知）+ 本地停泵
+        *cs.reason.lock().unwrap() = "一键断开".into();
+        cs.q.shutdown("一键断开").await;
     }
-
-    // ---------- 信封编解码 ----------
-
-    #[test]
-    fn envelope_roundtrip_all_types() {
-        let cases: Vec<(&str, RcEvent)> = vec![
-            (r#"{"t":"mm","x":0.5,"y":0.25}"#, RcEvent::MouseMove { x: 0.5, y: 0.25 }),
-            (
-                r#"{"t":"md","x":0.1,"y":0.2,"b":0}"#,
-                RcEvent::MouseDown { x: 0.1, y: 0.2, b: 0 },
-            ),
-            (
-                r#"{"t":"mu","x":0.1,"y":0.2,"b":2}"#,
-                RcEvent::MouseUp { x: 0.1, y: 0.2, b: 2 },
-            ),
-            (r#"{"t":"mw","dy":-3}"#, RcEvent::Wheel { dy: -3 }),
-            (
-                r#"{"t":"kd","ch":"a"}"#,
-                RcEvent::KeyDown { ch: Some('a'), hid: None },
-            ),
-            (
-                r#"{"t":"ku","hid":40}"#,
-                RcEvent::KeyUp { ch: None, hid: Some(40) },
-            ),
-        ];
-        for (json, want) in cases {
-            assert_eq!(parse_event(&env(json)), Ok(want), "case {json}");
-        }
-    }
-
-    #[test]
-    fn envelope_invalid_cases() {
-        let bad: Vec<Vec<u8>> = vec![
-            b"garbage".to_vec(),                                  // 短于 4B
-            env(r#"{"t":"xx"}"#),                                 // 未知类型
-            env(r#"{"t":"mm","x":0.5}"#),                         // 缺 y
-            env(r#"{"t":"mm","x":1.5,"y":0.5}"#),                 // x 越界
-            env(r#"{"t":"md","x":0.5,"y":0.5,"b":5}"#),           // b 越界
-            env(r#"{"t":"kd"}"#),                                 // 缺 ch/hid
-            env(r#"{"t":"kd","ch":"ab"}"#),                       // ch 多字符
-            env(r#"{"t":"mw"}"#),                                 // 缺 dy
-            r#"{"t":"mm","x":0.5,"y":0.5}"#.as_bytes().to_vec(),  // 无 4B 头
-        ];
-        for p in &bad {
-            assert!(parse_event(p).is_err(), "应违规: {p:?}");
-        }
-    }
-
-    #[test]
-    fn envelope_decode_matches_len() {
-        // 长度字段显式不符（外层故意放大/缩小）
-        let mut p = env(r#"{"t":"mm","x":0.5,"y":0.5}"#);
-        p[0] = 99;
-        assert!(parse_event(&p).is_err());
-    }
-
-    // ---------- 坐标换算 ----------
-
-    #[test]
-    fn coord_to_abs() {
-        assert_eq!(to_abs(0.5, 800.0), 400);
-        assert_eq!(to_abs(0.0, 600.0), 0);
-        assert_eq!(to_abs(1.0, 800.0), 800);
-        assert_eq!(to_abs(-0.5, 800.0), 0); // 越界钳制
-        assert_eq!(to_abs(1.5, 600.0), 600);
-        assert_eq!(to_abs(0.25, 601.0), 150); // round(150.25)
-    }
-
-    // ---------- 限速窗口 ----------
-
-    #[tokio::test]
-    async fn rate_window_throttles_over_max() {
-        let mut w = RateWindow::new(2, Duration::from_millis(200));
-        w.acquire().await;
-        w.acquire().await;
-        let t0 = Instant::now();
-        w.acquire().await; // 第 3 个必须等待最早事件滑出窗口
-        assert!(t0.elapsed() >= Duration::from_millis(100), "限速未生效");
-    }
-
-    #[tokio::test]
-    async fn rate_window_burst_ok() {
-        let mut w = RateWindow::new(240, Duration::from_secs(1));
-        let t0 = Instant::now();
-        for _ in 0..240 {
-            w.acquire().await;
-        }
-        assert!(t0.elapsed() < Duration::from_millis(100), "窗口内 240 个应立即放行");
-    }
-
-    // ---------- duplex 集成：注入序列 / 违规断连 / 注入失败断开 ----------
-
-    /// mock 注入器：记录动作序列 + 可注入失败
-    struct InjectorMock {
-        size: (f64, f64),
-        actions: Mutex<Vec<RcAction>>,
-        fail_next: AtomicU32,
-    }
-
-    impl InjectorMock {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                size: (800.0, 600.0),
-                actions: Mutex::new(Vec::new()),
-                fail_next: AtomicU32::new(0),
-            })
-        }
-        fn fail_n(&self, n: u32) {
-            self.fail_next.store(n, Ordering::SeqCst);
-        }
-        fn actions(&self) -> Vec<RcAction> {
-            self.actions.lock().unwrap().clone()
-        }
-    }
-
-    impl InputInjector for InjectorMock {
-        fn display_size(&self) -> anyhow::Result<(f64, f64)> {
-            Ok(self.size)
-        }
-        fn perform(&self, action: &RcAction) -> anyhow::Result<()> {
-            if self.fail_next.load(Ordering::SeqCst) > 0 {
-                self.fail_next.fetch_sub(1, Ordering::SeqCst);
-                anyhow::bail!("mock 注入失败");
-            }
-            self.actions.lock().unwrap().push(action.clone());
-            Ok(())
-        }
-    }
-
-    /// duplex 装配：被控端 open 后台任务 + 控制端帧写手（ctx 复用 chat::test_ctx）
-    async fn setup_conv(
-        conv: Arc<RcConverter>,
-        tag: &'static str,
-        on_violation: Option<Arc<dyn Fn(String) -> bool + Send + Sync>>,
-    ) -> (
-        tokio::task::JoinHandle<Result<(), FabricError>>,
-        FramedWrite<tokio::io::WriteHalf<tokio::io::DuplexStream>, FrameCodec>,
-    ) {
-        let (a, b) = tokio::io::duplex(65536);
-        let (_ra, wb) = tokio::io::split(a);
-        let mut ctx = crate::chat::test_ctx(tag, RC_PROTO, "*");
-        ctx.on_violation = on_violation;
-        let task = tokio::spawn(async move {
-            let io = SessionIo::new(Box::new(b));
-            conv.open(ctx, io).await
-        });
-        let client = FramedWrite::new(wb, FrameCodec);
-        (task, client) // ra 直接丢弃（被控端 v1 不回写）
-    }
-
-    /// 收集 n 个匹配事件（bus 为进程级共享，按 peer 标签过滤并行测试噪声）。
-    /// InjectError 无 peer 字段：仅注入失败用例收（keep_inject_err=true），其余用例跳过
-    async fn recv_filtered(
-        rx: &mut tokio::sync::broadcast::Receiver<RcEventDto>,
-        tag: &'static str,
-        want: usize,
-        dur: Duration,
-        keep_inject_err: bool,
-    ) -> Vec<RcEventDto> {
-        let deadline = tokio::time::Instant::now() + dur;
-        let mut evs = Vec::new();
-        while evs.len() < want {
-            match rx.try_recv() {
-                Ok(ev) => {
-                    let hit = match &ev {
-                        RcEventDto::ControlledStart { peer } | RcEventDto::ControlledStop { peer, .. } => {
-                            peer == tag
-                        }
-                        RcEventDto::InjectError { .. } => keep_inject_err,
-                    };
-                    if hit {
-                        evs.push(ev);
-                    }
-                }
-                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
-                    assert!(
-                        tokio::time::Instant::now() < deadline,
-                        "事件不足（要 {want}，得 {}）",
-                        evs.len()
-                    );
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                Err(e) => panic!("事件接收失败: {e}"),
-            }
-        }
-        evs
-    }
-
-    /// 等待动作数量达标（注入异步落地）
-    async fn wait_actions(mock: &Arc<InjectorMock>, want: usize, dur: Duration) -> Vec<RcAction> {
-        let deadline = tokio::time::Instant::now() + dur;
-        loop {
-            let acts = mock.actions();
-            if acts.len() >= want {
-                return acts;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "动作不足（要 {want}，得 {}）",
-                acts.len()
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }
-
-    #[tokio::test]
-    async fn duplex_inject_sequence() {
-        let mock = InjectorMock::new();
-        let conv = Arc::new(RcConverter::new(mock.clone()));
-        let mut rx = subscribe_rc_bus().unwrap();
-        let (task, mut client) = setup_conv(conv.clone(), "peer-c@abc", None).await;
-
-        // 控制方写入事件序列：移动/左键按下/字符键/HID 修饰键/滚轮/左键释放
-        let seq = [
-            r#"{"t":"mm","x":0.5,"y":0.5}"#,
-            r#"{"t":"md","x":0.5,"y":0.5,"b":0}"#,
-            r#"{"t":"kd","ch":"x"}"#,
-            r#"{"t":"kd","hid":225}"#, // 0xE1 Shift
-            r#"{"t":"ku","hid":225}"#,
-            r#"{"t":"mw","dy":3}"#,
-            r#"{"t":"ku","ch":"x"}"#,
-            r#"{"t":"mu","x":0.5,"y":0.5,"b":0}"#,
-        ];
-        for json in seq {
-            client.send(env_frame(json)).await.unwrap();
-        }
-
-        let want = vec![
-            RcAction::MouseMoveAbs { x: 400, y: 300 },
-            RcAction::MouseMoveAbs { x: 400, y: 300 }, // md 先移动
-            RcAction::ButtonDown { b: 0 },
-            RcAction::KeyDown { ch: Some('x'), hid: None },
-            RcAction::KeyDown { ch: None, hid: Some(0xE1) },
-            RcAction::KeyUp { ch: None, hid: Some(0xE1) },
-            RcAction::Scroll { dy: 3 },
-            RcAction::KeyUp { ch: Some('x'), hid: None },
-            RcAction::MouseMoveAbs { x: 400, y: 300 }, // mu 先移动
-            RcAction::ButtonUp { b: 0 },
-        ];
-        assert_eq!(wait_actions(&mock, want.len(), Duration::from_secs(3)).await, want);
-
-        // 控制方 CLOSE → 被控端会话结束
-        client.send(Frame::close("").expect("close 构造")).await.unwrap();
-        drop(client); // 写半部释放 → 对端 EOF 兜底
-
-        let evs = recv_filtered(&mut rx, "peer-c@abc", 2, Duration::from_secs(3), false).await;
-        assert!(matches!(&evs[0], RcEventDto::ControlledStart { peer } if peer == "peer-c@abc"));
-        let RcEventDto::ControlledStop { peer, reason } = &evs[1] else {
-            panic!("应收到 ControlledStop: {evs:?}");
-        };
-        assert_eq!(peer, "peer-c@abc");
-        assert_eq!(reason, "控制方已结束控制");
-
-        tokio::time::timeout(Duration::from_secs(3), task)
-            .await
-            .expect("open 未按时结束")
-            .expect("任务 panic")
-            .expect("open 返回 Err");
-        assert_eq!(conv.controlled_count(), 0);
-    }
-
-    #[tokio::test]
-    async fn duplex_violation_disconnect() {
-        let mock = InjectorMock::new();
-        let conv = Arc::new(RcConverter::new(mock));
-        let mut rx = subscribe_rc_bus().unwrap();
-
-        let hits = Arc::new(AtomicU32::new(0));
-        let cb = {
-            let hits = hits.clone();
-            Arc::new(move |_msg: String| hits.fetch_add(1, Ordering::SeqCst) + 1 >= 3)
-                as Arc<dyn Fn(String) -> bool + Send + Sync>
-        };
-
-        let (task, mut client) = setup_conv(conv.clone(), "peer-v@abc", Some(cb)).await;
-        for _ in 0..3 {
-            client.send(env_frame(r#"{"t":"xx"}"#)).await.unwrap();
-        }
-
-        let evs = recv_filtered(&mut rx, "peer-v@abc", 2, Duration::from_secs(3), false).await;
-        assert!(matches!(&evs[0], RcEventDto::ControlledStart { .. }));
-        let RcEventDto::ControlledStop { reason, .. } = &evs[1] else {
-            panic!("应收到 ControlledStop: {evs:?}");
-        };
-        assert!(reason.contains("违规"), "reason={reason}");
-        assert_eq!(hits.load(Ordering::SeqCst), 3, "违规计数应达 3");
-
-        tokio::time::timeout(Duration::from_secs(3), task)
-            .await
-            .expect("open 未按时结束")
-            .expect("任务 panic")
-            .expect("open 返回 Err");
-        assert_eq!(conv.controlled_count(), 0, "会话应已双清");
-    }
-
-    #[tokio::test]
-    async fn duplex_inject_fail_disconnect() {
-        let mock = InjectorMock::new();
-        mock.fail_n(5);
-        let conv = Arc::new(RcConverter::new(mock));
-        let mut rx = subscribe_rc_bus().unwrap();
-        let (task, mut client) = setup_conv(conv.clone(), "peer-f@abc", None).await;
-
-        for _ in 0..5 {
-            client.send(env_frame(r#"{"t":"kd","ch":"a"}"#)).await.unwrap();
-        }
-
-        // ControlledStart + 5 条 InjectError + ControlledStop（RC-004 断连）
-        let evs = recv_filtered(&mut rx, "peer-f@abc", 7, Duration::from_secs(3), true).await;
-        assert!(matches!(&evs[0], RcEventDto::ControlledStart { .. }));
-        for ev in &evs[1..6] {
-            assert!(matches!(ev, RcEventDto::InjectError { .. }), "ev={ev:?}");
-        }
-        let RcEventDto::ControlledStop { reason, .. } = &evs[6] else {
-            panic!("应收到 ControlledStop: {evs:?}");
-        };
-        assert!(reason.contains("RC-004"), "reason={reason}");
-
-        tokio::time::timeout(Duration::from_secs(3), task)
-            .await
-            .expect("open 未按时结束")
-            .expect("任务 panic")
-            .expect("open 返回 Err");
-        assert_eq!(conv.controlled_count(), 0, "会话应已双清");
-    }
+    Ok(())
 }

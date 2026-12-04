@@ -4,10 +4,10 @@
 //! init_with_ports 装配（端口 0 关双栈），并行下全局节点已被占则复用，
 //! 断言全部按本测试标记组（peer/proto/target 唯一）相对圈定。
 
-use fabric::{AllowEntry, GroupUsageAgg, PeerUsageSummary, PeerView, UsageQuad};
 use fabric_flutter::api::{
     allow_add, allow_entries, allow_renew, allow_revoke, grants_tree, init_with_ports, shares_tree,
 };
+use fabric_flutter::ffi::dto::{AllowEntry, GroupUsageAgg, PeerUsageSummary, PeerView, UsageQuad};
 
 /// 快照对端构造（usage.as_source 注入被用次数）
 fn pv(short: &str, pid: &str, dir: &str, src_used: u64) -> PeerView {
@@ -30,6 +30,27 @@ fn pv(short: &str, pid: &str, dir: &str, src_used: u64) -> PeerView {
     }
 }
 
+/// 权限条目字面量构造（fdto::AllowEntry 无 builder；expires 语义对齐原
+/// with_share_ttl：登记时即固化 share_expires_at = now + share_ttl）
+#[allow(clippy::too_many_arguments)]
+fn entry(
+    peer: &str,
+    proto: &str,
+    target: &str,
+    usage_ttl: Option<u64>,
+    share_ttl: Option<u64>,
+    share_expires_at: Option<u64>,
+) -> AllowEntry {
+    AllowEntry {
+        peer: peer.to_string(),
+        proto: proto.to_string(),
+        target: target.to_string(),
+        usage_ttl,
+        share_ttl,
+        share_expires_at,
+    }
+}
+
 /// 源端树映射（批次④ AC-3）：proto×target 分组、子行 short id 解析、
 /// 通配条目扩展快照对端、被用次数接 as_source、组到期取最早非空。
 #[test]
@@ -39,20 +60,12 @@ fn shares_tree_groups_by_proto_target_and_counts_usage() {
         .unwrap()
         .as_secs();
     let entries = vec![
-        AllowEntry::new("peerA", "/peercap/tcp/1.0.0")
-            .with_target("127.0.0.1:22")
-            .with_usage_ttl(1800)
-            .with_share_ttl(3600),
-        AllowEntry::new("peerB", "/peercap/tcp/1.0.0")
-            .with_target("127.0.0.1:22")
-            .with_usage_ttl(600)
-            .with_share_ttl(7200),
+        entry("peerA", "/peercap/tcp/1.0.0", "127.0.0.1:22", Some(1800), Some(3600), Some(now + 3600)),
+        entry("peerB", "/peercap/tcp/1.0.0", "127.0.0.1:22", Some(600), Some(7200), Some(now + 7200)),
         // 组授权通配条目：children 应扩展为快照内全部对端
-        AllowEntry::new("*", "/peercap/print/1.0.0").with_target("printer.local"),
+        entry("*", "/peercap/print/1.0.0", "printer.local", None, None, None),
         // 具体条目但对端不在快照（离线）：short_id 走 sha 派生回退
-        AllowEntry::new("peerOffline", "/peercap/tcp/1.0.0")
-            .with_target("127.0.0.1:3389")
-            .with_usage_ttl(0),
+        entry("peerOffline", "/peercap/tcp/1.0.0", "127.0.0.1:3389", Some(0), None, None),
     ];
     let peers = vec![pv("S-A", "peerA", "in", 7), pv("S-B", "peerB", "in", 0)];
 

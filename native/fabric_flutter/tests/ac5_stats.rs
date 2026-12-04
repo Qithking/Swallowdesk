@@ -4,22 +4,18 @@
 //! usage.rs 单测覆盖（M5 批次④）；绑定层不重造会话，测 DTO 树映射纯函数 +
 //! 空/无记账账本 API 冒烟（并行下断言按 ac5 唯一标记负口径圈定）。
 
-use fabric::{GroupUsageAgg, PeerUsageSummary, PeerView};
-use fabric_flutter::api::{
-    init_with_ports, out_stats_tree, usage_out_stats, usage_peer_summary, usage_use_stats,
-    use_stats_tree,
-};
+use fabric_flutter::api::{PeerDto, init_with_ports, out_stats_tree, usage_out_stats, usage_peer_summary, usage_use_stats, use_stats_tree};
+use fabric_flutter::ffi::dto::GroupUsageAgg;
 
-/// 快照对端构造（短 id 解析链用；usage 字段统计树不消费）
-fn pv(short: &str, pid: &str) -> PeerView {
-    PeerView {
+/// 快照对端构造（短 id 解析链用；统计树不消费 usage 四元组）
+fn pv(short: &str, pid: &str) -> PeerDto {
+    PeerDto {
         short_id: short.to_string(),
         peer_id: pid.to_string(),
         direction: "in".to_string(),
         via_relay: false,
         sessions: vec![],
         grant: None,
-        usage: Some(PeerUsageSummary::default()),
         capabilities: vec![],
         alias: None,
     }

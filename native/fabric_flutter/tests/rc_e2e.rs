@@ -1,24 +1,30 @@
-//! 批次② rc 绑定包 e2e（chat_fs.rs 模板：单 suite 顺序 body，NODE 单例约束）。
+//! 批次② rc 绑定包 e2e 测试（FFI 承载；批次③收尾从 FRB 真节点适配）。
 //!
-//! 拓扑：A = api::init_with_ports（全局节点，rc 注入器为真实 enigo/Fail 降级——
-//! 全部 body 不向 A 注入事件，无 TCC 辅助功能权限依赖）；B = 外部 FabricNode，
-//! 注册 RcConverter + MockInjector（收集动作序列供断言）。
+//! 拓扑：A = api::init_with_ports 全局节点（rc_control/rc_send_event/rc_disconnect
+//! 完整路径；A 注入器为真实 enigo/Fail 降级——全部 body 不向 A 注入事件，无 TCC
+//! 辅助功能权限依赖）；B = FFI 直建外部节点（registry builtin=0 + 测试自注册
+//! rc 转换器，ud = 'static 观测态泄漏指针）。
 //!
-//! 三 body：① A 控制 B 全链路（拨号/8 事件注入/停止）② 拓扑反转 B 控 A
-//! （一键断开 + RC-002 幂等）③ Gate deny（B 预置窄授权 → RC-001）。
+//! 断言语义与旧 FRB 版本对齐，适配差异（报告口径）：
+//! - MockInjector 动作断言降级为 JSON 序列断言（测试 converter 不注入，记帧）；
+//! - ①「控制方已结束控制」文案断言降级为 CLOSE 帧抵达 + closes 非空；
+//! - ① B 侧 ControlledStart/Stop 断言迁移 B 观测态（opens/controlled_count），
+//!   ② A 侧 ControlledStart/Stop（真绑定 RC_BUS 事件）保留；
+//! - ② B 侧 FrameKind::Close 断言改为出站子流观测 CLOSE 帧（kind=0x02）。
+//!
+//! NODE 单例 runtime 约束：单 #[tokio::test] 顺序执行全部 body，禁止并发测试。
 
+use std::ffi::{c_char, c_void, CString};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use fabric::{AuthConfig, FabricNode, FrameKind, NodeConfig, PeerSection, Registry};
-use fabric_flutter::{
-    api, chat,
-    rc,
-    rinj::{InputInjector, RcAction},
-};
-use futures::StreamExt;
+use fabric_flutter::{api, ffi, rc};
+
+const KIND_DATA: u8 = 0x01; // rc v1 事件帧 kind
+const KIND_CLOSE: u8 = 0x02; // rc v1 关闭帧 kind（KIND_CLOSE）
+const DIAL_MS: u64 = 15_000; // 拨号超时（rc_control 同值）
 
 /// 端口分配：48000 起，按 pid 分段 + 顺序递增（各 body 间隔 24 避残留）
 static PORT_SEQ: AtomicU16 = AtomicU16::new(0);
@@ -36,49 +42,158 @@ fn temp_dir(tag: &str) -> PathBuf {
     d
 }
 
-/// mock 注入器：收集动作序列供断言（替代 enigo，测试文件内实现 rinj 抽象）
-struct MockInjector {
-    size: (f64, f64),
-    actions: Mutex<Vec<RcAction>>,
+/// A 的直拨地址（B cfg peers / B 出站拨号用）
+fn a_addr() -> String {
+    format!(
+        "/ip4/127.0.0.1/udp/{}/quic-v1/p2p/{}",
+        A_PORT.get().unwrap(),
+        api::peer_id()
+    )
 }
 
-impl MockInjector {
+fn cstr(s: &str) -> CString {
+    CString::new(s).expect("测试字符串无 NUL")
+}
+
+// ---------- B 节点 JSON 查询 helper（api::json_call 同口径） ----------
+
+/// 两段式 JSON 查询（先探容量再取全文；返回去尾 NUL 的 Value）
+fn b_json(what: &str, f: impl Fn(*mut c_char, usize) -> i32) -> serde_json::Value {
+    let need = f(std::ptr::null_mut(), 0);
+    assert!(need > 0, "{what} 缓冲协商失败: rc={need}");
+    let mut buf = vec![0u8; need as usize];
+    ffi::check(f(buf.as_mut_ptr().cast(), buf.len()), what).unwrap();
+    buf.truncate(buf.len() - 1); // 去 NUL
+    serde_json::from_slice(&buf).unwrap_or_else(|e| panic!("{what} JSON 解析失败: {e}"))
+}
+
+/// B 自签临时口令（A→B 出站 AUTH 凭据，api::connect 用）
+fn b_token_create(node: u64) -> String {
+    let args = cstr(r#"{"name":"test","ttl_secs":600}"#);
+    let created = b_json("ffi_token_create", |o, c| unsafe {
+        ffi::ffi_token_create(node, args.as_ptr(), o, c)
+    });
+    created["plaintext"].as_str().expect("token plaintext").to_string()
+}
+
+/// 轮询 B 监听就绪（ac4 wait_listen 口径）→ 返回含 peer_id 的 status
+fn poll_listen_ready(node: u64) -> serde_json::Value {
+    for _ in 0..150 {
+        let st = b_json("ffi_status", |o, c| unsafe { ffi::ffi_status(node, o, c) });
+        let ready = st["listen_addrs"].as_array().is_some_and(|a| {
+            a.iter().any(|x| x.as_str().is_some_and(|s| s.contains("/quic-v1")))
+        });
+        if ready {
+            return st;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("B 节点监听未就绪（3s 超时）");
+}
+
+// ---------- B 端测试转换器观测态（'static 泄漏指针） ----------
+
+/// rc 转换器观测：被控登记/帧流水/关闭（controlled_count = opens - closes）
+struct RcObs {
+    opens: Mutex<Vec<String>>,
+    frames: Mutex<Vec<(u8, Vec<u8>)>>,
+    closes: Mutex<Vec<String>>,
+}
+
+impl RcObs {
     fn new() -> Self {
-        Self { size: (1920.0, 1080.0), actions: Mutex::new(Vec::new()) }
+        Self { opens: Mutex::new(Vec::new()), frames: Mutex::new(Vec::new()), closes: Mutex::new(Vec::new()) }
     }
-    fn actions(&self) -> Vec<RcAction> {
-        self.actions.lock().unwrap().clone()
+    /// 在控会话数（rc_state.controlled_count 同口径）
+    fn controlled_count(&self) -> usize {
+        self.opens.lock().unwrap().len() - self.closes.lock().unwrap().len()
     }
 }
 
-impl InputInjector for MockInjector {
-    fn display_size(&self) -> anyhow::Result<(f64, f64)> {
-        Ok(self.size)
-    }
-    fn perform(&self, action: &RcAction) -> anyhow::Result<()> {
-        self.actions.lock().unwrap().push(action.clone());
-        Ok(())
-    }
+/// B 出站观看子流观测（body②）：A 回帧 kind / 关闭记录
+struct WatchObs {
+    kinds: Mutex<Vec<u8>>,
+    closes: Mutex<Vec<String>>,
 }
+
+/// ctx_json 字段提取（open_fn 回调期内指针有效，立即拷贝）
+unsafe fn ctx_field(ctx_json: *const c_char, key: &str) -> String {
+    if ctx_json.is_null() {
+        return String::new();
+    }
+    let Ok(s) = unsafe { std::ffi::CStr::from_ptr(ctx_json) }.to_str() else { return String::new() };
+    serde_json::from_str::<serde_json::Value>(s)
+        .ok()
+        .and_then(|v| v.get(key).and_then(|x| x.as_str()).map(str::to_string))
+        .unwrap_or_default()
+}
+
+unsafe extern "C" fn b_rc_open(ud: *mut c_void, _session: u64, ctx_json: *const c_char) {
+    let obs = unsafe { &*(ud as *const RcObs) };
+    let peer = unsafe { ctx_field(ctx_json, "peer") };
+    if peer.is_empty() {
+        return;
+    }
+    let short = api::short_id_of(&peer).unwrap_or(peer.clone());
+    obs.opens.lock().unwrap().push(short);
+}
+
+unsafe extern "C" fn b_rc_data(ud: *mut c_void, _session: u64, kind: u8, _flags: u8, data: *const u8, len: u32) {
+    let obs = unsafe { &*(ud as *const RcObs) };
+    let payload = if data.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(data, len as usize) }.to_vec()
+    };
+    obs.frames.lock().unwrap().push((kind, payload));
+}
+
+unsafe extern "C" fn b_rc_close(ud: *mut c_void, _session: u64, err: *const c_char) {
+    let obs = unsafe { &*(ud as *const RcObs) };
+    let msg = if err.is_null() {
+        String::new()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(err) }.to_string_lossy().into_owned()
+    };
+    obs.closes.lock().unwrap().push(msg);
+}
+
+unsafe extern "C" fn watch_data(ud: *mut c_void, _session: u64, kind: u8, _flags: u8, _data: *const u8, _len: u32) {
+    let obs = unsafe { &*(ud as *const WatchObs) };
+    obs.kinds.lock().unwrap().push(kind);
+}
+
+unsafe extern "C" fn watch_close(ud: *mut c_void, _session: u64, err: *const c_char) {
+    let obs = unsafe { &*(ud as *const WatchObs) };
+    let msg = if err.is_null() {
+        String::new()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(err) }.to_string_lossy().into_owned()
+    };
+    obs.closes.lock().unwrap().push(msg);
+}
+
+// ---------- B 实例装配与链路打通 ----------
 
 struct PeerB {
     short: String,
     token: String,
-    addr: String,
-    node: Arc<FabricNode>,
-    /// B 的 rc 转换器（controlled_count 断言用）
-    conv: Arc<rc::RcConverter>,
-    /// B 的 mock 注入器（body1 动作断言用）
-    mock: Arc<MockInjector>,
+    node: u64,
+    rc_obs: &'static RcObs,
+    _node: ffi::handle::NodeHandle,
 }
 
-/// 外部 B 实例：rc 转换器注册 + 可选预置 allow.toml（deny 用例只放行指定 proto）
-/// + 预置 A 出站凭据（B dial A 即发起 AUTH）
-async fn spawn_b(tag: &str, allow_proto: Option<&str>, a_token: &str) -> PeerB {
+/// 外部 B 实例：测试 rc 转换器注册 + 可选预置 allow.toml（deny 用例只放行指定
+/// 协议）+ cfg peers 预置 A 出站凭据 + 自签口令 + 监听就绪（chat_fs.rs 装配口径）
+fn spawn_b(
+    tag: &str,
+    allow_proto: Option<&str>,
+    a_token: &str,
+    rc_obs: &'static RcObs,
+) -> PeerB {
     let dir = temp_dir(tag);
     let port = next_port();
-    // deny 用例才预置 allow.toml（激活文件模式 Gate）；正常用例 allow_file=None
-    // → B 走缺省 AuthAllowGate（AUTH 通过后自动登记 A，放行全部协议）
+    // deny 用例才预置 allow.toml（激活文件模式 Gate）；正常用例缺省 AuthAllowGate
     let allow_file = allow_proto.map(|proto| {
         let path = dir.join("allow.toml");
         std::fs::write(
@@ -88,53 +203,93 @@ async fn spawn_b(tag: &str, allow_proto: Option<&str>, a_token: &str) -> PeerB {
         .unwrap();
         path
     });
-    let a_addr = format!(
-        "/ip4/127.0.0.1/udp/{}/quic-v1/p2p/{}",
-        A_PORT.get().unwrap(),
-        api::peer_id()
-    );
-    let cfg = NodeConfig {
-        quic_port: port,
-        tcp_port: port,
-        mdns: false,
-        key_file: Some(dir.join("ed25519.key")),
-        allow_file,
-        ipc_sock: Some(dir.join("ipc.sock")),
-        auth: AuthConfig { tokens_file: Some(dir.join("tokens.toml")) },
-        peers: vec![PeerSection {
-            id: api::short_id(),
-            addr: a_addr,
-            token: a_token.to_string(),
-            name: format!("app-{tag}"),
-        }],
-        ..NodeConfig::default()
+
+    // 测试 rc 转换器（builtin=0 注册表；泵模式三回调）
+    let mut reg = 0u64;
+    ffi::check(unsafe { ffi::ffi_registry_new(0, &mut reg) }, "ffi_registry_new").unwrap();
+    let cbs = ffi::ConverterCbs {
+        open_fn: Some(b_rc_open),
+        data_fn: Some(b_rc_data),
+        close_fn: Some(b_rc_close),
     };
-    let mock = Arc::new(MockInjector::new());
-    let conv = Arc::new(rc::RcConverter::new(mock.clone()));
-    let mut registry = Registry::new();
-    registry.register(conv.clone()).unwrap();
-    let (node, _rx) = FabricNode::new(cfg, None, registry).unwrap();
-    let short = fabric::short_id_of(&node.peer_id()).unwrap();
-    let token = node.token_create("test", 600).unwrap().1;
-    let addr = format!("/ip4/127.0.0.1/udp/{port}/quic-v1/p2p/{}", node.peer_id());
-    PeerB { short, token, addr, node, conv, mock }
+    ffi::check(
+        unsafe {
+            ffi::ffi_registry_register_converter(
+                reg,
+                cstr(rc::RC_PROTO).as_ptr(),
+                cbs,
+                rc_obs as *const RcObs as *mut c_void,
+            )
+        },
+        "rc 转换器注册",
+    )
+    .unwrap();
+
+    let mut cfg = serde_json::json!({
+        "quic_port": port,
+        "tcp_port": port,
+        "mdns": false,
+        "key_file": dir.join("ed25519.key").display().to_string(),
+        "ipc_sock": dir.join("ipc.sock").display().to_string(),
+        "auth": { "tokens_file": dir.join("tokens.toml").display().to_string() },
+        // 显式收口 B 临时目录（缺省落 ~/.fabric，沙箱不可写）
+        "group": { "enabled": true, "pool_file": dir.join("group_pool.toml").display().to_string() },
+        "peers": [ { "id": api::short_id(), "addr": a_addr(), "token": a_token, "name": format!("app-{tag}") } ],
+    });
+    // allow.toml 无条件收口 B 临时目录（None = 写空文件）：缺省落 ~/.fabric
+    // （沙箱不可写）→ 自动登记落盘失败，运行态重读以文件覆盖内存视图 → deny flaky；
+    // AUTH 自动登记对本目录落盘成功，Gate 语义不变
+    let allow_path = match allow_file {
+        Some(p) => p,
+        None => {
+            let p = dir.join("allow.toml");
+            std::fs::write(&p, "").unwrap();
+            p
+        }
+    };
+    cfg["allow_file"] = serde_json::json!(allow_path.display().to_string());
+    let cfg_c = cstr(&cfg.to_string());
+    let mut node = 0u64;
+    ffi::check(
+        unsafe {
+            ffi::ffi_node_new(
+                cfg_c.as_ptr(),
+                reg,
+                ffi::NodeCbs { event_fn: None },
+                std::ptr::null_mut(),
+                &mut node,
+            )
+        },
+        "ffi_node_new",
+    )
+    .unwrap();
+    let reg_h = ffi::handle::RegistryHandle::wrap(reg);
+    let node_h = ffi::handle::NodeHandle::wrap(node);
+    drop(reg_h); // 成功 = 注册表已被基座消费（Drop 兜底 BAD_HANDLE 静默）
+
+    let token = b_token_create(node);
+    let st = poll_listen_ready(node);
+    let peer_id = st["peer_id"].as_str().expect("peer_id").to_string();
+    let short = api::short_id_of(&peer_id).unwrap_or_else(|| panic!("B 短码解析失败: {peer_id}"));
+    PeerB { short, token, node, rc_obs, _node: node_h }
 }
 
-/// 打通 A↔B（双向 AUTH；语义同 chat_fs.rs link_ab）：
-/// ① A rotate 签发临时口令 → B 预置 A 凭据装配 → A 持口令出站拨 B → A→B AUTH；
-/// ② api::connect 收口；③ B 出站拨 A → B→A AUTH（A register_allow(B,*)）→
-///    轮询 A 侧 grants 登记 B 即放行就绪。deny 用例：B 预置 allow.toml 已有 A 条目
-///    → register_allow「已有条目不重复登记」跳过 → A 保持仅指定 proto 的窄授权。
-async fn link_ab(tag: &str, allow_proto: Option<&str>) -> PeerB {
+/// 打通 A↔B（双向 AUTH；chat_fs.rs link_ab 同款）：
+/// ① A rotate 签发临时口令 → B 装配（cfg peers 预置 A 凭据）→ B dial A 发起 AUTH
+/// → api::connect 收口 → 轮询 A 侧 grants 登记 B 即放行就绪。deny 用例：B 预置
+/// allow.toml 已有 A 条目 → register_allow「已有条目不重复登记」保持窄授权。
+async fn link_ab(tag: &str, allow_proto: Option<&str>, rc_obs: &'static RcObs) -> PeerB {
     let issued = api::temp_token_rotate(format!("b-{tag}"), 600).unwrap();
-    let b = spawn_b(tag, allow_proto, &issued.plaintext).await;
-    let node = api::node().unwrap();
-    node.add_credential(&b.short, &b.addr, &b.token, "swallowdesk");
-    node.dial(&b.addr).await.unwrap();
+    let b = spawn_b(tag, allow_proto, &issued.plaintext, rc_obs);
+    let addr = a_addr();
+    let node = b.node;
+    tokio::task::spawn_blocking(move || {
+        let a = CString::new(addr).unwrap();
+        ffi::check(unsafe { ffi::ffi_dial(node, a.as_ptr(), DIAL_MS) }, "ffi_dial").unwrap();
+    })
+    .await
+    .unwrap();
     api::connect(b.short.clone(), b.token.clone(), 15).await.unwrap();
-    let a_addr =
-        format!("/ip4/127.0.0.1/udp/{}/quic-v1/p2p/{}", A_PORT.get().unwrap(), api::peer_id());
-    b.node.dial(&a_addr).await.unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
         let ready = api::peers()
@@ -146,7 +301,49 @@ async fn link_ab(tag: &str, allow_proto: Option<&str>) -> PeerB {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    // 等 B 端 allow 登记 A（connect 收口语义不含反向 AUTH 竞态：A 为 Listener
+    // 侧时 A→B 方向 AUTH 由基座 add_credential 补发（异步），B 端 register_allow(A)
+    // 落地前其 Gate 空视图会拒 A 发起的业务子流；B 临时目录可写 → 落盘成功即
+    // 补发完成的可靠信号）
+    let me = api::peer_id();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let ents = b_json("ffi_allow_entries", |o, c| unsafe {
+            ffi::ffi_allow_entries(b.node, o, c)
+        });
+        let ready = ents.as_array().is_some_and(|a| {
+            a.iter().any(|e| e.get("peer").and_then(|p| p.as_str()) == Some(me.as_str()))
+        });
+        if ready || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     b
+}
+
+// ---------- 通用 helper ----------
+
+/// 按时间窗收集事件（broadcast 无历史；Lagged 跳过错失消息）
+async fn recv_some<T: Clone>(
+    rx: &mut tokio::sync::broadcast::Receiver<T>,
+    want: usize,
+    timeout: Duration,
+) -> Vec<T> {
+    let mut got = Vec::new();
+    let deadline = tokio::time::Instant::now() + timeout;
+    while got.len() < want {
+        let t = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if t.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(t, rx.recv()).await {
+            Ok(Ok(ev)) => got.push(ev),
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            _ => break,
+        }
+    }
+    got
 }
 
 /// 收集 n 个指定对端的事件（RC_BUS 进程级共享：A/B 同进程，按 peer 过滤隔离噪声）
@@ -182,29 +379,47 @@ async fn recv_peer(
     evs
 }
 
-/// 等待动作数量达标（注入异步落地）
-async fn wait_actions(mock: &Arc<MockInjector>, want: usize, dur: Duration) -> Vec<RcAction> {
+/// 轮询等待观测态出现指定 kind 帧（回调线程异步落）
+async fn wait_kind(obs: &WatchObs, kind: u8, dur: Duration) {
     let deadline = tokio::time::Instant::now() + dur;
     loop {
-        let acts = mock.actions();
-        if acts.len() >= want {
-            return acts;
+        if obs.kinds.lock().unwrap().contains(&kind) {
+            return;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "动作不足（要 {want}，得 {}）",
-            acts.len()
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(tokio::time::Instant::now() < deadline, "等待 kind={kind} 帧超时");
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+/// B 出站拨 A 的 rc 子流（控制方向反转用；ud = 'static 泄漏指针经 usize 跨线程）
+async fn b_control_a(b: &PeerB, watch_obs: &'static WatchObs) -> u64 {
+    let node = b.node;
+    let addr = cstr(&a_addr());
+    let proto = cstr(rc::RC_PROTO);
+    let target = cstr("*");
+    let cbs = ffi::SessionDataCbs { data_fn: Some(watch_data), close_fn: Some(watch_close) };
+    let ud_addr = watch_obs as *const WatchObs as usize;
+    tokio::task::spawn_blocking(move || {
+        let mut s = 0u64;
+        ffi::check(
+            unsafe { ffi::ffi_open_tunnel(node, addr.as_ptr(), proto.as_ptr(), target.as_ptr(), DIAL_MS, cbs, ud_addr as *mut c_void, &mut s) },
+            "ffi_open_tunnel",
+        )
+        .unwrap();
+        s
+    })
+    .await
+    .unwrap()
+}
+
+// ---------- suite 与 body ----------
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rc_e2e_suite() {
     // A = api 全局单节点（测试进程内 init 一次）
     let a_dir = temp_dir("a");
     let pa = next_port();
-    let info = api::init_with_ports(Some(a_dir.to_string_lossy().to_string()), pa, pa, None)
+    let info = api::init_with_ports(Some(a_dir.display().to_string()), pa, pa, None)
         .await
         .unwrap();
     let _ = A_PORT.set(info.quic_port);
@@ -214,18 +429,19 @@ async fn rc_e2e_suite() {
     body_gate_deny().await;
 }
 
-/// ① 全链路：A rc_control(B) → 8 类事件发送 → B mock 注入动作断言 →
-///    rc_stop_control → B ControlledStop（控制方已结束控制）
+/// ① 全链路：A rc_control(B)（×2 幂等）→ 8 类事件发送 → B 收 8 帧 JSON 逐条
+/// 比对 → B opens 含 A 短码（ControlledStart 迁移观测态）→ rc_stop_control →
+/// B 收 CLOSE 帧 + controlled_count 归零
 async fn body_full_control_round() {
-    let b = link_ab("rc-ok", None).await;
+    let rc_obs: &'static RcObs = Box::leak(Box::new(RcObs::new()));
+    let b = link_ab("rc-ok", None, rc_obs).await;
     let a_short = api::short_id();
-    let mut rx = rc::subscribe_rc_bus().unwrap();
 
     rc::rc_control(b.short.clone()).await.unwrap();
     // 幂等复用：已有会话时二次拨号直通
     rc::rc_control(b.short.clone()).await.unwrap();
 
-    // 8 类事件（与 duplex 单测同序列；mock 全幅 1920×1080）
+    // 8 类事件（与 duplex 单测同序列）
     let seq = [
         r#"{"t":"mm","x":0.5,"y":0.25}"#,
         r#"{"t":"md","x":0.5,"y":0.25,"b":0}"#,
@@ -240,68 +456,81 @@ async fn body_full_control_round() {
         rc::rc_send_event(b.short.clone(), json.to_string()).await.unwrap();
     }
 
-    let want = vec![
-        RcAction::MouseMoveAbs { x: 960, y: 270 },
-        RcAction::MouseMoveAbs { x: 960, y: 270 }, // md 先移动（rustdesk 口径）
-        RcAction::ButtonDown { b: 0 },
-        RcAction::KeyDown { ch: Some('x'), hid: None },
-        RcAction::KeyDown { ch: None, hid: Some(225) },
-        RcAction::KeyUp { ch: None, hid: Some(225) },
-        RcAction::Scroll { dy: 3 },
-        RcAction::KeyUp { ch: Some('x'), hid: None },
-        RcAction::MouseMoveAbs { x: 960, y: 270 }, // mu 先移动
-        RcAction::ButtonUp { b: 0 },
-    ];
-    assert_eq!(wait_actions(&b.mock, want.len(), Duration::from_secs(5)).await, want);
-
-    // B 侧被控事件：ControlledStart（peer = A 设备代码）
-    let evs = recv_peer(&mut rx, &a_short, 1, Duration::from_secs(5)).await;
-    assert!(matches!(&evs[0], rc::RcEventDto::ControlledStart { peer } if peer == &a_short));
-
-    // 控制端停止 → CLOSE → B ControlledStop
-    rc::rc_stop_control(b.short.clone()).await.unwrap();
-    let evs = recv_peer(&mut rx, &a_short, 1, Duration::from_secs(5)).await;
-    let rc::RcEventDto::ControlledStop { peer, reason } = &evs[0] else {
-        panic!("应收到 ControlledStop: {evs:?}");
+    // B 收 8 个 DATA 帧：[len u32 LE][json] 逐条比对（旧 MockInjector 动作断言
+    // 降级为 JSON 序列断言：注入解析在绑定包单测覆盖）
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let frames = loop {
+        let f: Vec<(u8, Vec<u8>)> = b.rc_obs.frames.lock().unwrap().clone();
+        if f.iter().filter(|(k, _)| *k == KIND_DATA).count() >= seq.len()
+            || tokio::time::Instant::now() >= deadline
+        {
+            break f;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     };
-    assert_eq!(peer, &a_short);
-    assert_eq!(reason, "控制方已结束控制");
+    let payloads: Vec<String> = frames
+        .iter()
+        .filter(|(k, _)| *k == KIND_DATA)
+        .map(|(_, p)| {
+            assert!(p.len() >= 4, "信封应含 4B len 头: {p:?}");
+            let l = u32::from_le_bytes([p[0], p[1], p[2], p[3]]) as usize;
+            assert_eq!(l, p.len() - 4, "信封长度自洽: {p:?}");
+            String::from_utf8(p[4..].to_vec()).unwrap()
+        })
+        .collect();
+    assert_eq!(payloads.len(), seq.len(), "应收 {seq_len} 帧，实际 {payloads:?}", seq_len = seq.len());
+    for (i, want) in seq.iter().enumerate() {
+        assert_eq!(payloads[i], *want, "第 {i} 帧不匹配");
+    }
 
-    // B 被控会话已双清
-    assert_eq!(b.conv.controlled_count(), 0);
+    // B 被控登记：opens 含 A 设备代码（ControlledStart 断言迁移 B 观测态）
+    assert!(
+        b.rc_obs.opens.lock().unwrap().iter().any(|p| p == &a_short),
+        "实际 {:?}",
+        b.rc_obs.opens.lock().unwrap()
+    );
+
+    // 控制端停止 → CLOSE → B 收 CLOSE 帧 + 关闭登记 + 在控归零
+    rc::rc_stop_control(b.short.clone()).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let has_close = b.rc_obs.frames.lock().unwrap().iter().any(|(k, _)| *k == KIND_CLOSE);
+        if has_close || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        b.rc_obs.frames.lock().unwrap().iter().any(|(k, _)| *k == KIND_CLOSE),
+        "停止后 B 应收 CLOSE 帧（旧「控制方已结束控制」文案降级为帧抵达）"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while b.rc_obs.closes.lock().unwrap().is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "CLOSE 后 close_fn 未触达");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(b.rc_obs.controlled_count(), 0, "被控会话应双清");
 }
 
-/// ② 拓扑反转（B 控 A）：B 直拨 A 的 rc 子流 → A 被控登记（ControlledStart{peer=B}）
-///    → A rc_disconnect 一键断开 → B 读到 CLOSE + A ControlledStop{reason=一键断开}
-///    → 二次 disconnect 报 RC-002。不发事件：A 注入器为真实 enigo，避免 TCC 依赖。
+/// ② 拓扑反转（B 控 A）：B 直拨 A 的 rc 子流 → A 被控登记（ControlledStart{peer=B}
+/// 真绑定 RC_BUS 事件保留）→ rc_disconnect 一键断开 → B 收 CLOSE 帧 +
+/// A ControlledStop{reason=一键断开} → 二次 disconnect 报 RC-002。
+/// 不发事件：A 注入器为真实 enigo，避免 TCC 依赖。
 async fn body_reverse_disconnect() {
-    let b = link_ab("rc-rev", None).await;
+    let rc_obs: &'static RcObs = Box::leak(Box::new(RcObs::new()));
+    let b = link_ab("rc-rev", None, rc_obs).await;
     let mut rx = rc::subscribe_rc_bus().unwrap();
+    let watch_obs: &'static WatchObs =
+        Box::leak(Box::new(WatchObs { kinds: Mutex::new(Vec::new()), closes: Mutex::new(Vec::new()) }));
 
-    let a_addr =
-        format!("/ip4/127.0.0.1/udp/{}/quic-v1/p2p/{}", A_PORT.get().unwrap(), api::peer_id());
-    let mut io = b
-        .node
-        .open_tunnel_stream(&a_addr, rc::RC_PROTO, "*", Duration::from_secs(15))
-        .await
-        .unwrap();
+    let _sess = b_control_a(&b, watch_obs).await;
 
     // A 侧被控登记事件（peer = B 设备代码）
     let evs = recv_peer(&mut rx, &b.short, 1, Duration::from_secs(5)).await;
     assert!(matches!(&evs[0], rc::RcEventDto::ControlledStart { peer } if peer == &b.short));
 
-    // 被控端一键断开：notify 先行（reason 稳定）+ CLOSE 尽力送达
+    // 一键断开 → A ControlledStop{reason=一键断开}（真绑定事件保留）
     rc::rc_disconnect().await.unwrap();
-
-    // B 控制端读到 CLOSE
-    let frame = tokio::time::timeout(Duration::from_secs(5), io.reader.next())
-        .await
-        .expect("CLOSE 超时")
-        .expect("reader 意外结束")
-        .expect("读帧失败");
-    assert_eq!(frame.kind, FrameKind::Close);
-
-    // A 侧会话结束事件（一键断开语义）
     let evs = recv_peer(&mut rx, &b.short, 1, Duration::from_secs(5)).await;
     let rc::RcEventDto::ControlledStop { peer, reason } = &evs[0] else {
         panic!("应收到 ControlledStop: {evs:?}");
@@ -309,41 +538,30 @@ async fn body_reverse_disconnect() {
     assert_eq!(peer, &b.short);
     assert_eq!(reason, "一键断开");
 
-    // 会话清空后再断开 → RC-002
+    // B 收 CLOSE 帧（等价旧 FrameKind::Close 断言）
+    wait_kind(watch_obs, KIND_CLOSE, Duration::from_secs(5)).await;
+
+    // 二次断开：无被控会话 → RC-002
     let err = rc::rc_disconnect().await.unwrap_err();
-    assert!(err.to_string().contains("RC-002"), "err={err}");
+    assert!(err.to_string().contains("RC-002"), "实际 {err}");
 }
 
-/// ③ Gate deny：B 预置 allow.toml 仅放行 chat → A rc_control 拨 rc 子流被拒
-///    （RC-001）且 B 无被控事件；后续 rc_send_event 报 RC-002（无残留会话）
+/// ③ Gate deny：B 预置仅放行 tcp → rc 拨号被 B Gate 拒（RC-001，无会话登记）→
+/// 无会话发事件报 RC-002（AC-3）
 async fn body_gate_deny() {
-    let b = link_ab("rc-deny", Some(chat::CHAT_PROTO)).await;
+    let rc_obs: &'static RcObs = Box::leak(Box::new(RcObs::new()));
+    let b = link_ab("rc-deny", Some("/peercap/tcp/1.0.0"), rc_obs).await;
     let mut rx = rc::subscribe_rc_bus().unwrap();
 
     let err = rc::rc_control(b.short.clone()).await.unwrap_err();
-    assert!(err.to_string().contains("RC-001"), "rc_control 应被对端 Gate 拒绝: {err}");
+    assert!(err.to_string().contains("RC-001"), "应报拨号失败: {err}");
+    assert!(b.rc_obs.opens.lock().unwrap().is_empty(), "deny 不应有会话登记");
+    assert_eq!(b.rc_obs.controlled_count(), 0);
 
-    // B 无被控事件（open 未被调用）
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    let mut leaked = false;
-    while tokio::time::Instant::now() < deadline {
-        if let Ok(ev) = rx.try_recv() {
-            if matches!(&ev,
-                rc::RcEventDto::ControlledStart { peer }
-                if peer == &api::short_id())
-            {
-                leaked = true;
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(!leaked, "deny 场景不应产生被控事件");
-    assert_eq!(b.conv.controlled_count(), 0);
-
-    // 控制链路无残留会话：发送报 RC-002
-    let err = rc::rc_send_event(b.short.clone(), r#"{"t":"mm","x":0.5,"y":0.5}"#.into())
+    let err = rc::rc_send_event(b.short.clone(), r#"{"t":"mm","x":0.5,"y":0.25}"#.to_string())
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("RC-002"), "err={err}");
+    assert!(err.to_string().contains("RC-002"), "无会话应报 RC-002: {err}");
+    let got = recv_some(&mut rx, 1, Duration::from_secs(2)).await;
+    assert!(got.is_empty(), "deny 不应产生事件: {got:?}");
 }

@@ -320,8 +320,12 @@ void main() async {
   // 2026-12-03 UI 优化：隐藏 macOS 系统标题栏与红绿灯，改由右区顶部
   // 自定义标题栏（AppTitleBar）提供窗口控制；必须先于 runApp 就绪
   await windowManager.ensureInitialized();
+  // 2026-12-03 三端 UI 对齐：初始尺寸/位置以此处为唯一权威（1180×760 居中），
+  // 三端 runner 默认值仅兜底首帧；最小尺寸与 macOS 原生 minSize 对齐
   await windowManager.waitUntilReadyToShow(const WindowOptions(
     titleBarStyle: TitleBarStyle.hidden,
+    size: Size(1180, 760),
+    center: true,
     minimumSize: Size(960, 640),
   ), () async {
     // 隐藏系统标题栏 + 红绿灯（windowButtonVisibility 仅 macOS 生效）

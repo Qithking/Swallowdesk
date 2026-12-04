@@ -7,6 +7,7 @@ pub mod api;
 pub mod cast;
 mod bus;
 pub mod chat;
+pub mod ffi; // 基座 C ABI 适配层（批次 2：静态链接消费，不在 FRB rust_input）
 pub mod rinj; // rc 输入注入器抽象（Rust 内部，不在 rust_input：frb trait 自动桥接会连带实现类型）
 pub mod rc;
 pub mod files;

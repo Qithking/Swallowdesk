@@ -2,16 +2,16 @@
 //!
 //! Source: plan/backend-integration.md 批次②步骤1-2 / spec AC-6。
 //! 纯逻辑单测，不依赖真实节点：EventBus 用 tokio broadcast 承载
-//! NodeEvent 多订阅者分发（批次①临时丢弃循环的升级替身）。
+//! NodeEvent（FFI 镜像枚举，批次③）多订阅者分发。
 
 use std::time::Duration;
 
-use fabric::NodeEvent;
 use fabric_flutter::api::{EventBus, NodeEventDto};
+use fabric_flutter::ffi::dto::NodeEvent;
 
-/// 构造测试事件（PeerId::new 直传 &str，避免多 crate From<&str> 歧义）
+/// 构造测试事件（fdto::NodeEvent 直传字符串，批次③ FFI 镜像口径）
 fn peer_connected() -> NodeEvent {
-    NodeEvent::PeerConnected(fabric::PeerId::new("12D3KooWTestPeer"))
+    NodeEvent::PeerConnected("12D3KooWTestPeer".to_string())
 }
 
 /// Behavior A：一个事件发布后，所有订阅者各收到一份（broadcast 多消费者语义）
@@ -77,25 +77,25 @@ async fn bus_lagged_receiver_yields_lagged_error() {
 /// Behavior B：NodeEvent 六变体 → NodeEventDto 字段一一映射（FR-BIND-04 消费面）
 #[test]
 fn node_event_maps_to_dto_all_variants() {
-    let peer = fabric::PeerId::new("12D3KooWTestPeer");
+    let peer = "12D3KooWTestPeer";
 
     // 上下线两变体：仅携带 peer_id（触发器原则：事件不带状态，Dart 侧重拉快照）
-    match NodeEventDto::from(NodeEvent::PeerConnected(peer.clone())) {
-        NodeEventDto::PeerConnected { peer_id } => assert_eq!(peer_id, peer.as_str()),
+    match NodeEventDto::from(NodeEvent::PeerConnected(peer.to_string())) {
+        NodeEventDto::PeerConnected { peer_id } => assert_eq!(peer_id, peer),
         other => panic!("应为 PeerConnected，实际: {other:?}"),
     }
-    match NodeEventDto::from(NodeEvent::PeerDisconnected(peer.clone())) {
-        NodeEventDto::PeerDisconnected { peer_id } => assert_eq!(peer_id, peer.as_str()),
+    match NodeEventDto::from(NodeEvent::PeerDisconnected(peer.to_string())) {
+        NodeEventDto::PeerDisconnected { peer_id } => assert_eq!(peer_id, peer),
         other => panic!("应为 PeerDisconnected，实际: {other:?}"),
     }
 
     // 入站子流：peer + 协议名
     match NodeEventDto::from(NodeEvent::StreamInbound {
-        peer: peer.clone(),
+        peer: peer.to_string(),
         proto: "/peercap/tcp/1.0.0".into(),
     }) {
         NodeEventDto::StreamInbound { peer_id, proto } => {
-            assert_eq!(peer_id, peer.as_str());
+            assert_eq!(peer_id, peer);
             assert_eq!(proto, "/peercap/tcp/1.0.0");
         }
         other => panic!("应为 StreamInbound，实际: {other:?}"),
@@ -103,7 +103,7 @@ fn node_event_maps_to_dto_all_variants() {
 
     // 违规：peer + 类别 + 累计次数（FR-SESS-05）
     match NodeEventDto::from(NodeEvent::Violation {
-        peer: peer.clone(),
+        peer: peer.to_string(),
         kind: "NET-003".into(),
         count: 3,
     }) {
@@ -112,7 +112,7 @@ fn node_event_maps_to_dto_all_variants() {
             kind,
             count,
         } => {
-            assert_eq!(peer_id, peer.as_str());
+            assert_eq!(peer_id, peer);
             assert_eq!(kind, "NET-003");
             assert_eq!(count, 3);
         }
@@ -121,7 +121,7 @@ fn node_event_maps_to_dto_all_variants() {
 
     // 会话关闭：reason + 双向字节计量完整上抛（FR-SESS-06 审计口径）
     match NodeEventDto::from(NodeEvent::SessionClosed {
-        peer: peer.clone(),
+        peer: peer.to_string(),
         proto: "/peercap/tcp/1.0.0".into(),
         reason: "idle".into(),
         bytes_tx: 128,
@@ -134,7 +134,7 @@ fn node_event_maps_to_dto_all_variants() {
             bytes_tx,
             bytes_rx,
         } => {
-            assert_eq!(peer_id, peer.as_str());
+            assert_eq!(peer_id, peer);
             assert_eq!(proto, "/peercap/tcp/1.0.0");
             assert_eq!(reason, "idle");
             assert_eq!(bytes_tx, 128);
