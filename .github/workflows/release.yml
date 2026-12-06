@@ -1,8 +1,9 @@
 # 发布构建（tag v* 触发；资产命名与 release.sh download_latest 资产口径一致）
-# 资产：swallowdesk-{tag}-{triple}.zip（macOS 双架构 Flutter 应用包）
+# 资产：swallowdesk-{tag}-{triple}.zip（macOS 双架构 + Windows x64 Flutter 应用包）
 #   菜单 1/2 = macOS Apple Silicon / Intel（aarch64 / x86_64-apple-darwin）
-#   菜单 3/4 = Linux / Windows 暂未接入：linux/ windows/ Runner 目录尚未做基座
-#   dylib 集成（仅 macOS 走 Xcode Bundle Framework phase），待平台适配后按同口径扩展
+#   Windows = x64（执行文档 168 条：Rust 侧 gnu 口径 DLL 运行时加载 + Flutter msvc runner，
+#   两种工具链互不耦合——DLL 自足，无 msvc/gnu 链接口径冲突）
+#   Linux 暂未接入：linux/ Runner 尚未做基座适配，待后续按同口径扩展
 # 构建流程（与本地一致；2026-12-04 批次 4 起单仓自足，不再 checkout 基座源码）：
 #   1. 基座 FFI 静态库：按 FABRIC_FFI_TAG 从基座 GitHub release 下载
 #      fabric-ffi-*-universal-apple-darwin.zip（lipo 合并 universal dylib+staticlib）
@@ -34,7 +35,7 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  build-macos:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -105,8 +106,84 @@ jobs:
           path: release_dist/swallowdesk-*.zip
           if-no-files-found: error
 
+  # Windows 构建（执行文档 168 条）：与 macOS 同构口径——cargo gnu 工具链构建
+  # fabric_flutter.dll（静态链接基座 windows-gnu .a，与基座 ffi-desktop windows job
+  # 同构 mingw 口径）→ DLL 复制进 Flutter Release 目录（frb loader stem='fabric_flutter'
+  # → Windows 加载 fabric_flutter.dll，exe 目录搜索优先）→ flutter build windows → zip。
+  # Flutter/CMake runner 层用 msvc（runner 自带 VS），与 Rust DLL 运行时加载模式无关。
+  build-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      # 基座 FFI 静态库（windows-gnu 口径）：版本锚定下载，与 macOS job 同 pin
+      - name: 下载基座 fabric-ffi 资产（Windows gnu 口径）
+        env:
+          GH_TOKEN: ${{ secrets.BASE_REPO_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          New-Item -ItemType Directory -Force vendor_dl, native\fabric_flutter\vendor
+          gh release download "$env:FABRIC_FFI_TAG" `
+            --repo Qithking/SwallowP2p `
+            --pattern 'fabric-ffi-*-x86_64-pc-windows-gnu.zip' `
+            --dir vendor_dl
+          Expand-Archive -Path 'vendor_dl\fabric-ffi-*.zip' -DestinationPath 'native\fabric_flutter\vendor' -Force
+          Get-ChildItem 'native\fabric_flutter\vendor'
+
+      - name: 安装 Rust 工具链（windows-gnu 目标）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: 'x86_64-pc-windows-gnu'
+
+      - name: 安装 mingw-w64 工具链（gnu 目标链接器，与基座 CI 同构）
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-toolchain
+          update: false
+
+      - name: 将 mingw64 加入 PATH（rustc 定位 x86_64-w64-mingw32-gcc）
+        run: Add-Content $env:GITHUB_PATH 'C:\msys64\mingw64\bin'
+
+      - name: 缓存 cargo 依赖
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-win
+
+      # ABI 校验与 macOS job 同批口径：ffi_version 断言 + DTO 契约对拍
+      - name: FFI ABI 与契约校验（windows-gnu）
+        run: cargo test -p fabric_flutter --target x86_64-pc-windows-gnu --lib
+
+      - name: 安装 Flutter 3.50.1（与本地开发版本一致）
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.1'
+          channel: 'stable'
+          cache: true
+
+      - name: 构建并打包（Windows x64）
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          cargo build --release -p fabric_flutter --target x86_64-pc-windows-gnu
+          flutter build windows --release
+          $rel = 'build\windows\x64\runner\Release'
+          # DLL 归位：frb loader 在 exe 目录搜索 fabric_flutter.dll
+          Copy-Item 'target\x86_64-pc-windows-gnu\release\fabric_flutter.dll' "$rel\"
+          New-Item -ItemType Directory -Force release_dist
+          Compress-Archive -Path "$rel\*" "release_dist\swallowdesk-${tag}-windows-x64.zip"
+          Get-ChildItem release_dist
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: swallowdesk-${{ github.ref_name }}-windows
+          path: release_dist/swallowdesk-*.zip
+          if-no-files-found: error
+
   release:
-    needs: build
+    needs: [build-macos, build-windows]
     runs-on: ubuntu-latest
     steps:
       # 全历史 checkout（提交清单需要上一 tag → 本次 tag 的完整 log）
