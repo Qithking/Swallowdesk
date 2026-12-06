@@ -23,6 +23,11 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rustc-link-lib=framework=SystemConfiguration");
         println!("cargo:rustc-link-lib=framework=CoreFoundation");
+        // 基座 dylib install_name 为 @rpath 口径（基座执行文档 163 条）：Rust 静态链接
+        // .a 时依赖闭包仍会把 dylib 的 install_name 写进产物 LC_LOAD_DYLIB，
+        // 运行时 dyld 按 @rpath 解析——此处注册 FFI 目录为 rpath 路径之一；
+        // app 打包时 dylib 随 bundle 进 Frameworks/，由打包配置补 @executable_path/../Frameworks。
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
     }
     println!("cargo:rerun-if-env-changed=FABRIC_FFI_DIR");
     println!("cargo:rerun-if-changed={}", lib.display());
