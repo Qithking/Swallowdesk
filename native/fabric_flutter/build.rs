@@ -29,6 +29,16 @@ fn main() {
         // app 打包时 dylib 随 bundle 进 Frameworks/，由打包配置补 @executable_path/../Frameworks。
         println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
     }
+    // Windows(gnu) 静态链接基座 .a：内嵌的 getrandom/serialport .o 引用系统库符号
+    // （BCryptGenRandom/SystemFunction036 → bcrypt/advapi32；SetupDi* → setupapi；
+    // CM_Get_* → cfgmgr32）。这两个 crate 的构建脚本不在上层依赖树里运行，
+    // 链接指令不会自动传递，必须显式补库（执行文档 168 条 CI 实测修复）
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rustc-link-lib=bcrypt");
+        println!("cargo:rustc-link-lib=advapi32");
+        println!("cargo:rustc-link-lib=setupapi");
+        println!("cargo:rustc-link-lib=cfgmgr32");
+    }
     println!("cargo:rerun-if-env-changed=FABRIC_FFI_DIR");
     println!("cargo:rerun-if-changed={}", lib.display());
 }
