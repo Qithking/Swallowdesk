@@ -1,6 +1,7 @@
 import 'dart:io' show File;
 
 import 'package:file_selector/file_selector.dart';
+import 'package:fabric_flutter/fabric_flutter.dart' as fab;
 import 'package:flutter/material.dart' hide Badge;
 import 'package:flutter/services.dart';
 
@@ -599,11 +600,12 @@ class _TransferPageState extends State<TransferPage> {
       }
       return;
     }
-    // 档位三档（决议 1）：确认后才开启采集（macOS 首次触发 TCC 屏幕录制授权）
-    final tier = await showAppDialog<int>(context, builder: (_) => const _CastTierDlg());
-    if (tier == null || !mounted) return;
+    // 档位三档（决议 1）+ 多屏选屏：确认后才开启采集（macOS 首次触发 TCC 屏幕录制授权）
+    final picked = await showAppDialog<(int, int?)>(context, builder: (_) => const _CastTierDlg());
+    if (picked == null || !mounted) return;
+    final (tier, screenId) = picked;
     try {
-      await st.repo.castProvide(tier);
+      await st.repo.castProvide(tier, screenId: screenId);
       if (!mounted) return; // 跨 async gap：采集开启后页面可能已卸载
       st.castSharing = true;
       st.commit();
@@ -648,7 +650,8 @@ class _TransferPageState extends State<TransferPage> {
   }
 }
 
-/// 档位选择弹窗（批次③决议 1 三档：0=480p@10 / 1=720p@15 / 2=1080p@15）
+/// 档位 + 选屏弹窗（决议 1 三档：0=480p@10 / 1=720p@15 / 2=1080p@15；
+/// 多屏时追加"共享屏幕"下拉——单屏/枚举失败隐藏字段）
 class _CastTierDlg extends StatefulWidget {
   const _CastTierDlg();
   @override
@@ -657,6 +660,23 @@ class _CastTierDlg extends StatefulWidget {
 
 class _CastTierDlgState extends State<_CastTierDlg> {
   int tier = 1; // 默认 720p@15（决议 1）
+  int? screenId; // 目标显示器 id（repo.castScreens 返回；null=第一台）
+  List<fab.ScreenDto> screens = const [];
+  String? screensErr; // 枚举失败提示（不阻塞档位选择，提交时按 null 兜底）
+
+  @override
+  void initState() {
+    super.initState();
+    fab.castScreens().then((v) {
+      if (!mounted) return;
+      setState(() {
+        screens = v;
+        // 多屏默认主屏（无主屏标记取第一台）
+        if (v.length > 1) screenId = v.firstWhere((s) => s.primary, orElse: () => v.first).id;
+      });
+    }).catchError((Object e) => mounted ? setState(() => screensErr = '$e') : null);
+  }
+
   @override
   Widget build(BuildContext context) {
     return Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -673,11 +693,27 @@ class _CastTierDlgState extends State<_CastTierDlg> {
             ],
             onChanged: (v) => setState(() => tier = v ?? 1),
           )),
+      // 多屏选屏（单屏不显示；显示器断开时采集循环 fail-fast 经 ProviderError 上抛）
+      if (screens.length > 1)
+        DlgField(
+            '共享屏幕',
+            AppSelect<int>(
+              // screenId 默认主屏已置位；枚举刷新后指向已移除显示器时兜底第一台
+              value: screenId ?? screens.first.id,
+              items: [
+                for (final s in screens)
+                  (s.id, '${s.primary ? '主屏 · ' : ''}${s.name} ${s.width}×${s.height}'),
+              ],
+              onChanged: (v) => setState(() => screenId = v),
+            )),
+      if (screensErr != null)
+        Padding(padding: const EdgeInsets.only(top: 4), child: Text('屏幕枚举失败（按默认显示器共享）：$screensErr',
+            style: Theme.of(context).textTheme.bodySmall)),
       const SizedBox(height: 8),
       DlgActs(
         onCancel: () => Navigator.pop(context),
         okLabel: '开始共享',
-        onOk: () => Navigator.pop(context, tier),
+        onOk: () => Navigator.pop(context, (tier, screenId)),
       ),
     ]);
   }

@@ -254,12 +254,23 @@ pub(crate) fn json_call<T: serde::de::DeserializeOwned>(
     what: &str,
     mut call: impl FnMut(*mut c_char, usize) -> i32,
 ) -> anyhow::Result<T> {
-    let need = call(std::ptr::null_mut(), 0);
-    anyhow::ensure!(need > 0, "{what} 缓冲协商失败: rc={need}");
-    let mut buf = vec![0u8; need as usize];
-    ffi::check(call(buf.as_mut_ptr().cast(), buf.len()), what)?;
-    buf.truncate(buf.len() - 1); // 去掉 NUL
-    Ok(serde_json::from_slice(&buf)?)
+    // 两段式协商 + BUF_TOO_SMALL 重试：查询 payload 可能在探容量与取数两次
+    // 调用间增长（节点启动期 listen_addrs 落位等时序），-3 按新 need 重探再取。
+    // 本函数仅承载纯查询（动作型一律走 json_call_act 单次调用），重试无副作用
+    let mut need = call(std::ptr::null_mut(), 0);
+    for _ in 0..3 {
+        anyhow::ensure!(need > 0, "{what} 缓冲协商失败: rc={need}");
+        let mut buf = vec![0u8; need as usize];
+        let rc = call(buf.as_mut_ptr().cast(), buf.len());
+        if rc == ffi::FFI_ERR_BUF_TOO_SMALL {
+            need = call(std::ptr::null_mut(), 0);
+            continue;
+        }
+        ffi::check(rc, what)?;
+        buf.truncate(buf.len() - 1); // 去掉 NUL
+        return Ok(serde_json::from_slice(&buf)?);
+    }
+    anyhow::bail!("{what} 缓冲协商连续 3 次超限（payload 持续增长）")
 }
 
 /// 动作型 FFI JSON 调用（单次调用，禁用两段式探询——探询即真实执行动作，

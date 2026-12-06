@@ -16,6 +16,11 @@ use std::ffi::{c_char, c_void};
 /// 本层声明锚定的 ABI 版本（与基座 `crate::ABI_VERSION` 对拍，漂移 = assert_abi 报错）
 pub const FFI_ABI_VERSION: u32 = 1;
 
+/// 输出缓冲不足（基座 fabric.h FFI_ERR_BUF_TOO_SMALL 同值）。两段式协商遇此码
+/// 应按新 need 重探重取：查询 payload 可能在探容量与取数两次调用间增长
+/// （如节点启动期 listen_addrs 落位），属正常时序非错误。
+pub const FFI_ERR_BUF_TOO_SMALL: i32 = -3;
+
 pub mod dto;    // 本地 DTO 重建（基座 JSON 形状逐字段对拍）
 pub mod handle; // 句柄 RAII guard
 pub mod stream; // FfiStream（AsyncRead/AsyncWrite 双向适配）

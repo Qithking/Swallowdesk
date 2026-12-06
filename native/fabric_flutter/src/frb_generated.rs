@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -684574782;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1641471222;
 
 // Section: executor
 
@@ -230,14 +230,49 @@ fn wire__crate__cast__cast_provide_impl(
             let mut deserializer =
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_tier = <u32>::sse_decode(&mut deserializer);
+            let api_screen_id = <Option<u32>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
                     (move || async move {
-                        let output_ok = crate::cast::cast_provide(api_tier).await?;
+                        let output_ok = crate::cast::cast_provide(api_tier, api_screen_id).await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
+                )
+            }
+        },
+    )
+}
+fn wire__crate__cast__cast_screens_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "cast_screens",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>(
+                    (move || {
+                        let output_ok = crate::cast::cast_screens()?;
+                        std::result::Result::Ok(output_ok)
+                    })(),
                 )
             }
         },
@@ -2131,6 +2166,18 @@ impl SseDecode for Vec<(String, Option<crate::api::GroupViewDto>)> {
     }
 }
 
+impl SseDecode for Vec<crate::cast::ScreenDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::cast::ScreenDto>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
 impl SseDecode for Vec<crate::api::SessionDto> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2303,6 +2350,17 @@ impl SseDecode for Option<crate::api::GroupViewDto> {
     }
 }
 
+impl SseDecode for Option<u32> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<u32>::sse_decode(deserializer));
+        } else {
+            return None;
+        }
+    }
+}
+
 impl SseDecode for Option<u64> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2408,6 +2466,24 @@ impl SseDecode for (String, Option<crate::api::GroupViewDto>) {
         let mut var_field0 = <String>::sse_decode(deserializer);
         let mut var_field1 = <Option<crate::api::GroupViewDto>>::sse_decode(deserializer);
         return (var_field0, var_field1);
+    }
+}
+
+impl SseDecode for crate::cast::ScreenDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_id = <u32>::sse_decode(deserializer);
+        let mut var_name = <String>::sse_decode(deserializer);
+        let mut var_width = <u32>::sse_decode(deserializer);
+        let mut var_height = <u32>::sse_decode(deserializer);
+        let mut var_primary = <bool>::sse_decode(deserializer);
+        return crate::cast::ScreenDto {
+            id: var_id,
+            name: var_name,
+            width: var_width,
+            height: var_height,
+            primary: var_primary,
+        };
     }
 }
 
@@ -2709,48 +2785,49 @@ fn pde_ffi_dispatcher_primary_impl(
         3 => wire__crate__api__allow_renew_impl(port, ptr, rust_vec_len, data_len),
         4 => wire__crate__api__allow_revoke_impl(port, ptr, rust_vec_len, data_len),
         5 => wire__crate__cast__cast_provide_impl(port, ptr, rust_vec_len, data_len),
-        6 => wire__crate__cast__cast_stop_impl(port, ptr, rust_vec_len, data_len),
-        7 => wire__crate__cast__cast_stop_watch_impl(port, ptr, rust_vec_len, data_len),
-        8 => wire__crate__cast__cast_watch_impl(port, ptr, rust_vec_len, data_len),
-        9 => wire__crate__chat__chat_has_session_impl(port, ptr, rust_vec_len, data_len),
-        10 => wire__crate__chat__chat_send_impl(port, ptr, rust_vec_len, data_len),
-        11 => wire__crate__api__connect_impl(port, ptr, rust_vec_len, data_len),
-        12 => wire__crate__files__fs_send_impl(port, ptr, rust_vec_len, data_len),
-        13 => wire__crate__files__get_recv_dir_impl(port, ptr, rust_vec_len, data_len),
-        14 => wire__crate__api__grants_impl(port, ptr, rust_vec_len, data_len),
-        15 => wire__crate__api__group_create_impl(port, ptr, rust_vec_len, data_len),
-        16 => wire__crate__api__group_created_impl(port, ptr, rust_vec_len, data_len),
-        17 => wire__crate__api__group_grant_impl(port, ptr, rust_vec_len, data_len),
-        18 => wire__crate__api__group_join_impl(port, ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__group_joined_views_impl(port, ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__group_leave_impl(port, ptr, rust_vec_len, data_len),
-        21 => wire__crate__api__group_my_view_impl(port, ptr, rust_vec_len, data_len),
-        22 => wire__crate__api__group_remove_member_impl(port, ptr, rust_vec_len, data_len),
-        23 => wire__crate__api__group_revoke_impl(port, ptr, rust_vec_len, data_len),
-        24 => wire__crate__api__group_rotate_impl(port, ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__init_impl(port, ptr, rust_vec_len, data_len),
-        26 => wire__crate__api__peer_id_impl(port, ptr, rust_vec_len, data_len),
-        27 => wire__crate__api__peers_impl(port, ptr, rust_vec_len, data_len),
-        28 => wire__crate__rc__rc_control_impl(port, ptr, rust_vec_len, data_len),
-        29 => wire__crate__rc__rc_disconnect_impl(port, ptr, rust_vec_len, data_len),
-        30 => wire__crate__rc__rc_send_event_impl(port, ptr, rust_vec_len, data_len),
-        31 => wire__crate__rc__rc_stop_control_impl(port, ptr, rust_vec_len, data_len),
-        32 => wire__crate__files__set_recv_dir_impl(port, ptr, rust_vec_len, data_len),
-        33 => wire__crate__api__short_id_impl(port, ptr, rust_vec_len, data_len),
-        34 => wire__crate__api__status_impl(port, ptr, rust_vec_len, data_len),
-        35 => wire__crate__cast__subscribe_cast_events_impl(port, ptr, rust_vec_len, data_len),
-        36 => wire__crate__cast__subscribe_cast_frames_impl(port, ptr, rust_vec_len, data_len),
-        37 => wire__crate__chat__subscribe_chat_events_impl(port, ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__subscribe_events_impl(port, ptr, rust_vec_len, data_len),
-        39 => wire__crate__rc__subscribe_rc_events_impl(port, ptr, rust_vec_len, data_len),
-        40 => wire__crate__files__subscribe_transfer_events_impl(port, ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__temp_token_rotate_impl(port, ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__token_fixed_set_impl(port, ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__token_list_impl(port, ptr, rust_vec_len, data_len),
-        44 => wire__crate__api__token_revoke_impl(port, ptr, rust_vec_len, data_len),
-        45 => wire__crate__api__usage_out_stats_impl(port, ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__usage_peer_summary_impl(port, ptr, rust_vec_len, data_len),
-        47 => wire__crate__api__usage_use_stats_impl(port, ptr, rust_vec_len, data_len),
+        6 => wire__crate__cast__cast_screens_impl(port, ptr, rust_vec_len, data_len),
+        7 => wire__crate__cast__cast_stop_impl(port, ptr, rust_vec_len, data_len),
+        8 => wire__crate__cast__cast_stop_watch_impl(port, ptr, rust_vec_len, data_len),
+        9 => wire__crate__cast__cast_watch_impl(port, ptr, rust_vec_len, data_len),
+        10 => wire__crate__chat__chat_has_session_impl(port, ptr, rust_vec_len, data_len),
+        11 => wire__crate__chat__chat_send_impl(port, ptr, rust_vec_len, data_len),
+        12 => wire__crate__api__connect_impl(port, ptr, rust_vec_len, data_len),
+        13 => wire__crate__files__fs_send_impl(port, ptr, rust_vec_len, data_len),
+        14 => wire__crate__files__get_recv_dir_impl(port, ptr, rust_vec_len, data_len),
+        15 => wire__crate__api__grants_impl(port, ptr, rust_vec_len, data_len),
+        16 => wire__crate__api__group_create_impl(port, ptr, rust_vec_len, data_len),
+        17 => wire__crate__api__group_created_impl(port, ptr, rust_vec_len, data_len),
+        18 => wire__crate__api__group_grant_impl(port, ptr, rust_vec_len, data_len),
+        19 => wire__crate__api__group_join_impl(port, ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__group_joined_views_impl(port, ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__group_leave_impl(port, ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__group_my_view_impl(port, ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__group_remove_member_impl(port, ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__group_revoke_impl(port, ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__group_rotate_impl(port, ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__init_impl(port, ptr, rust_vec_len, data_len),
+        27 => wire__crate__api__peer_id_impl(port, ptr, rust_vec_len, data_len),
+        28 => wire__crate__api__peers_impl(port, ptr, rust_vec_len, data_len),
+        29 => wire__crate__rc__rc_control_impl(port, ptr, rust_vec_len, data_len),
+        30 => wire__crate__rc__rc_disconnect_impl(port, ptr, rust_vec_len, data_len),
+        31 => wire__crate__rc__rc_send_event_impl(port, ptr, rust_vec_len, data_len),
+        32 => wire__crate__rc__rc_stop_control_impl(port, ptr, rust_vec_len, data_len),
+        33 => wire__crate__files__set_recv_dir_impl(port, ptr, rust_vec_len, data_len),
+        34 => wire__crate__api__short_id_impl(port, ptr, rust_vec_len, data_len),
+        35 => wire__crate__api__status_impl(port, ptr, rust_vec_len, data_len),
+        36 => wire__crate__cast__subscribe_cast_events_impl(port, ptr, rust_vec_len, data_len),
+        37 => wire__crate__cast__subscribe_cast_frames_impl(port, ptr, rust_vec_len, data_len),
+        38 => wire__crate__chat__subscribe_chat_events_impl(port, ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__subscribe_events_impl(port, ptr, rust_vec_len, data_len),
+        40 => wire__crate__rc__subscribe_rc_events_impl(port, ptr, rust_vec_len, data_len),
+        41 => wire__crate__files__subscribe_transfer_events_impl(port, ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__temp_token_rotate_impl(port, ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__token_fixed_set_impl(port, ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__token_list_impl(port, ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__token_revoke_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__usage_out_stats_impl(port, ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__usage_peer_summary_impl(port, ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__usage_use_stats_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -3090,6 +3167,25 @@ impl flutter_rust_bridge::IntoDart for crate::rc::RcEventDto {
 impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::rc::RcEventDto {}
 impl flutter_rust_bridge::IntoIntoDart<crate::rc::RcEventDto> for crate::rc::RcEventDto {
     fn into_into_dart(self) -> crate::rc::RcEventDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::cast::ScreenDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.id.into_into_dart().into_dart(),
+            self.name.into_into_dart().into_dart(),
+            self.width.into_into_dart().into_dart(),
+            self.height.into_into_dart().into_dart(),
+            self.primary.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::cast::ScreenDto {}
+impl flutter_rust_bridge::IntoIntoDart<crate::cast::ScreenDto> for crate::cast::ScreenDto {
+    fn into_into_dart(self) -> crate::cast::ScreenDto {
         self
     }
 }
@@ -3637,6 +3733,16 @@ impl SseEncode for Vec<(String, Option<crate::api::GroupViewDto>)> {
     }
 }
 
+impl SseEncode for Vec<crate::cast::ScreenDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::cast::ScreenDto>::sse_encode(item, serializer);
+        }
+    }
+}
+
 impl SseEncode for Vec<crate::api::SessionDto> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -3783,6 +3889,16 @@ impl SseEncode for Option<crate::api::GroupViewDto> {
     }
 }
 
+impl SseEncode for Option<u32> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <u32>::sse_encode(value, serializer);
+        }
+    }
+}
+
 impl SseEncode for Option<u64> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -3857,6 +3973,17 @@ impl SseEncode for (String, Option<crate::api::GroupViewDto>) {
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <String>::sse_encode(self.0, serializer);
         <Option<crate::api::GroupViewDto>>::sse_encode(self.1, serializer);
+    }
+}
+
+impl SseEncode for crate::cast::ScreenDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <u32>::sse_encode(self.id, serializer);
+        <String>::sse_encode(self.name, serializer);
+        <u32>::sse_encode(self.width, serializer);
+        <u32>::sse_encode(self.height, serializer);
+        <bool>::sse_encode(self.primary, serializer);
     }
 }
 

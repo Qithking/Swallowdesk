@@ -76,6 +76,10 @@ class _CastWatchWindowState extends State<CastWatchWindow> with SingleTickerProv
     if (_rcOk) {
       widget.state.repo.rcStopControl(widget.shortId).catchError((Object e) {});
     }
+    // 观看会话兜底拆除（幂等，未观看时无操作）：按钮路径已停过/对端已断均静默。
+    // 缺它则遮罩/返回键等非按钮退出路径残留 watches 表条目 → 该对端
+    // 再次观看报"已在观看"且无法恢复（cast.rs watches 表去重校验）
+    widget.state.repo.castStopWatch(widget.shortId).catchError((Object e) {});
     _ticker.dispose();
     _framesSub?.cancel();
     _eventsSub?.cancel();

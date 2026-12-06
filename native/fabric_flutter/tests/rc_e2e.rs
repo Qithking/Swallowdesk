@@ -58,13 +58,24 @@ fn cstr(s: &str) -> CString {
 // ---------- B 节点 JSON 查询 helper（api::json_call 同口径） ----------
 
 /// 两段式 JSON 查询（先探容量再取全文；返回去尾 NUL 的 Value）
+/// 两段式 JSON 查询（先探容量再取全文；返回去尾 NUL 的 Value）。
+/// -3 重试：查询 payload 可能在两次调用间增长（如启动期 listen_addrs 落位），
+/// 按新 need 重探再取；本 helper 亦被动作型调用复用，重试仅发生在 -3 罕见路径
 fn b_json(what: &str, f: impl Fn(*mut c_char, usize) -> i32) -> serde_json::Value {
-    let need = f(std::ptr::null_mut(), 0);
-    assert!(need > 0, "{what} 缓冲协商失败: rc={need}");
-    let mut buf = vec![0u8; need as usize];
-    ffi::check(f(buf.as_mut_ptr().cast(), buf.len()), what).unwrap();
-    buf.truncate(buf.len() - 1); // 去 NUL
-    serde_json::from_slice(&buf).unwrap_or_else(|e| panic!("{what} JSON 解析失败: {e}"))
+    let mut need = f(std::ptr::null_mut(), 0);
+    for _ in 0..3 {
+        assert!(need > 0, "{what} 缓冲协商失败: rc={need}");
+        let mut buf = vec![0u8; need as usize];
+        let rc = f(buf.as_mut_ptr().cast(), buf.len());
+        if rc == ffi::FFI_ERR_BUF_TOO_SMALL {
+            need = f(std::ptr::null_mut(), 0);
+            continue;
+        }
+        ffi::check(rc, what).unwrap();
+        buf.truncate(buf.len() - 1); // 去 NUL
+        return serde_json::from_slice(&buf).unwrap_or_else(|e| panic!("{what} JSON 解析失败: {e}"));
+    }
+    panic!("{what} 缓冲协商连续 3 次超限（payload 持续增长）");
 }
 
 /// B 自签临时口令（A→B 出站 AUTH 凭据，api::connect 用）

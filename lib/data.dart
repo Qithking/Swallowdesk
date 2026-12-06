@@ -120,7 +120,7 @@ final List<Share> myShares = [
     ],
   ),
   const Share(
-    proto: '文件分享', protoName: '/peercap/cast/1.0.0', target: '设计部-共享间（分组共享）', sttl: '30 天 · 剩 21 天', spct: 70,
+    proto: '文件分享', protoName: '/peercap/fs/1.0.0', target: '设计部-共享间（分组共享）', sttl: '30 天 · 剩 21 天', spct: 70,
     children: [ShareChild(peer: '分组 · 设计部-共享间 · 3 成员', uttl: '未设置', pct: 0, used: 27)],
   ),
 ];
@@ -213,6 +213,7 @@ const kpiUse = (peers: 3, times: 42, files: '9 个', bytes: '238 MB');
 const protoOptions = [
   ('聊天', '/peercap/chat/1.0.0'),
   ('屏幕共享', '/peercap/cast/1.0.0'),
+  ('远程控制', '/peercap/rc/1.0.0'),
   ('文件分享', '/peercap/fs/1.0.0'),
   ('SSH 端口', '/peercap/tcp/1.0.0'),
   ('HTTP 网关', '/peercap/httpapi/1.0.0'),

@@ -463,8 +463,12 @@ abstract class AppRepository {
 
   // ---- 实时流域（批次③ AC-4：屏幕共享，PF v1.6 §6.12）----
 
-  /// 开启屏幕共享（tier：0=480p@10 / 1=720p@15 / 2=1080p@15）；观众接入/断开经 castEvents
-  Future<void> castProvide(int tier);
+  /// 开启屏幕共享（tier：0=480p@10 / 1=720p@15 / 2=1080p@15；screenId：目标显示器
+  /// [fab.ScreenDto.id]，null=第一台单屏兼容）；观众接入/断开经 castEvents
+  Future<void> castProvide(int tier, {int? screenId});
+
+  /// 可共享显示器枚举（多屏选屏；弹窗下拉数据源，采集失败/无屏返回错误）
+  Future<List<fab.ScreenDto>> castScreens();
 
   /// 停止共享（stop 双端停止：注销 channel → 既有观众会话退出）
   Future<void> castStop();
@@ -634,7 +638,11 @@ class DemoRepository implements AppRepository {
 
   // 演示源无屏幕共享能力（批次③决议 5：demoMode 下共享/观看入口不展示，触达即编码错误）
   @override
-  Future<void> castProvide(int tier) async =>
+  Future<void> castProvide(int tier, {int? screenId}) async =>
+      throw UnsupportedError('演示数据源无屏幕共享能力');
+
+  @override
+  Future<List<fab.ScreenDto>> castScreens() async =>
       throw UnsupportedError('演示数据源无屏幕共享能力');
 
   @override
@@ -1013,7 +1021,11 @@ class FabricRepository implements AppRepository {
   // ---- 实时流域（批次③ AC-4）----
 
   @override
-  Future<void> castProvide(int tier) => fab.castProvide(tier: tier);
+  Future<void> castProvide(int tier, {int? screenId}) =>
+      fab.castProvide(tier: tier, screenId: screenId);
+
+  @override
+  Future<List<fab.ScreenDto>> castScreens() => fab.castScreens();
 
   @override
   Future<void> castStop() => fab.castStop();

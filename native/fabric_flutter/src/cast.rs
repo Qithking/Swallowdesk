@@ -186,16 +186,17 @@ pub(crate) fn init_state(registry: u64) -> anyhow::Result<()> {
 // ---------- 共享方（被看端） ----------
 
 /// 开启屏幕共享（决议 1 档位：0=480p@10 / 1=720p@15 / 2=1080p@15）。
+/// screen_id：目标显示器（cast_screens 返回的 id；None=第一台，单屏兼容口径）。
 /// 注册 channel（=本端 short_id）+ 启动采集循环直入基座 FrameSink；观众接入/断开
 /// 经事件流上抛（ViewerJoined/ViewerLeft，决议 4 弹窗提示）。
-pub async fn cast_provide(tier: u32) -> anyhow::Result<()> {
-    cast_provide_inner(Some(tier)).await.map(|_| ())
+pub async fn cast_provide(tier: u32, screen_id: Option<u32>) -> anyhow::Result<()> {
+    cast_provide_inner(Some(tier), screen_id).await.map(|_| ())
 }
 
 /// 内部装配（tier=None 时只注册不采集，供测试注入假帧 / 本地预览扩展；
 /// 返回基座 FrameSink 裸句柄，所有权移交调用方——ffi_handle_free 释放）
 #[flutter_rust_bridge::frb(ignore)]
-pub async fn cast_provide_inner(tier: Option<u32>) -> anyhow::Result<Option<u64>> {
+pub async fn cast_provide_inner(tier: Option<u32>, screen_id: Option<u32>) -> anyhow::Result<Option<u64>> {
     let st = cast_state()?;
     let channel = crate::api::short_id();
     let channel_c = cstr(&channel)?;
@@ -234,7 +235,7 @@ pub async fn cast_provide_inner(tier: Option<u32>) -> anyhow::Result<Option<u64>
     };
     match tier {
         Some(t) => {
-            spawn_capture(sink, t, stop.clone());
+            spawn_capture(sink, t, screen_id, stop.clone());
             *st.provide.lock().unwrap() =
                 Some(ProvideHandle { channel, stop, sink: Some(LightHandle::wrap(sink)) });
             Ok(None)
@@ -445,6 +446,41 @@ pub fn subscribe_frame_bus() -> anyhow::Result<tokio::sync::broadcast::Receiver<
 
 // ---------- 档位与采集（决议 1/6：桌面三平台 Rust 侧统一） ----------
 
+/// 可共享显示器（多屏选屏；cast_provide 的 screen_id 参数取 id 值）
+pub struct ScreenDto {
+    pub id: u32,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+/// 枚举可共享显示器（多屏选屏；桌面三平台，其余平台返回空表）
+pub fn cast_screens() -> anyhow::Result<Vec<ScreenDto>> {
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    {
+        use xcap::Monitor;
+        let out = Monitor::all()
+            .map_err(|e| anyhow::anyhow!("显示器枚举失败: {e}"))?
+            .into_iter()
+            .map(|m| {
+                Ok(ScreenDto {
+                    id: m.id().map_err(|e| anyhow::anyhow!("显示器 id 读取失败: {e}"))?,
+                    name: m.name().unwrap_or_else(|_| "显示器".into()),
+                    width: m.width().unwrap_or(0),
+                    height: m.height().unwrap_or(0),
+                    primary: m.is_primary().unwrap_or(false),
+                })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(out)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        Ok(Vec::new())
+    }
+}
+
 /// 档位参数（目标高, 帧率）
 fn tier_params(tier: u32) -> (u32, u32) {
     match tier {
@@ -455,12 +491,12 @@ fn tier_params(tier: u32) -> (u32, u32) {
 }
 
 /// 启动采集线程（同步循环：Capturer 阻塞取帧 + 编码，不经 async runtime）
-fn spawn_capture(sink: u64, tier: u32, stop: Arc<AtomicBool>) {
+fn spawn_capture(sink: u64, tier: u32, screen_id: Option<u32>, stop: Arc<AtomicBool>) {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     {
         let (target_h, fps) = tier_params(tier);
         std::thread::spawn(move || {
-            if let Err(e) = capture_loop(sink, target_h, fps, stop) {
+            if let Err(e) = capture_loop(sink, target_h, fps, screen_id, stop) {
                 // 采集异常（TCC 授权缺失等）上抛引导事件后结束
                 cast_bus().publish(CastEventDto::ProviderError {
                     message: format!("屏幕采集异常: {e}"),
@@ -471,25 +507,30 @@ fn spawn_capture(sink: u64, tier: u32, stop: Arc<AtomicBool>) {
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         // 移动端采集随移动端 FFI 绑定排期（requirement L22 分批口径，follow-up）
-        let _ = (sink, tier, stop);
+        let _ = (sink, tier, screen_id, stop);
     }
 }
 
 /// 采集循环（桌面三平台）：xcap 截屏（RGBA 直出）+ 等比缩放 → JPEG q70 →
-/// ffi_cast_sink_push 推裸帧（12B 头由基座 FrameSink 填）
+/// ffi_cast_sink_push 推裸帧（12B 头由基座 FrameSink 填）。
+/// screen_id：None=第一台显示器（单屏兼容）；Some(id)=按 id 匹配（多屏选屏）。
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn capture_loop(
     sink: u64,
     target_h: u32,
     fps: u32,
+    screen_id: Option<u32>,
     stop: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     use xcap::Monitor;
-    let monitor = Monitor::all()
-        .map_err(|e| anyhow::anyhow!("显示器枚举失败: {e}"))?
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("无可用显示器"))?;
+    let monitors = Monitor::all().map_err(|e| anyhow::anyhow!("显示器枚举失败: {e}"))?;
+    let monitor = match screen_id {
+        None => monitors.into_iter().next().ok_or_else(|| anyhow::anyhow!("无可用显示器"))?,
+        Some(id) => monitors
+            .into_iter()
+            .find(|m| m.id().map(|v| v == id).unwrap_or(false))
+            .ok_or_else(|| anyhow::anyhow!("显示器 {id} 不存在（可能已断开）"))?,
+    };
     let interval = Duration::from_millis((1000 / fps.max(1)) as u64);
     loop {
         if stop.load(Ordering::Acquire) {

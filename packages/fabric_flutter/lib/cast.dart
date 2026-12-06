@@ -15,10 +15,11 @@ part 'cast.freezed.dart';
 // These functions are ignored (category: IgnoreBecauseExplicitAttribute): `cast_provide_inner`, `subscribe_cast_bus`, `subscribe_frame_bus`
 
 /// 开启屏幕共享（决议 1 档位：0=480p@10 / 1=720p@15 / 2=1080p@15）。
+/// screen_id：目标显示器（cast_screens 返回的 id；None=第一台，单屏兼容口径）。
 /// 注册 channel（=本端 short_id）+ 启动采集循环直入基座 FrameSink；观众接入/断开
 /// 经事件流上抛（ViewerJoined/ViewerLeft，决议 4 弹窗提示）。
-Future<void> castProvide({required int tier}) =>
-    RustLib.instance.api.crateCastCastProvide(tier: tier);
+Future<void> castProvide({required int tier, int? screenId}) =>
+    RustLib.instance.api.crateCastCastProvide(tier: tier, screenId: screenId);
 
 /// 停止屏幕共享（stop 双端停止：注销 channel → 既有观众会话广播 Closed 退出；
 /// sink 句柄随 Handle 释放，FrameSink drop → 泵收敛；采集循环随标志退出）
@@ -42,6 +43,10 @@ Stream<CastEventDto> subscribeCastEvents() =>
 /// 订阅观看帧流（JPEG 字节流 → Image.memory；zero-copy 传递）
 Stream<CastFrameDto> subscribeCastFrames() =>
     RustLib.instance.api.crateCastSubscribeCastFrames();
+
+/// 枚举可共享显示器（多屏选屏；桌面三平台，其余平台返回空表）
+Future<List<ScreenDto>> castScreens() =>
+    RustLib.instance.api.crateCastCastScreens();
 
 @freezed
 sealed class CastEventDto with _$CastEventDto {
@@ -103,4 +108,40 @@ class CastFrameDto {
           from == other.from &&
           seq == other.seq &&
           data == other.data;
+}
+
+/// 可共享显示器（多屏选屏；cast_provide 的 screen_id 参数取 id 值）
+class ScreenDto {
+  final int id;
+  final String name;
+  final int width;
+  final int height;
+  final bool primary;
+
+  const ScreenDto({
+    required this.id,
+    required this.name,
+    required this.width,
+    required this.height,
+    required this.primary,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      name.hashCode ^
+      width.hashCode ^
+      height.hashCode ^
+      primary.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ScreenDto &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          name == other.name &&
+          width == other.width &&
+          height == other.height &&
+          primary == other.primary;
 }
