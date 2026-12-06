@@ -55,14 +55,15 @@ extension CastEventDtoPatterns on CastEventDto {
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( CastEventDto_ViewerJoined value)?  viewerJoined,TResult Function( CastEventDto_ViewerLeft value)?  viewerLeft,TResult Function( CastEventDto_WatchEnded value)?  watchEnded,TResult Function( CastEventDto_ProviderError value)?  providerError,required TResult orElse(),}){
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( CastEventDto_ViewerJoined value)?  viewerJoined,TResult Function( CastEventDto_ViewerLeft value)?  viewerLeft,TResult Function( CastEventDto_WatchEnded value)?  watchEnded,TResult Function( CastEventDto_ProviderError value)?  providerError,TResult Function( CastEventDto_StatsRtt value)?  statsRtt,required TResult orElse(),}){
 final _that = this;
 switch (_that) {
 case CastEventDto_ViewerJoined() when viewerJoined != null:
 return viewerJoined(_that);case CastEventDto_ViewerLeft() when viewerLeft != null:
 return viewerLeft(_that);case CastEventDto_WatchEnded() when watchEnded != null:
 return watchEnded(_that);case CastEventDto_ProviderError() when providerError != null:
-return providerError(_that);case _:
+return providerError(_that);case CastEventDto_StatsRtt() when statsRtt != null:
+return statsRtt(_that);case _:
   return orElse();
 
 }
@@ -80,14 +81,15 @@ return providerError(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( CastEventDto_ViewerJoined value)  viewerJoined,required TResult Function( CastEventDto_ViewerLeft value)  viewerLeft,required TResult Function( CastEventDto_WatchEnded value)  watchEnded,required TResult Function( CastEventDto_ProviderError value)  providerError,}){
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( CastEventDto_ViewerJoined value)  viewerJoined,required TResult Function( CastEventDto_ViewerLeft value)  viewerLeft,required TResult Function( CastEventDto_WatchEnded value)  watchEnded,required TResult Function( CastEventDto_ProviderError value)  providerError,required TResult Function( CastEventDto_StatsRtt value)  statsRtt,}){
 final _that = this;
 switch (_that) {
 case CastEventDto_ViewerJoined():
 return viewerJoined(_that);case CastEventDto_ViewerLeft():
 return viewerLeft(_that);case CastEventDto_WatchEnded():
 return watchEnded(_that);case CastEventDto_ProviderError():
-return providerError(_that);}
+return providerError(_that);case CastEventDto_StatsRtt():
+return statsRtt(_that);}
 }
 /// A variant of `map` that fallback to returning `null`.
 ///
@@ -101,14 +103,15 @@ return providerError(_that);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( CastEventDto_ViewerJoined value)?  viewerJoined,TResult? Function( CastEventDto_ViewerLeft value)?  viewerLeft,TResult? Function( CastEventDto_WatchEnded value)?  watchEnded,TResult? Function( CastEventDto_ProviderError value)?  providerError,}){
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( CastEventDto_ViewerJoined value)?  viewerJoined,TResult? Function( CastEventDto_ViewerLeft value)?  viewerLeft,TResult? Function( CastEventDto_WatchEnded value)?  watchEnded,TResult? Function( CastEventDto_ProviderError value)?  providerError,TResult? Function( CastEventDto_StatsRtt value)?  statsRtt,}){
 final _that = this;
 switch (_that) {
 case CastEventDto_ViewerJoined() when viewerJoined != null:
 return viewerJoined(_that);case CastEventDto_ViewerLeft() when viewerLeft != null:
 return viewerLeft(_that);case CastEventDto_WatchEnded() when watchEnded != null:
 return watchEnded(_that);case CastEventDto_ProviderError() when providerError != null:
-return providerError(_that);case _:
+return providerError(_that);case CastEventDto_StatsRtt() when statsRtt != null:
+return statsRtt(_that);case _:
   return null;
 
 }
@@ -125,13 +128,14 @@ return providerError(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String peer)?  viewerJoined,TResult Function( String peer)?  viewerLeft,TResult Function( String peer,  String reason)?  watchEnded,TResult Function( String message)?  providerError,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String peer)?  viewerJoined,TResult Function( String peer)?  viewerLeft,TResult Function( String peer,  String reason)?  watchEnded,TResult Function( String message)?  providerError,TResult Function( PlatformInt64 ms)?  statsRtt,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case CastEventDto_ViewerJoined() when viewerJoined != null:
 return viewerJoined(_that.peer);case CastEventDto_ViewerLeft() when viewerLeft != null:
 return viewerLeft(_that.peer);case CastEventDto_WatchEnded() when watchEnded != null:
 return watchEnded(_that.peer,_that.reason);case CastEventDto_ProviderError() when providerError != null:
-return providerError(_that.message);case _:
+return providerError(_that.message);case CastEventDto_StatsRtt() when statsRtt != null:
+return statsRtt(_that.ms);case _:
   return orElse();
 
 }
@@ -149,13 +153,14 @@ return providerError(_that.message);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String peer)  viewerJoined,required TResult Function( String peer)  viewerLeft,required TResult Function( String peer,  String reason)  watchEnded,required TResult Function( String message)  providerError,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String peer)  viewerJoined,required TResult Function( String peer)  viewerLeft,required TResult Function( String peer,  String reason)  watchEnded,required TResult Function( String message)  providerError,required TResult Function( PlatformInt64 ms)  statsRtt,}) {final _that = this;
 switch (_that) {
 case CastEventDto_ViewerJoined():
 return viewerJoined(_that.peer);case CastEventDto_ViewerLeft():
 return viewerLeft(_that.peer);case CastEventDto_WatchEnded():
 return watchEnded(_that.peer,_that.reason);case CastEventDto_ProviderError():
-return providerError(_that.message);}
+return providerError(_that.message);case CastEventDto_StatsRtt():
+return statsRtt(_that.ms);}
 }
 /// A variant of `when` that fallback to returning `null`
 ///
@@ -169,13 +174,14 @@ return providerError(_that.message);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String peer)?  viewerJoined,TResult? Function( String peer)?  viewerLeft,TResult? Function( String peer,  String reason)?  watchEnded,TResult? Function( String message)?  providerError,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String peer)?  viewerJoined,TResult? Function( String peer)?  viewerLeft,TResult? Function( String peer,  String reason)?  watchEnded,TResult? Function( String message)?  providerError,TResult? Function( PlatformInt64 ms)?  statsRtt,}) {final _that = this;
 switch (_that) {
 case CastEventDto_ViewerJoined() when viewerJoined != null:
 return viewerJoined(_that.peer);case CastEventDto_ViewerLeft() when viewerLeft != null:
 return viewerLeft(_that.peer);case CastEventDto_WatchEnded() when watchEnded != null:
 return watchEnded(_that.peer,_that.reason);case CastEventDto_ProviderError() when providerError != null:
-return providerError(_that.message);case _:
+return providerError(_that.message);case CastEventDto_StatsRtt() when statsRtt != null:
+return statsRtt(_that.ms);case _:
   return null;
 
 }
@@ -448,6 +454,73 @@ class _$CastEventDto_ProviderErrorCopyWithImpl<$Res>
   return _then(CastEventDto_ProviderError(
 message: null == message ? _self.message : message // ignore: cast_nullable_to_non_nullable
 as String,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class CastEventDto_StatsRtt extends CastEventDto {
+  const CastEventDto_StatsRtt({required this.ms}): super._();
+  
+
+/// 往返时延毫秒（本地 now - 发起 ts，时钟同源；负值钳 0）
+ final  PlatformInt64 ms;
+
+/// Create a copy of CastEventDto
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$CastEventDto_StatsRttCopyWith<CastEventDto_StatsRtt> get copyWith => _$CastEventDto_StatsRttCopyWithImpl<CastEventDto_StatsRtt>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is CastEventDto_StatsRtt&&(identical(other.ms, ms) || other.ms == ms));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,ms);
+
+@override
+String toString() {
+  return 'CastEventDto.statsRtt(ms: $ms)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $CastEventDto_StatsRttCopyWith<$Res> implements $CastEventDtoCopyWith<$Res> {
+  factory $CastEventDto_StatsRttCopyWith(CastEventDto_StatsRtt value, $Res Function(CastEventDto_StatsRtt) _then) = _$CastEventDto_StatsRttCopyWithImpl;
+@useResult
+$Res call({
+ PlatformInt64 ms
+});
+
+
+
+
+}
+/// @nodoc
+class _$CastEventDto_StatsRttCopyWithImpl<$Res>
+    implements $CastEventDto_StatsRttCopyWith<$Res> {
+  _$CastEventDto_StatsRttCopyWithImpl(this._self, this._then);
+
+  final CastEventDto_StatsRtt _self;
+  final $Res Function(CastEventDto_StatsRtt) _then;
+
+/// Create a copy of CastEventDto
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? ms = null,}) {
+  return _then(CastEventDto_StatsRtt(
+ms: null == ms ? _self.ms : ms // ignore: cast_nullable_to_non_nullable
+as PlatformInt64,
   ));
 }
 

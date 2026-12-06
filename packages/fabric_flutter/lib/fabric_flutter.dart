@@ -6,6 +6,8 @@ library;
 export 'api.dart';
 export 'cast.dart';
 export 'chat.dart';
+export 'clip.dart';
+export 'lockin.dart';
 export 'files.dart';
 export 'rc.dart';
 export 'frb_generated.dart' show RustLib;

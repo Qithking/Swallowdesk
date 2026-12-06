@@ -209,12 +209,14 @@ const useStats = [
 const kpiOut = (opened: 4, activePeers: 5, times: 59, bytes: '9.1 GB');
 const kpiUse = (peers: 3, times: 42, files: '9 个', bytes: '238 MB');
 
-/// 开放权限对话框协议选项（value = 展示名|协议号；批次②口径与基座 CHAT_PROTO/FS_PROTO 对齐）
+/// 开放权限对话框协议选项（value = 展示名|协议号；批次②口径与基座 CHAT_PROTO/FS_PROTO
+/// 对齐，批次④补 clip /peercap/clip/1.0.0）
 const protoOptions = [
   ('聊天', '/peercap/chat/1.0.0'),
   ('屏幕共享', '/peercap/cast/1.0.0'),
   ('远程控制', '/peercap/rc/1.0.0'),
   ('文件分享', '/peercap/fs/1.0.0'),
+  ('剪贴板同步', '/peercap/clip/1.0.0'),
   ('SSH 端口', '/peercap/tcp/1.0.0'),
   ('HTTP 网关', '/peercap/httpapi/1.0.0'),
   ('打印', '/peercap/print/1.0.0'),
@@ -226,6 +228,7 @@ String protoIcon(String p) => switch (p) {
       '屏幕共享' => 'monitor',
       '远程控制' => 'eye',
       '文件分享' || '传输同步' => 'folder',
+      '剪贴板同步' => 'copy',
       'SSH 端口' => 'term',
       'HTTP 网关' || '流量代理' => 'globe',
       '打印' => 'printer',

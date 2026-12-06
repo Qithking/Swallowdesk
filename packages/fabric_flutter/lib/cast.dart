@@ -9,10 +9,11 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'cast.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `capture_loop`, `cast_bus`, `cast_state`, `encode_frame`, `frame_bus`, `init_state`, `provide_feedback`, `provide_viewer`, `remove_watch`, `spawn_capture`, `tier_params`, `watch_in_close`, `watch_in_data`, `write_meta`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CastState`, `ProvideHandle`, `WatchCtx`, `WatchHandle`
+// These functions are ignored because they are not marked as `pub`: `capture_loop`, `cast_bus`, `cast_state`, `encode_frame`, `frame_bus`, `init_state`, `now_ms`, `pick_monitor`, `provide_feedback`, `provide_viewer`, `remove_watch`, `spawn_capture`, `tier_params`, `watch_in_close`, `watch_in_data`, `write_meta`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `CastParams`, `CastState`, `ProvideHandle`, `WatchCtx`, `WatchHandle`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `fmt`, `fmt`
-// These functions are ignored (category: IgnoreBecauseExplicitAttribute): `cast_provide_inner`, `subscribe_cast_bus`, `subscribe_frame_bus`
+// These functions are ignored (category: IgnoreBecauseExplicitAttribute): `cast_debug_params`, `cast_provide_inner`, `subscribe_cast_bus`, `subscribe_frame_bus`
+// These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`
 
 /// 开启屏幕共享（决议 1 档位：0=480p@10 / 1=720p@15 / 2=1080p@15）。
 /// screen_id：目标显示器（cast_screens 返回的 id；None=第一台，单屏兼容口径）。
@@ -20,6 +21,12 @@ part 'cast.freezed.dart';
 /// 经事件流上抛（ViewerJoined/ViewerLeft，决议 4 弹窗提示）。
 Future<void> castProvide({required int tier, int? screenId}) =>
     RustLib.instance.api.crateCastCastProvide(tier: tier, screenId: screenId);
+
+/// 运行时调节（PF v2.0 8.7.3 v2.0 修订）：画质档位 / 显示器中途可调（TwinDesk 口径）。
+/// 参数写入共享态，capture_loop 循环头逐帧读态生效；无活动 provide 时报错。
+/// tier=None 且 screen_id=None 的调用为无操作（返回 Ok）。
+Future<void> castUpdate({int? tier, int? screenId}) =>
+    RustLib.instance.api.crateCastCastUpdate(tier: tier, screenId: screenId);
 
 /// 停止屏幕共享（stop 双端停止：注销 channel → 既有观众会话广播 Closed 退出；
 /// sink 句柄随 Handle 释放，FrameSink drop → 泵收敛；采集循环随标志退出）
@@ -78,6 +85,12 @@ sealed class CastEventDto with _$CastEventDto {
     /// 错误描述（TCC 授权引导等）
     required String message,
   }) = CastEventDto_ProviderError;
+
+  /// 观看端 RTT 探测结果（PF v2.0 8.7.3：观看窗质量显示数据源）
+  const factory CastEventDto.statsRtt({
+    /// 往返时延毫秒（本地 now - 发起 ts，时钟同源；负值钳 0）
+    required PlatformInt64 ms,
+  }) = CastEventDto_StatsRtt;
 }
 
 /// 一帧屏幕画面（FRAME_BUS → Dart Image.memory 渲染）

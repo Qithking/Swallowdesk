@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -29,6 +30,24 @@ class RecentEntry {
 }
 
 /// 应用全局状态（内存态；批次①起身份面接基座，其余页面仍为演示数据）
+/// 被控会话运行态（批次⑥ TwinDesk 口径）：控制方设备 + 连接时长 + 输入锁定开关。
+/// minimized=false 弹窗展开形态 / true 顶栏常驻条形态。
+class RcControlledView {
+  final String peer;
+  final DateTime since;
+  bool minimized;
+  bool locked;
+  RcControlledView({required this.peer, required this.since, this.minimized = false, this.locked = false});
+
+  /// 已连接时长文案（mm:ss / h:mm:ss）
+  String elapsed() {
+    final d = DateTime.now().difference(since);
+    final h = d.inHours, m = d.inMinutes.remainder(60), s = d.inSeconds.remainder(60);
+    String two(int v) => v.toString().padLeft(2, '0');
+    return h > 0 ? '$h:${two(m)}:${two(s)}' : '${two(m)}:${two(s)}';
+  }
+}
+
 class AppState extends ChangeNotifier {
   int page = 0; // 0 首页 … 5 设置
   int dtab = 0, gtab = 0, stab = 0; // 设备 / 分组 / 统计 页双子页签
@@ -78,6 +97,8 @@ class AppState extends ChangeNotifier {
   List<UseStatView> statsUse = const [];
   // 批次③：屏幕共享进行中（传输页 monitor 工具按钮状态：on=再点即停止）
   bool castSharing = false;
+  // 批次⑥ TwinDesk 口径：被控会话运行态（常驻条 + 锁定开关；controlledStart/Stop 生命周期）
+  RcControlledView? rcCtl;
   void commit() => notifyListeners();
 
   /// 分组域刷新（批次⑤）：我的分组 + 连接分组清单；演示源跳过（分组页走演示常量）
@@ -585,6 +606,8 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
   /// 远控事件桥（批次③）：被控端接入弹窗提示（可一键断开）+ 结束/注入引导 toast
   /// （对齐 _bridgeCast 形态；树外回调经 _navKey overlay 插入）。观看窗输入
   /// 路径不在此桥（rcSendEvent 无事件回抛，控制端 v1 断开靠发送失败感知）。
+  /// 批次⑥ TwinDesk 口径：接入/结束同步 rcCtl 运行态（常驻条 + 锁定开关）；
+  /// 结束时自动解除输入锁定（防控制方异常断开后本机被锁死）。
   void _bridgeRc(AppRepository repo) {
     if (state.demoMode) return;
     repo.rcEvents().listen((e) {
@@ -592,9 +615,16 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
       if (overlay == null) return;
       switch (e.kind) {
         case 'controlledStart':
+          state.rcCtl = RcControlledView(peer: e.peer, since: DateTime.now());
+          state.commit();
           _showRcControlled(repo, e.peer);
         case 'controlledStop':
           if (_rcDialogOpen) _navKey.currentState?.pop();
+          if (state.rcCtl?.locked == true) {
+            repo.rcBlockLocalInput(false).catchError((Object e) {});
+          }
+          state.rcCtl = null;
+          state.commit();
           showAppToastVia(overlay, '${formatSid(e.peer)} 已停止控制：${e.reason}');
         case 'injectError':
           showAppToastVia(overlay, e.reason);
@@ -605,37 +635,30 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
           Future.delayed(const Duration(seconds: 5), () => _bridgeRc(repo));
         },
         onError: (Object e) => debugPrint('[rc] 流错误：$e'));
+    // 批次⑥：输入锁定错误桥（钩子装配失败如 macOS 权限缺失 → 中文引导 toast）
+    repo.blockInputEvents().listen((msg) {
+      final overlay = _navKey.currentState?.overlay;
+      if (overlay != null) showAppToastVia(overlay, msg);
+    },
+        onDone: () {
+          Future.delayed(const Duration(seconds: 5), () => _bridgeBlockInput(repo));
+        },
+        onError: (Object e) => debugPrint('[lockin] 流错误：$e'));
   }
 
-  /// 被控端接入弹窗（决议：Gate 放行即准入，弹窗提示 + 可一键断开，无请求-同意
-  /// 信令）：重复接入不重复弹（_rcDialogOpen 守卫）；关闭路径含 barrier 点击
+  /// 输入锁定错误流重订阅入口（onDone 重订阅链）
+  void _bridgeBlockInput(AppRepository repo) => _bridgeRc(repo);
+
+  /// 被控端管控弹窗（批次⑥ TwinDesk 口径强化）：控制者设备名 + 连接时长常驻 +
+  /// 本机输入锁定开关 + 最小化（顶栏常驻条形态）+ 一键断开。
+  /// 重复接入不重复弹（_rcDialogOpen 守卫）；关闭路径含 barrier 点击。
   void _showRcControlled(AppRepository repo, String peer) {
     if (_rcDialogOpen) return;
     final nav = _navKey.currentState;
     if (nav == null) return;
     _rcDialogOpen = true;
     showAppDialog(nav.context, builder: (dctx) {
-      return Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            DlgHead('正在被控制',
-                desc: '设备 ${formatSid(peer)} 正在控制这台电脑（鼠标与键盘）。',
-                deny: '该设备已被 Gate 放行；如非预期请立即断开并检查口令。'),
-            const SizedBox(height: 14),
-            Row(mainAxisAlignment: MainAxisAlignment.end, children: [
-              ActButton('知道了', onTap: () => Navigator.pop(dctx)),
-              const SizedBox(width: 10),
-              ActButton('一键断开', onTap: () async {
-                Navigator.pop(dctx);
-                try {
-                  await repo.rcDisconnect();
-                } catch (e) {
-                  debugPrint('[rc] rcDisconnect 失败：$e');
-                }
-              }),
-            ]),
-          ]);
+      return RcControlledPanel(state: state, repo: repo, onMinimize: () => Navigator.pop(dctx));
     }).whenComplete(() => _rcDialogOpen = false);
   }
 
@@ -774,6 +797,8 @@ class _AppShellState extends State<AppShell> {
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     const AppTitleBar(),
+                    // 批次⑥ TwinDesk 口径：被控会话最小化后的顶栏常驻条
+                    if (state.rcCtl?.minimized == true) RcControlledBar(state: state),
                     Expanded(child: page),
                   ],
                 )),
@@ -873,6 +898,210 @@ class _AppShellState extends State<AppShell> {
               Text('${state.liveMsgs.length}', style: mono(10, color: on ? AppColors.accent : AppColors.faint)),
             ],
           ]),
+        ),
+      ),
+    );
+  }
+}
+
+/// 被控会话管控面板（批次⑥ TwinDesk 口径，弹窗展开形态）：
+/// 控制者设备名 + 连接时长常驻显示（1s 刷新）+ 本机输入锁定开关（rcBlockLocalInput，
+/// 失败 toast 引导如 macOS 权限缺失）+ 最小化（顶栏常驻条形态）+ 一键断开。
+class RcControlledPanel extends StatefulWidget {
+  final AppState state;
+  final AppRepository repo;
+  final VoidCallback onMinimize;
+  const RcControlledPanel({super.key, required this.state, required this.repo, required this.onMinimize});
+  @override
+  State<RcControlledPanel> createState() => _RcControlledPanelState();
+}
+
+class _RcControlledPanelState extends State<RcControlledPanel> {
+  late final Timer _t;
+  @override
+  void initState() {
+    super.initState();
+    _t = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _t.cancel();
+    super.dispose();
+  }
+
+  /// 锁定开关切换（失败回滚显示态 + toast 错误文案，如 macOS 辅助功能权限缺失）
+  Future<void> _toggleLock(bool on) async {
+    try {
+      await widget.repo.rcBlockLocalInput(on);
+      if (mounted) setState(() => widget.state.rcCtl?.locked = on);
+    } catch (e) {
+      if (mounted) showAppToast(context, '输入锁定失败：$e');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final rc = widget.state.rcCtl;
+    if (rc == null) return const SizedBox.shrink(); // 会话已结束（弹窗兜底收口）
+    final name = widget.state.devLabelOf(null, rc.peer);
+    return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          DlgHead('正在被控制', desc: '设备 $name 正在控制这台电脑（鼠标与键盘）。'),
+          const SizedBox(height: 10),
+          // 常驻条：设备名 + 已连接时长（TwinDesk 口径）
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: AppColors.panel2,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Row(children: [
+              LineIcon('eye', size: 14, color: AppColors.accent),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(name, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+              ),
+              Text('已连接 ${rc.elapsed()}', style: mono(11, color: AppColors.dim)),
+            ]),
+          ),
+          const SizedBox(height: 6),
+          // 本机输入锁定开关（TwinDesk 口径：锁定期间本机键鼠被吞，仅对端注入生效）
+          Row(children: [
+            LineIcon('key', size: 14, color: AppColors.dim),
+            const SizedBox(width: 8),
+            const Expanded(
+              child: Text('锁定本机键盘鼠标', style: TextStyle(fontSize: 12.5)),
+            ),
+            Switch(
+              value: rc.locked,
+              onChanged: (v) => _toggleLock(v),
+              activeThumbColor: AppColors.accent,
+            ),
+          ]),
+          const SizedBox(height: 14),
+          Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+            ActButton('最小化', onTap: () {
+              if (widget.state.rcCtl != null) widget.state.rcCtl!.minimized = true;
+              widget.onMinimize();
+            }),
+            const SizedBox(width: 10),
+            ActButton('一键断开', onTap: () async {
+              widget.onMinimize();
+              try {
+                await widget.repo.rcDisconnect();
+              } catch (e) {
+                debugPrint('[rc] rcDisconnect 失败：$e');
+              }
+            }),
+          ]),
+        ]);
+  }
+}
+
+/// 被控会话顶栏常驻条（批次⑥ TwinDesk 口径，最小化形态）：设备名 + 时长 +
+/// 锁定开关紧凑态 + 展开弹窗 + 一键断开。会话结束（rcCtl 置 null）随 build 自动消失。
+class RcControlledBar extends StatefulWidget {
+  final AppState state;
+  const RcControlledBar({super.key, required this.state});
+  @override
+  State<RcControlledBar> createState() => _RcControlledBarState();
+}
+
+class _RcControlledBarState extends State<RcControlledBar> {
+  late final Timer _t;
+  @override
+  void initState() {
+    super.initState();
+    _t = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _t.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final rc = widget.state.rcCtl;
+    if (rc == null) return const SizedBox.shrink();
+    final name = widget.state.devLabelOf(null, rc.peer);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+      decoration: BoxDecoration(
+        color: AppColors.accentBg,
+        border: Border(bottom: BorderSide(color: AppColors.line)),
+      ),
+      child: Row(children: [
+        LineIcon('eye', size: 13, color: AppColors.accent),
+        const SizedBox(width: 8),
+        Text('正在被控制：$name',
+            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+        const SizedBox(width: 8),
+        Text('(${rc.elapsed()})', style: mono(11, color: AppColors.dim)),
+        const Spacer(),
+        // 锁定开关紧凑态（图标按钮，开关态 accent 高亮）
+        _barIconBtn(
+          onTap: () async {
+            final on = !rc.locked;
+            try {
+              await widget.state.repo.rcBlockLocalInput(on);
+              setState(() => rc.locked = on);
+            } catch (e) {
+              if (mounted) showAppToast(this.context, '输入锁定失败：$e');
+            }
+          },
+          active: rc.locked,
+          icon: LineIcon('key', size: 14, color: rc.locked ? AppColors.accent : AppColors.dim),
+        ),
+        const SizedBox(width: 6),
+        // 展开管控面板（弹窗形态）
+        _barIconBtn(
+          onTap: () {
+            rc.minimized = false;
+            showAppDialog(context,
+                builder: (dctx) => RcControlledPanel(
+                    state: widget.state, repo: widget.state.repo, onMinimize: () => Navigator.pop(dctx)));
+          },
+          active: false,
+          icon: LineIcon('max', size: 14, color: AppColors.dim),
+        ),
+        const SizedBox(width: 6),
+        // 一键断开
+        _barIconBtn(
+          onTap: () async {
+            try {
+              await widget.state.repo.rcDisconnect();
+            } catch (e) {
+              debugPrint('[rc] rcDisconnect 失败：$e');
+            }
+          },
+          active: false,
+          icon: LineIcon('power', size: 14, color: Colors.red.shade400),
+        ),
+      ]),
+    );
+  }
+
+  Widget _barIconBtn({required VoidCallback onTap, required bool active, required Widget icon}) {
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.all(5),
+          decoration: BoxDecoration(
+            color: active ? Colors.white.withValues(alpha: .6) : Colors.transparent,
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: icon,
         ),
       ),
     );

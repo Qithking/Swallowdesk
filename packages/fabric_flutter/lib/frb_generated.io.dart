@@ -6,6 +6,7 @@
 import 'api.dart';
 import 'cast.dart';
 import 'chat.dart';
+import 'clip.dart';
 
 import 'dart:async';
 import 'dart:convert';
@@ -13,6 +14,7 @@ import 'dart:ffi' as ffi;
 
 import 'files.dart';
 import 'frb_generated.dart';
+import 'lockin.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated_io.dart';
 
@@ -30,6 +32,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AnyhowException dco_decode_AnyhowException(dynamic raw);
 
   @protected
+  RustStreamSink<BlockInputError> dco_decode_StreamSink_block_input_error_Sse(
+    dynamic raw,
+  );
+
+  @protected
   RustStreamSink<CastEventDto> dco_decode_StreamSink_cast_event_dto_Sse(
     dynamic raw,
   );
@@ -41,6 +48,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   RustStreamSink<ChatMsgEvent> dco_decode_StreamSink_chat_msg_event_Sse(
+    dynamic raw,
+  );
+
+  @protected
+  RustStreamSink<ClipMsgEvent> dco_decode_StreamSink_clip_msg_event_Sse(
     dynamic raw,
   );
 
@@ -63,6 +75,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   String dco_decode_String(dynamic raw);
 
   @protected
+  BlockInputError dco_decode_block_input_error(dynamic raw);
+
+  @protected
   bool dco_decode_bool(dynamic raw);
 
   @protected
@@ -82,6 +97,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ChatMsgEvent dco_decode_chat_msg_event(dynamic raw);
+
+  @protected
+  ClipMsgEvent dco_decode_clip_msg_event(dynamic raw);
 
   @protected
   GrantChildDto dco_decode_grant_child_dto(dynamic raw);
@@ -242,6 +260,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   AnyhowException sse_decode_AnyhowException(SseDeserializer deserializer);
 
   @protected
+  RustStreamSink<BlockInputError> sse_decode_StreamSink_block_input_error_Sse(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   RustStreamSink<CastEventDto> sse_decode_StreamSink_cast_event_dto_Sse(
     SseDeserializer deserializer,
   );
@@ -253,6 +276,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   RustStreamSink<ChatMsgEvent> sse_decode_StreamSink_chat_msg_event_Sse(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  RustStreamSink<ClipMsgEvent> sse_decode_StreamSink_clip_msg_event_Sse(
     SseDeserializer deserializer,
   );
 
@@ -273,6 +301,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   String sse_decode_String(SseDeserializer deserializer);
+
+  @protected
+  BlockInputError sse_decode_block_input_error(SseDeserializer deserializer);
 
   @protected
   bool sse_decode_bool(SseDeserializer deserializer);
@@ -296,6 +327,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ChatMsgEvent sse_decode_chat_msg_event(SseDeserializer deserializer);
+
+  @protected
+  ClipMsgEvent sse_decode_clip_msg_event(SseDeserializer deserializer);
 
   @protected
   GrantChildDto sse_decode_grant_child_dto(SseDeserializer deserializer);
@@ -478,6 +512,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_StreamSink_block_input_error_Sse(
+    RustStreamSink<BlockInputError> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_StreamSink_cast_event_dto_Sse(
     RustStreamSink<CastEventDto> self,
     SseSerializer serializer,
@@ -492,6 +532,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_StreamSink_chat_msg_event_Sse(
     RustStreamSink<ChatMsgEvent> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_StreamSink_clip_msg_event_Sse(
+    RustStreamSink<ClipMsgEvent> self,
     SseSerializer serializer,
   );
 
@@ -517,6 +563,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_String(String self, SseSerializer serializer);
 
   @protected
+  void sse_encode_block_input_error(
+    BlockInputError self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_bool(bool self, SseSerializer serializer);
 
   @protected
@@ -539,6 +591,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_chat_msg_event(ChatMsgEvent self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_clip_msg_event(ClipMsgEvent self, SseSerializer serializer);
 
   @protected
   void sse_encode_grant_child_dto(GrantChildDto self, SseSerializer serializer);

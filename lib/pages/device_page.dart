@@ -186,7 +186,7 @@ class DevicePage extends StatelessWidget {
       return;
     }
     if (!context.mounted) return;
-    await showAppDialog<void>(context, builder: (_) => CastWatchWindow(state: state, shortId: g.peer));
+    await openWatchWindow(context, state, g.peer);
   }
 
   // ================= 我的设备（源端树） =================

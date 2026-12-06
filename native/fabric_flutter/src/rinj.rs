@@ -22,6 +22,8 @@ pub enum RcAction {
     KeyDown { ch: Option<char>, hid: Option<u32> },
     /// 按键释放
     KeyUp { ch: Option<char>, hid: Option<u32> },
+    /// 媒体键（code 白名单 1~8 由 rc.rs parse 层校验；enigo Media 映射见 media_key）
+    MediaKey { code: u8 },
 }
 
 /// USB HID 键盘 usage → enigo Key（键盘页 0x07；仅 v1 常用键集，缺失键报 RC-004）
@@ -80,6 +82,26 @@ fn key_of(ch: Option<char>, hid: Option<u32>) -> anyhow::Result<enigo::Key> {
     hid_to_key(hid).ok_or_else(|| anyhow::anyhow!("未支持的按键 hid=0x{hid:04X}"))
 }
 
+/// 媒体键 code 白名单映射（PF v2.0 §8.7.5：1=播放/暂停 2=下一曲 3=上一曲
+/// 4=音量+ 5=音量- 6=静音 7=亮度+ 8=亮度-；亮度键仅 macOS 支持，
+/// 其他平台按注入失败 RC-004 既有链路计）
+fn media_key(code: u8) -> anyhow::Result<enigo::Key> {
+    use enigo::Key as K;
+    Ok(match code {
+        1 => K::MediaPlayPause,
+        2 => K::MediaNextTrack,
+        3 => K::MediaPrevTrack,
+        4 => K::VolumeUp,
+        5 => K::VolumeDown,
+        6 => K::VolumeMute,
+        #[cfg(target_os = "macos")]
+        7 => K::BrightnessUp,
+        #[cfg(target_os = "macos")]
+        8 => K::BrightnessDown,
+        _ => anyhow::bail!("平台不支持媒体键 code={code}"),
+    })
+}
+
 /// 输入注入器抽象（测试 mock 断言动作序列；生产 enigo）
 pub trait InputInjector: Send + Sync {
     /// 注入坐标系全幅（xcap 主显宽高：三平台与 enigo Abs 坐标系同口径，
@@ -135,6 +157,8 @@ impl InputInjector for EnigoInjector {
             RcAction::Scroll { dy } => eg.scroll(*dy, Axis::Vertical),
             RcAction::KeyDown { ch, hid } => eg.key(key_of(*ch, *hid)?, Direction::Press),
             RcAction::KeyUp { ch, hid } => eg.key(key_of(*ch, *hid)?, Direction::Release),
+            // 媒体键瞬时动作（按下即释放）
+            RcAction::MediaKey { code } => eg.key(media_key(*code)?, Direction::Click),
         };
         r.map_err(|e| anyhow::anyhow!("RC-004 注入失败: {e}"))
     }
@@ -171,5 +195,24 @@ mod tests {
         assert_eq!(hid_to_key(0x0052), Some(enigo::Key::UpArrow));
         assert_eq!(hid_to_key(0x00E3), Some(enigo::Key::Meta));
         assert_eq!(hid_to_key(0x9999), None);
+    }
+
+    #[test]
+    fn media_key_whitelist_mapping() {
+        use enigo::Key as K;
+        assert_eq!(media_key(1).unwrap(), K::MediaPlayPause);
+        assert_eq!(media_key(2).unwrap(), K::MediaNextTrack);
+        assert_eq!(media_key(3).unwrap(), K::MediaPrevTrack);
+        assert_eq!(media_key(4).unwrap(), K::VolumeUp);
+        assert_eq!(media_key(5).unwrap(), K::VolumeDown);
+        assert_eq!(media_key(6).unwrap(), K::VolumeMute);
+        // 亮度键仅 macOS 编入（PF v2.0 §8.7.5：平台不支持 → RC-004 注入失败链路）
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(media_key(7).unwrap(), K::BrightnessUp);
+            assert_eq!(media_key(8).unwrap(), K::BrightnessDown);
+        }
+        assert!(media_key(0).is_err());
+        assert!(media_key(9).is_err());
     }
 }

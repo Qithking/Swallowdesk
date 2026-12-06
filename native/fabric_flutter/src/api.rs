@@ -405,9 +405,10 @@ pub async fn init_with_ports(
     crate::files::init_recv_dir(crate::files::default_recv_dir());
 
     // gate=None → 基座缺省 AuthAllowGate（口令 + allow 准入语义）；
-    // 上层应用转换器注册（plan 批次②步骤3）：chat/fs/rc/cast 绑定包装配进应用注册表
+    // 上层应用转换器注册（plan 批次②步骤3 + 批次④ clip）：chat/fs/rc/cast/clip 绑定包装配进应用注册表
     let registry = ffi::handle::RegistryHandle::wrap(new_registry()?);
     crate::chat::init_state(registry.raw())?;
+    crate::clip::init_state(registry.raw())?;
     crate::files::init_state(registry.raw())?;
     crate::cast::init_state(registry.raw())?;
     crate::rc::init_state(registry.raw())?;

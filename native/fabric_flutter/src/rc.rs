@@ -11,10 +11,14 @@
 //! - 一键断开（被控端）：rc_disconnect 遍历全部被控会话先记原因再拆除（对齐 chat
 //!   FR-SESS-08 撤销路径）
 //!
-//! 信封（DATA payload）：`[len u32 LE][UTF-8 JSON]`，事件集 v1 六类：
+//! 信封（DATA payload）：`[len u32 LE][UTF-8 JSON]`，事件集 v2.0 十一类（PF v2.0 §8.7.5）：
 //! `{"t":"mm","x","y"}`（0-1 归一化）/ `{"t":"md"|"mu","x","y","b"}`（0左1右2中）/
 //! `{"t":"mw","dy":i32}` / `{"t":"kd"|"ku","ch","hid"}`（至少其一，无 mods——
-//! 修饰键独立 kd/ku 序列；hid = USB HID 键盘 usage 值）。
+//! 修饰键独立 kd/ku 序列；hid = USB HID 键盘 usage 值）/
+//! `{"t":"td"|"tm"|"tu","x","y"}`（触摸三件套，被控端映射 = 左键三件套，触摸即左键）/
+//! `{"t":"pz","s":<f32>0>}`（捏合缩放：Ctrl 按住+滚轮±1 逐档循环，每 0.5 步进一档）/
+//! `{"t":"mk","code":<u8 1~8>}`（媒体键：1=播放/暂停 2=下一曲 3=上一曲 4=音量+
+//! 5=音量- 6=静音 7=亮度+ 8=亮度-）。
 //!
 //! 错误段位（RC-00x）：001 拨号失败 / 002 无会话 / 003 发送失败 /
 //! 004 注入失败 / 005 信封非法。
@@ -45,6 +49,9 @@ const RATE_WINDOW: Duration = Duration::from_secs(1);
 
 /// 注入连续失败断会话阈值（PF v1.8 §8.7.5 实现时定值）
 const MAX_INJECT_FAILS: u32 = 5;
+
+/// HID 修饰键 Control usage（pz 捏合注入用；rinj hid_to_key 0xE0 → enigo Control）
+const HID_CTRL: u32 = 0xE0;
 
 /// rc 事件（RC_BUS；被控端收会话与注入事件，控制端 v1 无事件——断开靠发送失败感知）
 #[derive(Debug, Clone)]
@@ -107,7 +114,7 @@ pub fn subscribe_rc_events(sink: StreamSink<RcEventDto>) -> anyhow::Result<()> {
 
 // ---------- 线上事件模型 + 信封编解码 ----------
 
-/// 线上事件（信封解析产物，PF v1.8 §8.7.5 六类）
+/// 线上事件（信封解析产物，PF v2.0 §8.7.5 十一类）
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum RcEvent {
     /// 鼠标移动（x/y 0-1 归一化）
@@ -122,6 +129,16 @@ pub(crate) enum RcEvent {
     KeyDown { ch: Option<char>, hid: Option<u32> },
     /// 按键释放
     KeyUp { ch: Option<char>, hid: Option<u32> },
+    /// 触摸按下（触摸即左键，PF v2.0 TwinDesk 口径）
+    TouchDown { x: f64, y: f64 },
+    /// 触摸移动
+    TouchMove { x: f64, y: f64 },
+    /// 触摸抬起
+    TouchUp { x: f64, y: f64 },
+    /// 捏合缩放（s>1 放大 / s<1 缩小，恒 >0）
+    Pinch { s: f32 },
+    /// 媒体键（code 白名单 1~8）
+    MediaKey { code: u8 },
 }
 
 /// 编码 DATA 信封 payload：`[len u32 LE][JSON UTF-8]`
@@ -174,6 +191,39 @@ pub(crate) fn parse_event(payload: &[u8]) -> Result<RcEvent, String> {
             } else {
                 Ok(RcEvent::KeyUp { ch, hid })
             }
+        }
+        // 触摸三件套（x/y 归一化校验与 mm 一致）
+        "td" | "tm" | "tu" => {
+            let (x, y) = (f01(&v, "x")?, f01(&v, "y")?);
+            Ok(match t {
+                "td" => RcEvent::TouchDown { x, y },
+                "tm" => RcEvent::TouchMove { x, y },
+                _ => RcEvent::TouchUp { x, y },
+            })
+        }
+        // 捏合缩放（s>0；f32 有限性校验防 f64→f32 溢出 inf）
+        "pz" => {
+            let s = v.get("s").and_then(|x| x.as_f64()).ok_or("pz 缺 s 或非数字")?;
+            if s <= 0.0 {
+                return Err("pz s 必须大于 0".into());
+            }
+            let s = s as f32;
+            if !s.is_finite() {
+                return Err("pz s 超出 f32 范围".into());
+            }
+            Ok(RcEvent::Pinch { s })
+        }
+        // 媒体键（code 白名单 1~8）
+        "mk" => {
+            let code = v
+                .get("code")
+                .and_then(|c| c.as_u64())
+                .ok_or("mk 缺 code 或非法")?;
+            let code = u8::try_from(code)
+                .ok()
+                .filter(|c| (1..=8).contains(c))
+                .ok_or("mk code 越界（白名单 1-8）")?;
+            Ok(RcEvent::MediaKey { code })
         }
         _ => Err(format!("未知事件类型 {t}")),
     }
@@ -339,6 +389,47 @@ impl RcState {
             RcEvent::KeyUp { ch, hid } => {
                 self.injector.perform(&RcAction::KeyUp { ch: *ch, hid: *hid })
             }
+            // 触摸三件套 = 左键三件套（td 按下 / tm 移动 / tu 释放，ToDesk 口径）
+            RcEvent::TouchDown { x, y } => {
+                let (w, h) = self.injector.display_size()?;
+                self.injector.perform(&RcAction::MouseMoveAbs {
+                    x: to_abs(*x, w),
+                    y: to_abs(*y, h),
+                })?;
+                self.injector.perform(&RcAction::ButtonDown { b: 0 })
+            }
+            RcEvent::TouchMove { x, y } => {
+                let (w, h) = self.injector.display_size()?;
+                self.injector.perform(&RcAction::MouseMoveAbs {
+                    x: to_abs(*x, w),
+                    y: to_abs(*y, h),
+                })
+            }
+            RcEvent::TouchUp { x, y } => {
+                let (w, h) = self.injector.display_size()?;
+                self.injector.perform(&RcAction::MouseMoveAbs {
+                    x: to_abs(*x, w),
+                    y: to_abs(*y, h),
+                })?;
+                self.injector.perform(&RcAction::ButtonUp { b: 0 })
+            }
+            // 捏合缩放：Ctrl 按住 + 滚轮 ±1 + Ctrl 释放，逐档循环；
+            // 步数折算（PF v2.0 实现口径：每 0.5 步进一档，基线 1.0 中性——
+            // s=1.0 无缩放不打档；ceil 保证轻微捏合至少 1 步）
+            RcEvent::Pinch { s } => {
+                let steps = (((*s - 1.0).abs() / 0.5).ceil()) as u32;
+                let dy = if *s > 1.0 { 1 } else { -1 };
+                let ctrl = Some(HID_CTRL);
+                for _ in 0..steps {
+                    self.injector.perform(&RcAction::KeyDown { ch: None, hid: ctrl })?;
+                    self.injector.perform(&RcAction::Scroll { dy })?;
+                    self.injector.perform(&RcAction::KeyUp { ch: None, hid: ctrl })?;
+                }
+                Ok(())
+            }
+            RcEvent::MediaKey { code } => {
+                self.injector.perform(&RcAction::MediaKey { code: *code })
+            }
         }
     }
 
@@ -471,11 +562,10 @@ unsafe extern "C" fn rc_in_open(ud: *mut c_void, session: u64, ctx_json: *const 
     let from = short_id_of(peer_full).unwrap_or_else(|| peer_full.to_string());
     let q = Arc::new(SessionQueue::new());
     q.session.store(session, Ordering::SeqCst);
-    let sid = ctx
-        .get("session_id")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(session)
-        .to_string();
+    let sid = session.to_string();
+    // 登记/data/close 三处统一用基座回调 session 句柄做 key：ctx.session_id 是
+    // 转换器内部序号，与 FFI 回调 session 是不同 ID 空间（曾致入站数据帧查表
+    // 落空被丢，e2e body④ 违规断连用例暴露）
     let cs = Arc::new(ControlledSession {
         peer: from.clone(),
         q: q.clone(),
@@ -642,4 +732,167 @@ pub async fn rc_disconnect() -> anyhow::Result<()> {
         cs.q.shutdown("一键断开").await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rinj::InputInjector;
+
+    /// mock 注入器：记录动作序列（apply 映射断言粒度；1000×500 全幅）
+    struct MockInjector {
+        actions: std::sync::Mutex<Vec<RcAction>>,
+    }
+
+    impl MockInjector {
+        fn new() -> Arc<Self> {
+            Arc::new(Self { actions: std::sync::Mutex::new(Vec::new()) })
+        }
+        fn taken(&self) -> Vec<RcAction> {
+            self.actions.lock().unwrap().clone()
+        }
+    }
+
+    impl InputInjector for MockInjector {
+        fn display_size(&self) -> anyhow::Result<(f64, f64)> {
+            Ok((1000.0, 500.0))
+        }
+        fn perform(&self, action: &RcAction) -> anyhow::Result<()> {
+            self.actions.lock().unwrap().push(action.clone());
+            Ok(())
+        }
+    }
+
+    /// 构造完整信封（[len u32 LE][JSON]，parse_event 输入口径）
+    fn env(json: &str) -> Vec<u8> {
+        let mut p = (json.len() as u32).to_le_bytes().to_vec();
+        p.extend_from_slice(json.as_bytes());
+        p
+    }
+
+    // ---------- parse_event：v2.0 新五类 ----------
+
+    #[test]
+    fn parse_touch_triple_ok() {
+        assert_eq!(
+            parse_event(&env(r#"{"t":"td","x":0.1,"y":0.9}"#)).unwrap(),
+            RcEvent::TouchDown { x: 0.1, y: 0.9 }
+        );
+        assert_eq!(
+            parse_event(&env(r#"{"t":"tm","x":0.5,"y":0.5}"#)).unwrap(),
+            RcEvent::TouchMove { x: 0.5, y: 0.5 }
+        );
+        assert_eq!(
+            parse_event(&env(r#"{"t":"tu","x":0.3,"y":0.7}"#)).unwrap(),
+            RcEvent::TouchUp { x: 0.3, y: 0.7 }
+        );
+    }
+
+    #[test]
+    fn parse_touch_coord_invalid() {
+        // 越界 / 缺字段（x/y 校验与 mm 一致，非法走 RC-005）
+        assert!(parse_event(&env(r#"{"t":"tm","x":1.5,"y":0.5}"#)).is_err());
+        assert!(parse_event(&env(r#"{"t":"td","x":-0.1,"y":0.5}"#)).is_err());
+        assert!(parse_event(&env(r#"{"t":"tu","x":0.5}"#)).is_err());
+    }
+
+    #[test]
+    fn parse_pinch_ok_and_invalid() {
+        assert_eq!(
+            parse_event(&env(r#"{"t":"pz","s":2.5}"#)).unwrap(),
+            RcEvent::Pinch { s: 2.5 }
+        );
+        assert_eq!(
+            parse_event(&env(r#"{"t":"pz","s":0.5}"#)).unwrap(),
+            RcEvent::Pinch { s: 0.5 }
+        );
+        // s ≤ 0 / 非数字 / 缺字段 = RC-005（PF v2.0 §8.7.5）
+        for bad in [
+            r#"{"t":"pz","s":0}"#,
+            r#"{"t":"pz","s":-1}"#,
+            r#"{"t":"pz","s":"x"}"#,
+            r#"{"t":"pz"}"#,
+        ] {
+            assert!(parse_event(&env(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn parse_media_key_whitelist() {
+        for code in 1..=8u8 {
+            let payload = env(&format!(r#"{{"t":"mk","code":{code}}}"#));
+            assert_eq!(parse_event(&payload).unwrap(), RcEvent::MediaKey { code });
+        }
+        // 出白名单 / 非数字 / 缺字段 = RC-005
+        for bad in [0u64, 9, 255, 1 << 20] {
+            let payload = env(&format!(r#"{{"t":"mk","code":{bad}}}"#));
+            assert!(parse_event(&payload).is_err(), "code={bad}");
+        }
+        assert!(parse_event(&env(r#"{"t":"mk"}"#)).is_err());
+        assert!(parse_event(&env(r#"{"t":"mk","code":-1}"#)).is_err());
+    }
+
+    // ---------- apply：新五类注入映射 ----------
+
+    #[tokio::test]
+    async fn apply_touch_maps_to_left_button_triple() {
+        let mock = MockInjector::new();
+        let st = RcState::new(mock.clone());
+        st.apply(&RcEvent::TouchDown { x: 0.25, y: 0.5 }).await.unwrap();
+        st.apply(&RcEvent::TouchMove { x: 0.5, y: 0.5 }).await.unwrap();
+        st.apply(&RcEvent::TouchUp { x: 0.75, y: 0.5 }).await.unwrap();
+        // 触摸即左键：td = 移动+按下、tm = 移动、tu = 移动+释放
+        assert_eq!(
+            mock.taken(),
+            vec![
+                RcAction::MouseMoveAbs { x: 250, y: 250 },
+                RcAction::ButtonDown { b: 0 },
+                RcAction::MouseMoveAbs { x: 500, y: 250 },
+                RcAction::MouseMoveAbs { x: 750, y: 250 },
+                RcAction::ButtonUp { b: 0 },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_pinch_steps_by_half_tier() {
+        let mock = MockInjector::new();
+        let st = RcState::new(mock.clone());
+        st.apply(&RcEvent::Pinch { s: 1.0 }).await.unwrap();
+        assert!(mock.taken().is_empty(), "s=1.0 中性不打档");
+
+        st.apply(&RcEvent::Pinch { s: 0.5 }).await.unwrap(); // 缩小 1 档
+        st.apply(&RcEvent::Pinch { s: 2.0 }).await.unwrap(); // 放大 2 档
+        let acts = mock.taken();
+        // s=0.5：Ctrl down + 滚轮下 + Ctrl up
+        assert_eq!(
+            acts[0..3],
+            [
+                RcAction::KeyDown { ch: None, hid: Some(HID_CTRL) },
+                RcAction::Scroll { dy: -1 },
+                RcAction::KeyUp { ch: None, hid: Some(HID_CTRL) },
+            ]
+        );
+        // s=2.0：两组 Ctrl+滚轮上循环
+        assert_eq!(acts.len(), 9, "1 档缩小(3) + 2 档放大(6) = 9 动作");
+        for i in 0..2 {
+            let g = |k: usize| acts[3 + i * 3 + k].clone();
+            assert_eq!(g(0), RcAction::KeyDown { ch: None, hid: Some(HID_CTRL) });
+            assert_eq!(g(1), RcAction::Scroll { dy: 1 });
+            assert_eq!(g(2), RcAction::KeyUp { ch: None, hid: Some(HID_CTRL) });
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_media_key_passes_through() {
+        let mock = MockInjector::new();
+        let st = RcState::new(mock.clone());
+        for code in 1..=8u8 {
+            st.apply(&RcEvent::MediaKey { code }).await.unwrap();
+        }
+        assert_eq!(
+            mock.taken(),
+            (1..=8).map(|code| RcAction::MediaKey { code }).collect::<Vec<_>>()
+        );
+    }
 }

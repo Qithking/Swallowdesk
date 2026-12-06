@@ -184,6 +184,21 @@ unsafe extern "C" fn watch_close(ud: *mut c_void, _session: u64, err: *const c_c
     obs.closes.lock().unwrap().push(msg);
 }
 
+/// body④ 专属蹦床：出站会话帧全量记录（kind + payload，CLOSE 帧文案断言用）
+struct B4Obs {
+    frames: Mutex<Vec<(u8, Vec<u8>)>>,
+}
+
+unsafe extern "C" fn b4_data(ud: *mut c_void, _session: u64, kind: u8, _flags: u8, data: *const u8, len: u32) {
+    let obs = unsafe { &*(ud as *const B4Obs) };
+    let payload = if data.is_null() {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(data, len as usize) }.to_vec()
+    };
+    obs.frames.lock().unwrap().push((kind, payload));
+}
+
 // ---------- B 实例装配与链路打通 ----------
 
 struct PeerB {
@@ -438,9 +453,10 @@ async fn rc_e2e_suite() {
     body_full_control_round().await;
     body_reverse_disconnect().await;
     body_gate_deny().await;
+    body_v2_invalid_envelopes().await;
 }
 
-/// ① 全链路：A rc_control(B)（×2 幂等）→ 8 类事件发送 → B 收 8 帧 JSON 逐条
+/// ① 全链路：A rc_control(B)（×2 幂等）→ 14 类事件发送 → B 收 14 帧 JSON 逐条
 /// 比对 → B opens 含 A 短码（ControlledStart 迁移观测态）→ rc_stop_control →
 /// B 收 CLOSE 帧 + controlled_count 归零
 async fn body_full_control_round() {
@@ -452,7 +468,8 @@ async fn body_full_control_round() {
     // 幂等复用：已有会话时二次拨号直通
     rc::rc_control(b.short.clone()).await.unwrap();
 
-    // 8 类事件（与 duplex 单测同序列）
+    // 14 类事件（既有 8 类 + PF v2.0 §8.7.5 新五类：触摸三件套/捏合/媒体键；
+    // A 为控制端仅打包信封发送，注入映射在绑定包 rc 单测覆盖）
     let seq = [
         r#"{"t":"mm","x":0.5,"y":0.25}"#,
         r#"{"t":"md","x":0.5,"y":0.25,"b":0}"#,
@@ -462,6 +479,12 @@ async fn body_full_control_round() {
         r#"{"t":"mw","dy":3}"#,
         r#"{"t":"ku","ch":"x"}"#,
         r#"{"t":"mu","x":0.5,"y":0.25,"b":0}"#,
+        r#"{"t":"td","x":0.2,"y":0.3}"#,
+        r#"{"t":"tm","x":0.4,"y":0.6}"#,
+        r#"{"t":"tu","x":0.4,"y":0.6}"#,
+        r#"{"t":"pz","s":2.0}"#,
+        r#"{"t":"pz","s":0.5}"#,
+        r#"{"t":"mk","code":4}"#,
     ];
     for json in seq {
         rc::rc_send_event(b.short.clone(), json.to_string()).await.unwrap();
@@ -575,4 +598,99 @@ async fn body_gate_deny() {
     assert!(err.to_string().contains("RC-002"), "无会话应报 RC-002: {err}");
     let got = recv_some(&mut rx, 1, Duration::from_secs(2)).await;
     assert!(got.is_empty(), "deny 不应产生事件: {got:?}");
+}
+
+/// 出站会话写一帧（FFI 同步调用独立线程，chat_fs 同款口径）
+async fn session_write(sess: u64, kind: u8, flags: u8, payload: Vec<u8>) {
+    tokio::task::spawn_blocking(move || {
+        ffi::check(
+            unsafe { ffi::ffi_session_write(sess, kind, flags, payload.as_ptr(), payload.len() as u32) },
+            "ffi_session_write",
+        )
+        .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// ④ v2.0 非法信封（PF v2.0 §8.7.5 新类型校验口径）：B 控 A 后连发 3 条非法事件
+/// （pz s≤0 / mk code 越界 / 坐标越界）→ A parse 失败违规计数（FFI 治理面）累计
+/// 3 次主动拆除 → B 收 CLOSE 帧（err 含 RC-005）+ A ControlledStop{reason 含 RC-005}。
+/// 非法信封在 parse 阶段即拒，不触碰注入层（无 TCC 依赖）。
+async fn body_v2_invalid_envelopes() {
+    let rc_obs: &'static RcObs = Box::leak(Box::new(RcObs::new()));
+    let b = link_ab("rc-bad", None, rc_obs).await;
+    let mut rx = rc::subscribe_rc_bus().unwrap();
+    // 专属蹦床：对端 CLOSE 帧走 data 回调（kind=CLOSE，payload=reason 文案），
+    // 会话级 close_fn 只在本地拆除/EOF 触发——B 侧文案断言须读帧 payload（body② 同口径）
+    let b4: &'static B4Obs = Box::leak(Box::new(B4Obs { frames: Mutex::new(Vec::new()) }));
+
+    // B 出站拨 A 的 rc 子流（B4Obs 蹦床直拨）
+    let sess = {
+        let node = b.node;
+        let addr = cstr(&a_addr());
+        let proto = cstr(rc::RC_PROTO);
+        let target = cstr("*");
+        let cbs = ffi::SessionDataCbs { data_fn: Some(b4_data), close_fn: None };
+        let ud_addr = b4 as *const B4Obs as usize;
+        tokio::task::spawn_blocking(move || {
+            let mut s = 0u64;
+            ffi::check(
+                unsafe {
+                    ffi::ffi_open_tunnel(node, addr.as_ptr(), proto.as_ptr(), target.as_ptr(), DIAL_MS, cbs, ud_addr as *mut c_void, &mut s)
+                },
+                "ffi_open_tunnel",
+            )
+            .unwrap();
+            s
+        })
+        .await
+        .unwrap()
+    };
+
+    // A 侧被控登记就绪
+    let evs = recv_peer(&mut rx, &b.short, 1, Duration::from_secs(5)).await;
+    assert!(matches!(&evs[0], rc::RcEventDto::ControlledStart { peer } if peer == &b.short));
+
+    // B 连发 3 条非法信封（[len u32 LE][json]；三类新事件校验各一条）
+    let bad = [
+        r#"{"t":"pz","s":0}"#,           // 捏合系数 s ≤ 0
+        r#"{"t":"mk","code":9}"#,        // 媒体键 code 出白名单 1-8
+        r#"{"t":"tm","x":1.5,"y":0.5}"#, // 触摸坐标越界
+    ];
+    for json in bad {
+        let mut p = (json.len() as u32).to_le_bytes().to_vec();
+        p.extend_from_slice(json.as_bytes());
+        session_write(sess, KIND_DATA, 0, p).await;
+    }
+
+    // B 收 CLOSE 帧（kind=CLOSE，payload = 拆除文案）含 RC-005
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let close_payload = loop {
+        let hit = b4
+            .frames
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(k, _)| *k == KIND_CLOSE)
+            .map(|(_, p)| p.clone());
+        if let Some(p) = hit {
+            break p;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "B 应收 CLOSE 帧");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let close_reason = String::from_utf8_lossy(&close_payload).into_owned();
+    assert!(
+        close_reason.contains("RC-005"),
+        "CLOSE 文案应含 RC-005，实际 {close_reason}"
+    );
+
+    // A 侧 ControlledStop{reason 含 RC-005}
+    let evs = recv_peer(&mut rx, &b.short, 1, Duration::from_secs(5)).await;
+    let rc::RcEventDto::ControlledStop { peer, reason } = &evs[0] else {
+        panic!("应收到 ControlledStop: {evs:?}");
+    };
+    assert_eq!(peer, &b.short);
+    assert!(reason.contains("RC-005"), "实际 {reason}");
 }

@@ -56,13 +56,86 @@ void main() {
   });
 
   group('protoOptions 契约（Gate 授权清单与基座协议对齐）', () {
-    test('cast/rc/chat/fs 四协议在列且协议号文本精确（防 demo/授权清单回归）', () {
+    test('cast/rc/chat/fs/clip 协议在列且协议号文本精确（防 demo/授权清单回归）', () {
       final byName = {for (final (n, p) in protoOptions) n: p};
       // 包含性断言：protoOptions 还承载其余协议（打印/代理/httpapi 等），不锁全量
       expect(byName['聊天'], '/peercap/chat/1.0.0');
       expect(byName['屏幕共享'], '/peercap/cast/1.0.0');
       expect(byName['远程控制'], '/peercap/rc/1.0.0');
       expect(byName['文件分享'], '/peercap/fs/1.0.0');
+      // 批次④ clip 协议入列（剪贴板同步授权口径）
+      expect(byName['剪贴板同步'], '/peercap/clip/1.0.0');
+    });
+  });
+
+  group('normPoint（触摸/鼠标坐标归一化，批次⑥ TwinDesk 口径）', () {
+    // 容器 500×324，图像 1280×720：contain 后实际显示 500×281.25，上下黑边各 21.375
+    const img = Size(1280, 720);
+    const box = Size(500, 324);
+
+    test('显示区中心 → (0.5, 0.5)', () {
+      final p = normPoint(img, box, const Offset(250, 162))!;
+      expect(p.dx, closeTo(0.5, 1e-9));
+      expect(p.dy, closeTo(0.5, 1e-9));
+    });
+
+    test('显示区左上角 → (0, 0)（黑边内点击已被 contain 偏移修正）', () {
+      final p = normPoint(img, box, const Offset(0, 21.375))!;
+      expect(p.dx, closeTo(0, 1e-6));
+      expect(p.dy, closeTo(0, 1e-6));
+    });
+
+    test('黑边区域（contain 上下留白）→ null（黑边点击不发事件）', () {
+      // y=0 在上黑边内（< 21.375）→ 越界
+      expect(normPoint(img, box, const Offset(250, 0)), isNull);
+      // y=323 在下黑边内（> 21.375 + 281.25）→ 越界
+      expect(normPoint(img, box, const Offset(250, 323)), isNull);
+    });
+
+    test('右下角边界值 → (1, 1)', () {
+      final p = normPoint(img, box, const Offset(500, 21.375 + 281.25))!;
+      expect(p.dx, closeTo(1, 1e-6));
+      expect(p.dy, closeTo(1, 1e-6));
+    });
+
+    test('未就绪（零尺寸帧/零容器）→ null', () {
+      expect(normPoint(Size.zero, box, const Offset(10, 10)), isNull);
+      expect(normPoint(img, Size.zero, const Offset(10, 10)), isNull);
+    });
+  });
+
+  group('QualityMeter（fps/码率/延迟统计，批次⑥ TwinDesk 口径）', () {
+    test('等间隔 100ms 帧 → fps = 10（滑动平均；假时钟驱动）', () {
+      var t = 0.0;
+      final m = QualityMeter(clock: () => t);
+      for (var i = 1; i <= 10; i++) {
+        t += 100; // 每帧间隔 100ms
+        m.onFrame(1000);
+      }
+      expect(m.fps, closeTo(10, 0.01));
+    });
+
+    test('码率 = 1s 窗口字节累计 × 8 / 1000', () {
+      var t = 0.0;
+      final m = QualityMeter(clock: () => t);
+      m.onFrame(100000); // 100KB 单帧
+      expect(m.kbps, (100000 * 8 / 1000).round()); // 800 Kbps
+    });
+
+    test('StatsRtt 延迟透传 + 文案组装', () {
+      final m = QualityMeter();
+      expect(m.label.contains('—'), isTrue); // 无 rtt → 占位
+      m.onRtt(42);
+      expect(m.label.contains('42ms'), isTrue);
+    });
+
+    test('1s 窗口外旧帧剔除后码率归零（滚动回收，假时钟驱动）', () {
+      var t = 0.0;
+      final m = QualityMeter(clock: () => t);
+      m.onFrame(100000); // t=0 → 800 Kbps
+      expect(m.kbps, 800);
+      t += 1001; // 窗口过期（now - t > 1000）
+      expect(m.kbps, 0);
     });
   });
 }

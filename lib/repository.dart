@@ -314,18 +314,32 @@ class TransferEvView {
   });
 }
 
-/// 屏幕共享事件视图（批次③ AC-4：kind = viewerJoined/viewerLeft/watchEnded/providerError）
+/// 屏幕共享事件视图（批次③ AC-4 / 批次⑥ TwinDesk 口径扩展）：
+/// kind = viewerJoined/viewerLeft/watchEnded/providerError/statsRtt
 class CastEventView {
   /// 事件种类（扁平化，UI switch 分派）
   final String kind;
 
-  /// 对端设备代码（providerError 无对端 → ''）
+  /// 对端设备代码（providerError/statsRtt 无对端 → ''）
   final String peer;
 
   /// 中文短语（watchEnded 结束原因 / providerError 引导文案）
   final String reason;
 
-  const CastEventView({required this.kind, this.peer = '', this.reason = ''});
+  /// statsRtt：往返时延毫秒（延迟显示数据源；其余 kind 恒 0）
+  final int ms;
+
+  const CastEventView({required this.kind, this.peer = '', this.reason = '', this.ms = 0});
+}
+
+/// 一条剪贴板同步事件视图（批次④ clip 协议：from = 发送方设备代码）
+class ClipEvView {
+  final String from;
+  final String text;
+
+  /// 发送方时间戳（Unix 毫秒）
+  final int ts;
+  const ClipEvView({required this.from, required this.text, required this.ts});
 }
 
 /// 观看帧视图（JPEG 单帧，渲染窗 Image.memory 消化）
@@ -484,6 +498,28 @@ abstract class AppRepository {
 
   /// 观看帧流（JPEG 帧序列，渲染窗消化；高层以"最新帧优先"节流渲染）
   Stream<CastFrameView> castFrames();
+
+  /// 运行时调节观看参数（批次② op=update：tier=null 不改画质，screenId=null 不改显示器）
+  Future<void> castUpdate(int? tier, {int? screenId});
+
+  // ---- 剪贴板域（批次④ clip 协议 /peercap/clip/1.0.0，文本先行）----
+
+  /// 发送本机剪贴板文本到对端（对端剪贴板开关开启时写入其系统剪贴板）
+  Future<void> clipSend(String shortId, String text);
+
+  /// 接收对端剪贴板文本事件流（对端开启同步后推送）
+  Stream<ClipEvView> clipEvents();
+
+  // ---- 被控端输入锁定域（批次⑤ lockin，rdev grab 全局钩子）----
+
+  /// 开启/解除本机输入锁定（锁定期间本机键鼠事件被吞，仅对端远控注入生效）
+  Future<void> rcBlockLocalInput(bool enable);
+
+  /// 当前锁定状态（设置页回显）
+  Future<bool> rcBlockLocalInputState();
+
+  /// 输入锁定错误事件流（钩子装配失败如 macOS 权限缺失 → 中文引导文案）
+  Stream<String> blockInputEvents();
 
   // ---- 远控域（批次③：远程控制输入，PF v1.8 §8.7.5）----
 
@@ -661,6 +697,28 @@ class DemoRepository implements AppRepository {
 
   @override
   Stream<CastFrameView> castFrames() => const Stream.empty();
+
+  // 演示源无剪贴板/锁定/运行时调节能力（demoMode 不触达，触达即编码错误）
+  @override
+  Future<void> castUpdate(int? tier, {int? screenId}) async =>
+      throw UnsupportedError('演示数据源无运行时调节能力');
+
+  @override
+  Future<void> clipSend(String shortId, String text) async =>
+      throw UnsupportedError('演示数据源无剪贴板同步能力');
+
+  @override
+  Stream<ClipEvView> clipEvents() => const Stream.empty();
+
+  @override
+  Future<void> rcBlockLocalInput(bool enable) async =>
+      throw UnsupportedError('演示数据源无输入锁定能力');
+
+  @override
+  Future<bool> rcBlockLocalInputState() async => false;
+
+  @override
+  Stream<String> blockInputEvents() => const Stream.empty();
 
   // 演示源无远控能力（观看窗 demoMode 不触达，触达即编码错误）
   @override
@@ -1040,11 +1098,16 @@ class FabricRepository implements AppRepository {
   Stream<CastEventView> castEvents() => fab.subscribeCastEvents().map(_castEventView);
 
   @override
+  Future<void> castUpdate(int? tier, {int? screenId}) =>
+      fab.castUpdate(tier: tier, screenId: screenId);
+
+  @override
   Stream<CastFrameView> castFrames() => fab
       .subscribeCastFrames()
       .map((f) => CastFrameView(from: f.from, seq: f.seq, data: f.data));
 
-  /// 绑定层 sealed 事件 → 扁平视图（providerError.message 归入 reason，UI 单文案位）
+  /// 绑定层 sealed 事件 → 扁平视图（providerError.message 归入 reason，UI 单文案位；
+  /// statsRtt 携带 ms 供观看窗延迟显示）
   CastEventView _castEventView(fab.CastEventDto e) => switch (e) {
         fab.CastEventDto_ViewerJoined() => CastEventView(kind: 'viewerJoined', peer: e.peer),
         fab.CastEventDto_ViewerLeft() => CastEventView(kind: 'viewerLeft', peer: e.peer),
@@ -1052,7 +1115,29 @@ class FabricRepository implements AppRepository {
           CastEventView(kind: 'watchEnded', peer: e.peer, reason: e.reason),
         fab.CastEventDto_ProviderError() =>
           CastEventView(kind: 'providerError', reason: e.message),
+        fab.CastEventDto_StatsRtt() => CastEventView(kind: 'statsRtt', ms: e.ms),
       };
+
+  // ---- 剪贴板域（批次④）----
+
+  @override
+  Future<void> clipSend(String shortId, String text) => fab.clipSend(shortId: shortId, text: text);
+
+  @override
+  Stream<ClipEvView> clipEvents() => fab.subscribeClipEvents().map(
+      (e) => ClipEvView(from: e.from, text: e.text, ts: e.ts));
+
+  // ---- 被控端输入锁定域（批次⑤）----
+
+  @override
+  Future<void> rcBlockLocalInput(bool enable) => fab.rcBlockLocalInput(enable: enable);
+
+  @override
+  Future<bool> rcBlockLocalInputState() => fab.rcBlockLocalInputState();
+
+  @override
+  Stream<String> blockInputEvents() =>
+      fab.subscribeBlockInputEvents().map((e) => e.message);
 
   // ---- 远控域（批次③）----
 

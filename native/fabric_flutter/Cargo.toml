@@ -36,6 +36,9 @@ xcap = "0.9"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 # 批次② rc 远控注入（PF v1.8 §8.7.5 定稿，spike 已核实 0.6.1 API）
 enigo = "0.6.1"
+# 批次⑤ 被控端输入锁定（rdev::grab 全局钩子 consume；0.5.3 grab 在 unstable_grab
+# feature 门控下，单参数签名 Err 即权限缺失等装配失败，成功则阻塞常驻）
+rdev = { version = "0.5", features = ["unstable_grab"] }
 
 # FRB 宏展开内部使用 cfg(frb_expand)，消除宏自身的 unexpected_cfgs 警告
 [lints.rust]

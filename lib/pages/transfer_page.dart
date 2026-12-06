@@ -626,7 +626,7 @@ class _TransferPageState extends State<TransferPage> {
       return;
     }
     if (!mounted) return;
-    await showAppDialog<void>(context, builder: (_) => CastWatchWindow(state: st, shortId: target));
+    await openWatchWindow(context, st, target);
   }
 
   Future<void> _send(BuildContext context) async {

@@ -128,8 +128,9 @@ struct CastState {
     params: Arc<CastParams>,
 }
 
-/// 运行时可调参数（画质档位/显示器中途调节，TwinDesk 口径）
+/// 运行时可调参数（画质档位/显示器中途调节，TwinDesk 口径；内部共享态不走 FRB 桥接）
 #[derive(Default)]
+#[flutter_rust_bridge::frb(ignore)]
 struct CastParams {
     /// 档位：0=480p@10 / 1=720p@15 / 2=1080p@15
     tier: AtomicU32,
