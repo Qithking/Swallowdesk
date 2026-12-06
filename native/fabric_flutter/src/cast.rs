@@ -16,9 +16,9 @@
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::api::{cstr, node, peer_addr_of, short_id_of};
 use crate::bus::Bus;
@@ -64,6 +64,11 @@ pub enum CastEventDto {
     ProviderError {
         /// 错误描述（TCC 授权引导等）
         message: String,
+    },
+    /// 观看端 RTT 探测结果（PF v2.0 8.7.3：观看窗质量显示数据源）
+    StatsRtt {
+        /// 往返时延毫秒（本地 now - 发起 ts，时钟同源；负值钳 0）
+        ms: i64,
     },
 }
 
@@ -119,6 +124,17 @@ struct CastState {
     provide: Mutex<Option<ProvideHandle>>,
     /// 本端观看表（peer → 会话态）
     watches: Mutex<HashMap<String, WatchHandle>>,
+    /// 运行时可调参数共享态（cast_update 写、capture_loop 循环头读；PF v2.0 8.7.3）
+    params: Arc<CastParams>,
+}
+
+/// 运行时可调参数（画质档位/显示器中途调节，TwinDesk 口径）
+#[derive(Default)]
+struct CastParams {
+    /// 档位：0=480p@10 / 1=720p@15 / 2=1080p@15
+    tier: AtomicU32,
+    /// 目标显示器 id（None=第一台；变化时 capture_loop 重枚举）
+    screen_id: Mutex<Option<u32>>,
 }
 
 static CAST_STATE: OnceLock<Arc<CastState>> = OnceLock::new();
@@ -178,6 +194,7 @@ pub(crate) fn init_state(registry: u64) -> anyhow::Result<()> {
             hub,
             provide: Mutex::new(None),
             watches: Mutex::new(HashMap::new()),
+            params: Arc::new(CastParams::default()),
         }))
         .map_err(|_| anyhow::anyhow!("cast 状态重复初始化"))?;
     Ok(())
@@ -235,7 +252,10 @@ pub async fn cast_provide_inner(tier: Option<u32>, screen_id: Option<u32>) -> an
     };
     match tier {
         Some(t) => {
-            spawn_capture(sink, t, screen_id, stop.clone());
+            // 写运行时参数初值（capture_loop 循环头读态基线）
+            *st.params.screen_id.lock().unwrap() = screen_id;
+            st.params.tier.store(t, Ordering::Release);
+            spawn_capture(sink, st.params.clone(), stop.clone());
             *st.provide.lock().unwrap() =
                 Some(ProvideHandle { channel, stop, sink: Some(LightHandle::wrap(sink)) });
             Ok(None)
@@ -245,6 +265,23 @@ pub async fn cast_provide_inner(tier: Option<u32>, screen_id: Option<u32>) -> an
             Ok(Some(sink)) // 所有权移交调用方（测试注入路径）
         }
     }
+}
+
+/// 运行时调节（PF v2.0 8.7.3 v2.0 修订）：画质档位 / 显示器中途可调（TwinDesk 口径）。
+/// 参数写入共享态，capture_loop 循环头逐帧读态生效；无活动 provide 时报错。
+/// tier=None 且 screen_id=None 的调用为无操作（返回 Ok）。
+pub fn cast_update(tier: Option<u32>, screen_id: Option<u32>) -> anyhow::Result<()> {
+    let st = cast_state()?;
+    st.provide.lock().unwrap().as_ref().ok_or_else(|| {
+        anyhow::anyhow!("本端未在屏幕共享中（cast_provide 后方可调节画质/显示器）")
+    })?;
+    if let Some(t) = tier {
+        st.params.tier.store(t, Ordering::Release);
+    }
+    if let Some(s) = screen_id {
+        *st.params.screen_id.lock().unwrap() = Some(s);
+    }
+    Ok(())
 }
 
 /// 停止屏幕共享（stop 双端停止：注销 channel → 既有观众会话广播 Closed 退出；
@@ -303,20 +340,42 @@ pub async fn cast_watch(short_id: String) -> anyhow::Result<()> {
     st.watches.lock().unwrap().insert(short_id.clone(), WatchHandle { ctx: ctx.clone() });
     // 角色信封（META 帧）：op=provide（本机 viewer 消费对端 provide；基座口径核实）。
     // 失败收尾：主动关会话（未登记表条目，close_fn 查表无条目 → 无事件，等价旧路径）
-    if let Err(e) = write_meta(sess).await {
+    if let Err(e) = write_meta(sess, br#"{"op":"provide"}"#.to_vec()).await {
         let _ = tokio::task::spawn_blocking(move || unsafe {
             ffi::ffi_session_close(sess, b"cast watch setup\0".as_ptr().cast())
         })
         .await;
         return Err(e);
     }
+    // stats RTT 探测（PF v2.0 8.7.3 观看端）：周期发 stats 信封（ts=本地毫秒），
+    // provider 原样回显 ack → watch_in_data 换算 RTT → StatsRtt 事件（质量显示）。
+    // 会话关闭（closed 置位/句柄清零）即退出；probe 与 ud 托管引用同源 Arc，不悬垂
+    let probe = ctx.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(2));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await; // 首个 tick 立即返回，跳过
+        loop {
+            ticker.tick().await;
+            if probe.closed.load(Ordering::SeqCst) {
+                break;
+            }
+            let s = probe.session.load(Ordering::SeqCst);
+            if s == 0 {
+                break;
+            }
+            let ts = now_ms();
+            let body = format!(r#"{{"op":"stats","ts":{ts}}}"#).into_bytes();
+            if write_meta(s, body).await.is_err() {
+                break;
+            }
+        }
+    });
     Ok(())
 }
 
-/// 会话写一帧（ffi_session_write 内部 block_on → spawn_blocking）
-async fn write_meta(sess: u64) -> anyhow::Result<()> {
-    let envelope: &[u8] = br#"{"op":"provide"}"#;
-    let payload = envelope.to_vec();
+/// 会话写一帧 META 信封（ffi_session_write 内部 block_on → spawn_blocking）
+async fn write_meta(sess: u64, payload: Vec<u8>) -> anyhow::Result<()> {
     let rc = tokio::task::spawn_blocking(move || unsafe {
         ffi::ffi_session_write(sess, KIND_META, 0, payload.as_ptr(), payload.len() as u32)
     })
@@ -338,6 +397,20 @@ unsafe extern "C" fn watch_in_data(
                 peer: ctx.peer.clone(),
                 reason: "对端停止共享".to_string(),
             });
+        }
+        return;
+    }
+    // stats_ack 回显（PF v2.0 8.7.3）：provider 原样回显发起 ts → RTT = 本地 now - ts
+    // （发起与应答同端时钟，同源无偏移）；负值钳 0。META 帧不进帧流
+    if kind == KIND_META {
+        if !data.is_null() {
+            let buf = unsafe { std::slice::from_raw_parts(data, len as usize) };
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(buf) {
+                if v["op"] == "stats_ack" {
+                    let rtt = (now_ms() - v["ts"].as_i64().unwrap_or(0)).max(0);
+                    cast_bus().publish(CastEventDto::StatsRtt { ms: rtt });
+                }
+            }
         }
         return;
     }
@@ -491,12 +564,11 @@ fn tier_params(tier: u32) -> (u32, u32) {
 }
 
 /// 启动采集线程（同步循环：Capturer 阻塞取帧 + 编码，不经 async runtime）
-fn spawn_capture(sink: u64, tier: u32, screen_id: Option<u32>, stop: Arc<AtomicBool>) {
+fn spawn_capture(sink: u64, params: Arc<CastParams>, stop: Arc<AtomicBool>) {
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     {
-        let (target_h, fps) = tier_params(tier);
         std::thread::spawn(move || {
-            if let Err(e) = capture_loop(sink, target_h, fps, screen_id, stop) {
+            if let Err(e) = capture_loop(sink, params, stop) {
                 // 采集异常（TCC 授权缺失等）上抛引导事件后结束
                 cast_bus().publish(CastEventDto::ProviderError {
                     message: format!("屏幕采集异常: {e}"),
@@ -507,34 +579,62 @@ fn spawn_capture(sink: u64, tier: u32, screen_id: Option<u32>, stop: Arc<AtomicB
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         // 移动端采集随移动端 FFI 绑定排期（requirement L22 分批口径，follow-up）
-        let _ = (sink, tier, screen_id, stop);
+        let _ = (sink, params, stop);
+    }
+}
+
+/// 按 id 选取显示器（None=第一台，单屏兼容口径）
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn pick_monitor(monitors: Vec<xcap::Monitor>, screen_id: Option<u32>) -> anyhow::Result<xcap::Monitor> {
+    match screen_id {
+        None => monitors.into_iter().next().ok_or_else(|| anyhow::anyhow!("无可用显示器")),
+        Some(id) => monitors
+            .into_iter()
+            .find(|m| m.id().map(|v| v == id).unwrap_or(false))
+            .ok_or_else(|| anyhow::anyhow!("显示器 {id} 不存在（可能已断开）")),
     }
 }
 
 /// 采集循环（桌面三平台）：xcap 截屏（RGBA 直出）+ 等比缩放 → JPEG q70 →
 /// ffi_cast_sink_push 推裸帧（12B 头由基座 FrameSink 填）。
-/// screen_id：None=第一台显示器（单屏兼容）；Some(id)=按 id 匹配（多屏选屏）。
+/// 运行时参数（tier/screen_id）经 params 共享态中途可调（PF v2.0 8.7.3）：
+/// 循环头逐帧读态——tier 变化重算档位参数即刻生效；screen_id 变化重枚举
+/// Monitor 按 id 匹配（失败保持旧屏并上抛提示，回写 desired 避免逐帧重试）。
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-fn capture_loop(
-    sink: u64,
-    target_h: u32,
-    fps: u32,
-    screen_id: Option<u32>,
-    stop: Arc<AtomicBool>,
-) -> anyhow::Result<()> {
+fn capture_loop(sink: u64, params: Arc<CastParams>, stop: Arc<AtomicBool>) -> anyhow::Result<()> {
     use xcap::Monitor;
+    let mut cur_tier = params.tier.load(Ordering::Acquire);
+    let mut cur_screen = *params.screen_id.lock().unwrap();
     let monitors = Monitor::all().map_err(|e| anyhow::anyhow!("显示器枚举失败: {e}"))?;
-    let monitor = match screen_id {
-        None => monitors.into_iter().next().ok_or_else(|| anyhow::anyhow!("无可用显示器"))?,
-        Some(id) => monitors
-            .into_iter()
-            .find(|m| m.id().map(|v| v == id).unwrap_or(false))
-            .ok_or_else(|| anyhow::anyhow!("显示器 {id} 不存在（可能已断开）"))?,
-    };
-    let interval = Duration::from_millis((1000 / fps.max(1)) as u64);
+    let mut monitor = pick_monitor(monitors, cur_screen)?;
+    let (mut target_h, mut fps) = tier_params(cur_tier);
     loop {
         if stop.load(Ordering::Acquire) {
             break Ok(());
+        }
+        // 运行时参数（循环头读态）
+        let t = params.tier.load(Ordering::Acquire);
+        if t != cur_tier {
+            cur_tier = t;
+            (target_h, fps) = tier_params(t);
+        }
+        let want_screen = *params.screen_id.lock().unwrap();
+        if want_screen != cur_screen {
+            match Monitor::all().map_err(|e| anyhow::anyhow!("显示器枚举失败: {e}"))
+                .and_then(|ms| pick_monitor(ms, want_screen))
+            {
+                Ok(m) => {
+                    monitor = m;
+                    cur_screen = want_screen;
+                }
+                Err(e) => {
+                    // 切换失败保持旧屏；回写 desired 防止逐帧重试（用户可再次切换重试）
+                    cast_bus().publish(CastEventDto::ProviderError {
+                        message: format!("显示器切换失败（保持当前屏）: {e}"),
+                    });
+                    *params.screen_id.lock().unwrap() = cur_screen;
+                }
+            }
         }
         // 同步截屏（RGBA 直出，宽高随帧实际值；失败多为 TCC 屏幕录制授权缺失）
         let rgba = match monitor.capture_image() {
@@ -548,7 +648,7 @@ fn capture_loop(
             unsafe { ffi::ffi_cast_sink_push(sink, jpeg.as_ptr(), jpeg.len() as u32) },
             "ffi_cast_sink_push",
         );
-        std::thread::sleep(interval);
+        std::thread::sleep(Duration::from_millis((1000 / fps.max(1)) as u64));
     }
 }
 
@@ -573,4 +673,59 @@ fn encode_frame(rgba: &image::RgbaImage, target_h: u32) -> anyhow::Result<Vec<u8
         enc.encode(rgba.as_raw(), w, h, ExtendedColorType::Rgba8)?;
     }
     Ok(out)
+}
+
+/// Unix 毫秒时间戳（stats RTT 探测发起 ts；时钟同源换算见 watch_in_data）
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+/// 测试辅助（批次② params 共享态断言；frb(ignore) 不进 codegen）：
+/// 返回（tier, screen_id）当前值
+#[flutter_rust_bridge::frb(ignore)]
+pub fn cast_debug_params() -> anyhow::Result<(u32, Option<u32>)> {
+    let st = cast_state()?;
+    let tier = st.params.tier.load(Ordering::Acquire);
+    let screen = *st.params.screen_id.lock().unwrap();
+    Ok((tier, screen))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// cast_update 状态机（合并单函数：CAST_STATE OnceLock 全进程单 set，防并发冲突；
+    /// hub 用假句柄 999 不发起 FFI 调用——本组用例只操作绑定包本地状态）
+    #[tokio::test]
+    async fn cast_update_state_machine() {
+        // 未初始化：报节点未初始化
+        let err = cast_update(Some(1), None).unwrap_err();
+        assert!(err.to_string().contains("未初始化"), "{err}");
+        // 手工装配状态（LightHandle::wrap 仅包装 u64，不触基座）
+        let st = Arc::new(CastState {
+            hub: LightHandle::wrap(999),
+            provide: Mutex::new(None),
+            watches: Mutex::new(HashMap::new()),
+            params: Arc::new(CastParams::default()),
+        });
+        CAST_STATE.set(st.clone()).map_err(|_| anyhow::anyhow!("状态重复初始化")).unwrap();
+        // 无 provide：报"未在屏幕共享中"
+        let err = cast_update(Some(1), None).unwrap_err();
+        assert!(err.to_string().contains("未在屏幕共享中"), "{err}");
+        // 占位 provide（纯状态注入，不走 ffi_cast_provide）
+        *st.provide.lock().unwrap() = Some(ProvideHandle {
+            channel: "t".into(),
+            stop: Arc::new(AtomicBool::new(false)),
+            sink: None,
+        });
+        // 写入生效
+        cast_update(Some(2), Some(5)).unwrap();
+        assert_eq!(st.params.tier.load(Ordering::Acquire), 2, "tier 应写入共享态");
+        assert_eq!(*st.params.screen_id.lock().unwrap(), Some(5), "screen_id 应写入共享态");
+        // 全 None 调用为 no-op（Ok）
+        cast_update(None, None).unwrap();
+        // 占位清空后恢复报错（cast_stop 走 FFI 假句柄不可用，手工清位等价）
+        *st.provide.lock().unwrap() = None;
+        assert!(cast_update(Some(1), None).is_err());
+    }
 }

@@ -462,11 +462,17 @@ async fn cast_e2e_suite() {
         .unwrap();
     let _ = A_PORT.set(info.quic_port);
 
+    // cast_update 前置校验（PF v2.0 8.7.3）：未 provide 时报错（provide 表进程级，
+    // 单线程顺序 body，此处为首次触达）
+    let err = cast::cast_update(Some(1), None).unwrap_err();
+    assert!(err.to_string().contains("未在屏幕共享中"), "{err}");
+
     body_frame_loopback().await;
     body_viewer_events().await;
     body_cast_watch_deny().await;
     body_stop_provider().await;
     body_stop_watch().await;
+    body_runtime_update_and_stats().await;
 }
 
 /// t1 帧回环：B provide 注入假帧 → A cast_watch（绑定包读循环剥头）→ 帧流 seq 递增
@@ -648,4 +654,40 @@ async fn body_stop_watch() {
     // A 主动路径不应上抛 WatchEnded（cast.rs 收尾表条目先行移除防双事件口径）
     let got = recv_some(&mut events, 1, Duration::from_secs(2)).await;
     assert!(got.is_empty(), "主动停止不应产生 WatchEnded: {got:?}");
+}
+
+/// t6 运行时调节 + stats RTT（PF v2.0 8.7.3）：cast_update 无 provide 报错已在
+/// suite 前置断言；本 body = 注入 provide → cast_update 写共享态断言 → 观看链路
+/// stats 探测（绑定包周期发 stats → 对端基座回显 ack → StatsRtt 事件）。
+/// 注入路径不采集（tier=None），档位调节落地为 params 状态断言（e2e 无真屏）
+async fn body_runtime_update_and_stats() {
+    let b = link_ab("cast-rt", None).await;
+    let prov_obs: &'static BProvideObs = Box::leak(Box::new(BProvideObs::new()));
+    let sink = b_provide(&b, prov_obs).await;
+    let mut events = cast::subscribe_cast_bus().unwrap();
+
+    // 注入路径 provide（tier=None 只注册不采集）→ cast_update 写共享态 → 状态断言
+    let sink_a =
+        ffi::handle::LightHandle::wrap(cast::cast_provide_inner(None, None).await.unwrap().unwrap());
+    cast::cast_update(Some(2), Some(7)).unwrap();
+    let (tier, screen) = cast::cast_debug_params().unwrap();
+    assert_eq!(tier, 2, "cast_update tier 应写入共享态");
+    assert_eq!(screen, Some(7), "cast_update screen_id 应写入共享态");
+
+    // 观看链路 stats 探测：A cast_watch → 绑定包周期发 stats（2s 首个周期）→
+    // B 基座 run_provider 回显 ack → A watch_in_data 解析 → StatsRtt 事件（RTT ≥ 0）
+    cast::cast_watch(b.short.clone()).await.unwrap();
+    let got = recv_some(&mut events, 1, Duration::from_secs(8)).await;
+    assert!(
+        matches!(&got[0], cast::CastEventDto::StatsRtt { ms } if *ms >= 0),
+        "观看应收到 StatsRtt 事件: {got:?}"
+    );
+
+    // cast_stop 后 cast_update 恢复报错（provide 表已清；stop 双端停止口径）
+    cast::cast_stop_watch(b.short.clone()).await.unwrap();
+    cast::cast_stop().unwrap();
+    drop(sink_a);
+    drop(sink);
+    let err = cast::cast_update(Some(1), None).unwrap_err();
+    assert!(err.to_string().contains("未在屏幕共享中"), "{err}");
 }
