@@ -77,27 +77,35 @@ class ShareEntry {
 
   /// 共享到期 Unix 秒；null = 不过期（组内取最早非空，保守展示）
   final BigInt? shareExpiresAt;
+
+  /// 组内最早到期条目的共享有效期秒（与 shareExpiresAt 配对计算剩余进度）；null = 不过期
+  final BigInt? shareTtl;
   final List<ShareChildEntry> children;
   const ShareEntry({
     required this.proto,
     required this.target,
     this.shareExpiresAt,
+    this.shareTtl,
     required this.children,
   });
 }
 
-/// 源端子行（按对端）：使用有效期 + 累计使用次数
+/// 源端子行（按对端）：使用有效期 + 首用墙钟 + 累计使用次数
 class ShareChildEntry {
   final String peerId; // 完整 PeerId（续期/回收动作参数）
   final String shortId; // 设备代码（展示；离线对端回退 sha 派生）
 
-  /// 使用有效期秒（自首用起）；null = 未设置（剩余倒计时为运行态，不暴露）
+  /// 使用有效期秒（自首用起）；null = 未设置
   final BigInt? usageTtl;
+
+  /// 该端首用墙钟 Unix 秒（PF v2.0.1 首用读面）；null = 未首用（倒计时未起算）
+  final BigInt? usageStart;
   final BigInt used; // 该端对我方资源累计使用次数（peer_summary as_source）
   const ShareChildEntry({
     required this.peerId,
     required this.shortId,
     this.usageTtl,
+    this.usageStart,
     required this.used,
   });
 }
@@ -118,12 +126,28 @@ class GrantEntry {
   });
 }
 
-/// 消费端子行（按协议）：本端使用计数 + 最近使用时间
+/// 消费端子行（按协议）：本端使用计数 + 最近使用时间 + 对端授权简报 TTL（PF v2.0.1）
 class GrantChildEntry {
   final String proto; // 协议号
   final BigInt used; // 本端使用该端资源的次数
   final BigInt lastAt; // 最近一次使用（Unix 秒）
-  const GrantChildEntry({required this.proto, required this.used, required this.lastAt});
+
+  /// 对端授权使用有效期秒（自首用起）；null = 对端未广播/未设置（空态兜底）
+  final BigInt? usageTtl;
+
+  /// 我方在对端条目上的首用墙钟 Unix 秒；null = 未首用或对端未广播
+  final BigInt? usageStart;
+
+  /// 对端授权固化到期 Unix 秒；null = 不过期或对端未广播
+  final BigInt? shareExpiresAt;
+  const GrantChildEntry({
+    required this.proto,
+    required this.used,
+    required this.lastAt,
+    this.usageTtl,
+    this.usageStart,
+    this.shareExpiresAt,
+  });
 }
 
 /// 组成员视图（批次⑤ AC-4：G 面权威视图 / 成员面快照统一成员行）
@@ -282,7 +306,27 @@ class ChatEvView {
 
   /// 发送方时间戳（Unix 毫秒）
   final int ts;
-  const ChatEvView({required this.from, required this.text, required this.ts});
+
+  /// 消息种类（ticket 06）："text" / "voice"
+  final String kind;
+
+  /// 语音时长（秒；文本恒 0）
+  final int durSecs;
+
+  /// 语音落盘绝对路径（接收端；文本恒空串）
+  final String voicePath;
+
+  /// 语音波形振幅 0-9（文本空集）
+  final List<int> wave;
+  const ChatEvView({
+    required this.from,
+    required this.text,
+    required this.ts,
+    this.kind = 'text',
+    this.durSecs = 0,
+    this.voicePath = '',
+    this.wave = const [],
+  });
 }
 
 /// 传输事件视图（批次② AC-3：kind = progress/done/failed/rejected；u64 已收敛为 int，
@@ -354,7 +398,8 @@ class CastFrameView {
   const CastFrameView({required this.from, required this.seq, required this.data});
 }
 
-/// 远控事件视图（批次③：kind = controlledStart/controlledStop/injectError）
+/// 远控事件视图（批次③ + ticket 02：kind = controlledStart/controlledStop/
+/// injectError/controlledLost）
 class RcEventView {
   /// 事件种类（扁平化，UI switch 分派）
   final String kind;
@@ -458,6 +503,10 @@ abstract class AppRepository {
   /// 发送一条聊天文本（复用既有会话或拨号新建）→ 消息 id
   Future<String> sendChat(String shortId, String text);
 
+  /// 发送一条语音消息（ticket 06）：本地 wav 文件 + 时长 + 波形 → 元帧与分片
+  /// 经 chat 协议发送 → 消息 id；失败（文件缺失/超限/校验不过）上抛
+  Future<String> sendChatVoice(String shortId, String wavPath, int durSecs, List<int> wave);
+
   /// 聊天事件流（from = 发送方设备代码）
   Stream<ChatEvView> chatEvents();
 
@@ -472,6 +521,18 @@ abstract class AppRepository {
 
   /// 更改接收目录（设置页「更改」）
   Future<void> setRecvDir(String dir);
+
+  /// 应用数据目录（绑定层自管持久文件父目录；语音录音输出 voice-out/ 子目录）
+  Future<String> dataDir();
+
+  /// 基座绑定层版本串（ffi_version，形如 fabric-ffi vX.Y.Z abi=N；关于对话框展示）
+  Future<String> bindVersion();
+
+  /// 登记点地址（设置页展示；空串 = 未设置，仅 mDNS 发现）
+  Future<String> rendezvousAddr();
+
+  /// 更改登记点地址（设置页「编辑」；持久化于绑定层，重启生效；空串 = 清除）
+  Future<void> setRendezvousAddr(String addr);
 
   // ---- 实时流域（批次③ AC-4：屏幕共享，PF v1.6 §6.12）----
 
@@ -654,6 +715,11 @@ class DemoRepository implements AppRepository {
   Future<String> sendChat(String shortId, String text) async =>
       throw StateError('基座未加载');
 
+  // 语音消息（ticket 06）：demo 无基座，发送拦截
+  @override
+  Future<String> sendChatVoice(String shortId, String wavPath, int durSecs, List<int> wave) async =>
+      throw StateError('基座未加载');
+
   @override
   Stream<ChatEvView> chatEvents() => const Stream.empty();
 
@@ -670,6 +736,22 @@ class DemoRepository implements AppRepository {
 
   @override
   Future<void> setRecvDir(String dir) async => throw StateError('基座未加载');
+
+  // 数据目录（ticket 06 语音录音输出）：demo 无基座，拦截
+  @override
+  Future<String> dataDir() async => throw StateError('基座未加载');
+
+  // 基座绑定层版本串（ticket 08 关于对话框）：demo 无基座，拦截
+  @override
+  Future<String> bindVersion() async => throw StateError('基座未加载');
+
+  // 登记点地址（ticket 05）：demo 无基座，读写皆拦截
+  @override
+  Future<String> rendezvousAddr() async => throw StateError('基座未加载');
+
+  @override
+  Future<void> setRendezvousAddr(String addr) async =>
+      throw StateError('基座未加载');
 
   // 屏幕共享：屏幕清单查询返回空；共享/观看/调节为写操作，抛错兜底
   @override
@@ -866,12 +948,14 @@ class FabricRepository implements AppRepository {
             proto: s.proto,
             target: s.target,
             shareExpiresAt: s.shareExpiresAt,
+            shareTtl: s.shareTtl,
             children: [
               for (final c in s.children)
                 ShareChildEntry(
                   peerId: c.peerId,
                   shortId: c.shortId,
                   usageTtl: c.usageTtl,
+                  usageStart: c.usageStart,
                   used: c.used,
                 ),
             ],
@@ -887,7 +971,14 @@ class FabricRepository implements AppRepository {
             grant: g.grant,
             children: [
               for (final c in g.children)
-                GrantChildEntry(proto: c.proto, used: c.used, lastAt: c.lastAt),
+                GrantChildEntry(
+                  proto: c.proto,
+                  used: c.used,
+                  lastAt: c.lastAt,
+                  usageTtl: c.usageTtl,
+                  usageStart: c.usageStart,
+                  shareExpiresAt: c.shareExpiresAt,
+                ),
             ],
           ),
       ];
@@ -1021,9 +1112,22 @@ class FabricRepository implements AppRepository {
   Future<String> sendChat(String shortId, String text) =>
       fab.chatSend(shortId: shortId, text: text);
 
+  // 语音消息（ticket 06）：绑定层元帧 + 分片经 chat 协议发送，接收端按传输目录落盘
+  @override
+  Future<String> sendChatVoice(String shortId, String wavPath, int durSecs, List<int> wave) =>
+      fab.chatSendVoice(shortId: shortId, wavPath: wavPath, durSecs: durSecs, wave: wave);
+
   @override
   Stream<ChatEvView> chatEvents() =>
-      fab.subscribeChatEvents().map((e) => ChatEvView(from: e.from, text: e.text, ts: e.ts));
+      fab.subscribeChatEvents().map((e) => ChatEvView(
+            from: e.from,
+            text: e.text,
+            ts: e.ts,
+            kind: e.kind,
+            durSecs: e.durSecs,
+            voicePath: e.voicePath,
+            wave: e.wave,
+          ));
 
   @override
   Future<String> sendFile(String shortId, String localPath) =>
@@ -1072,6 +1176,22 @@ class FabricRepository implements AppRepository {
 
   @override
   Future<void> setRecvDir(String dir) => fab.setRecvDir(dir: dir);
+
+  // 数据目录（ticket 06）：语音录音输出 voice-out/ 的父目录
+  @override
+  Future<String> dataDir() => fab.getDataDir();
+
+  // 基座绑定层版本串（ticket 08）：ffi_version 直读，关于对话框展示
+  @override
+  Future<String> bindVersion() => fab.getBindVersion();
+
+  // 登记点地址（ticket 05）：绑定层 rendezvous.toml 持久化，重启生效
+  @override
+  Future<String> rendezvousAddr() => fab.getRendezvousAddr();
+
+  @override
+  Future<void> setRendezvousAddr(String addr) =>
+      fab.setRendezvousAddr(addr: addr);
 
   // ---- 实时流域（批次③ AC-4）----
 
@@ -1154,12 +1274,14 @@ class FabricRepository implements AppRepository {
   @override
   Stream<RcEventView> rcEvents() => fab.subscribeRcEvents().map(_rcEventView);
 
-  /// 绑定层 sealed 事件 → 扁平视图（injectError.message 归入 reason）
+  /// 绑定层 sealed 事件 → 扁平视图（injectError.message 归入 reason；
+  /// controlledLost = 控制端视角被控端已断开，观看窗收口用）
   RcEventView _rcEventView(fab.RcEventDto e) => switch (e) {
         fab.RcEventDto_ControlledStart() => RcEventView(kind: 'controlledStart', peer: e.peer),
         fab.RcEventDto_ControlledStop() =>
           RcEventView(kind: 'controlledStop', peer: e.peer, reason: e.reason),
         fab.RcEventDto_InjectError() => RcEventView(kind: 'injectError', reason: e.message),
+        fab.RcEventDto_ControlledLost() => RcEventView(kind: 'controlledLost', peer: e.peer),
       };
 
   TokenIssued _issued(fab.TokenCreated r) => TokenIssued(

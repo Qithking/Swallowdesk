@@ -26,6 +26,7 @@ fn pv(short: &str, pid: &str, dir: &str, src_used: u64) -> PeerView {
             as_consumer: UsageQuad::default(),
         }),
         capabilities: vec![],
+        grants: vec![],
         alias: None,
     }
 }
@@ -69,7 +70,7 @@ fn shares_tree_groups_by_proto_target_and_counts_usage() {
     ];
     let peers = vec![pv("S-A", "peerA", "in", 7), pv("S-B", "peerB", "in", 0)];
 
-    let tree = shares_tree(&entries, &peers);
+    let tree = shares_tree(&entries, &peers, &[]);
 
     assert_eq!(tree.len(), 3, "按 proto×target 分组");
     let ssh = tree

@@ -6,8 +6,10 @@
 //!   enigo 注入；非法信封违规计数 3 次断连（FR-SESS-04，FFI 治理面）；注入失败上抛
 //!   InjectError 引导事件，连续失败 5 次断会话；CLOSE/EOM/对端 EOF → ControlledStop 上抛
 //! - 控制端（拨出）：rc_control 拨号建会话（open_tunnel Pumped）→ rc_send_event 逐事件
-//!   发信封；rc_stop_control 主动拆除（ffi_session_close 发 CLOSE）；控制端方向不读
-//!   事件（v1 断开靠发送失败感知，drain 任务耗干帧防积压）
+//!   发信封；rc_stop_control 主动拆除（ffi_session_close 发 CLOSE）；drain 任务耗干
+//!   帧防积压，会话关闭（对端 CLOSE/EOF）且表中仍登记时上抛 ControlledLost
+//!   （ticket 02 断连感知：观看窗立即收口；异常退出无通知路径仍回退发送失败感知，
+//!   事件迟到时 Flutter 侧按 _rcOk 去重不双重提示）
 //! - 一键断开（被控端）：rc_disconnect 遍历全部被控会话先记原因再拆除（对齐 chat
 //!   FR-SESS-08 撤销路径）
 //!
@@ -53,7 +55,7 @@ const MAX_INJECT_FAILS: u32 = 5;
 /// HID 修饰键 Control usage（pz 捏合注入用；rinj hid_to_key 0xE0 → enigo Control）
 const HID_CTRL: u32 = 0xE0;
 
-/// rc 事件（RC_BUS；被控端收会话与注入事件，控制端 v1 无事件——断开靠发送失败感知）
+/// rc 事件（RC_BUS；被控端收会话与注入事件，控制端收对端断开通知——ticket 02）
 #[derive(Debug, Clone)]
 pub enum RcEventDto {
     /// 控制方接入（被控端弹窗提示，对齐 cast ViewerJoined 口径）
@@ -72,6 +74,13 @@ pub enum RcEventDto {
     InjectError {
         /// 错误描述（RC-004 + 引导文案）
         message: String,
+    },
+    /// 控制端视角：被控端已断开本控制会话（对端 CLOSE / 连接断开；观看窗
+    /// 立即收口 rcCtl，对齐 cast watchEnded 口径。本地 rc_stop_control 不发——
+    /// 那是用户主动行为，drain 退出时表中已无登记可区分）
+    ControlledLost {
+        /// 被控端设备代码
+        peer: String,
     },
 }
 
@@ -520,10 +529,23 @@ impl RcState {
         rc_bus().publish(RcEventDto::ControlledStop { peer: cs.peer.clone(), reason });
     }
 
-    /// 控制端 drain：耗干入站帧到关闭（v1 不读事件，防队列积压），退出清表
+    /// 控制端 drain：耗干入站帧防积压，退出清表。
+    /// ticket 02 断连感知——收口即发布 ControlledLost（表中仍登记同一队列 =
+    /// 非本地主动拆除；rc_stop_control 先 remove 再 shutdown，届时 remove 返回
+    /// None 防误报）。两条结束路径：
+    /// - pop 到 CLOSE 帧：对端主动通知（rc_disconnect/q.shutdown 口径），立即
+    ///   break 收口，不等 close_fn（基座异步处理实测可晚于 1s）；
+    /// - pop 返回 None：对端 EOF / close_fn mark_closed（异常断开路径）。
     async fn drain_out(&self, peer: String, q: Arc<SessionQueue>) {
-        while q.pop().await.is_some() {}
-        self.sessions.lock().unwrap().remove(&peer);
+        while let Some((kind, _, _)) = q.pop().await {
+            if kind == KIND_CLOSE {
+                break; // 对端会话结束通知，CLOSE 后无有效业务帧
+            }
+        }
+        let prev = self.sessions.lock().unwrap().remove(&peer);
+        if prev.as_ref().is_some_and(|p| Arc::ptr_eq(p, &q)) {
+            rc_bus().publish(RcEventDto::ControlledLost { peer });
+        }
     }
 }
 
@@ -894,5 +916,71 @@ mod tests {
             mock.taken(),
             (1..=8).map(|code| RcAction::MediaKey { code }).collect::<Vec<_>>()
         );
+    }
+
+    // ---------- drain_out：控制端断连感知三路径（ticket 02） ----------
+
+    /// 1s 窗口收指定 peer 的 ControlledLost（三用例共用；收不到即 fail）
+    async fn expect_lost(rx: &mut tokio::sync::broadcast::Receiver<RcEventDto>, peer_tag: &str) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            match rx.try_recv() {
+                Ok(ref ev @ RcEventDto::ControlledLost { ref peer }) if peer == peer_tag => return,
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                    assert!(tokio::time::Instant::now() < deadline, "未收到 ControlledLost");
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                Err(e) => panic!("事件接收失败: {e}"),
+            }
+        }
+    }
+
+    /// CLOSE 帧路径：对端主动通知（rc_disconnect/q.shutdown 口径）→ 立即 break
+    /// 收口发布，不等 close_fn（基座异步处理实测可晚于 1s）
+    #[tokio::test]
+    async fn drain_publishes_on_close_frame() {
+        let st = RcState::new(MockInjector::new());
+        let q = Arc::new(SessionQueue::new());
+        st.sessions.lock().unwrap().insert("peerClose".into(), q.clone());
+        let mut rx = subscribe_rc_bus().unwrap();
+        q.push(KIND_CLOSE, 0, "一键断开".as_bytes());
+        st.drain_out("peerClose".into(), q.clone()).await;
+        expect_lost(&mut rx, "peerClose").await;
+    }
+
+    /// EOF/mark_closed 路径：close_fn 触发（对端 EOF）→ pop 返回 None → 表仍登记
+    /// → 发布（异常断开兜底：发送失败感知之外的主动通知）
+    #[tokio::test]
+    async fn drain_publishes_on_eof_with_registered_session() {
+        let st = RcState::new(MockInjector::new());
+        let q = Arc::new(SessionQueue::new());
+        st.sessions.lock().unwrap().insert("peerEof".into(), q.clone());
+        let mut rx = subscribe_rc_bus().unwrap();
+        q.mark_closed(); // 模拟 rc_out_close 触发
+        st.drain_out("peerEof".into(), q.clone()).await;
+        expect_lost(&mut rx, "peerEof").await;
+    }
+
+    /// 本地 stop 防误报：rc_stop_control 先 remove 再 shutdown → drain 退出时
+    /// remove 返回 None → 不发布（用户主动行为不该收到"被断开"提示）。
+    /// RC_BUS 进程级共享（测试并行），只过滤本测试 peer 标签防串扰
+    #[tokio::test]
+    async fn drain_no_publish_after_local_stop() {
+        let st = RcState::new(MockInjector::new());
+        let q = Arc::new(SessionQueue::new());
+        st.sessions.lock().unwrap().insert("peerStop".into(), q.clone());
+        let mut rx = subscribe_rc_bus().unwrap();
+        st.sessions.lock().unwrap().remove("peerStop"); // 本地 stop 语义：先移表
+        q.mark_closed();
+        st.drain_out("peerStop".into(), q.clone()).await;
+        // 100ms 窗口内无本 peer 事件即通过（防误报）
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                !matches!(&ev, RcEventDto::ControlledLost { peer } if peer == "peerStop"),
+                "本地 stop 不该发布 ControlledLost"
+            );
+        }
     }
 }

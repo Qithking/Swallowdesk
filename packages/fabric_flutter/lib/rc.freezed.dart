@@ -55,13 +55,14 @@ extension RcEventDtoPatterns on RcEventDto {
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( RcEventDto_ControlledStart value)?  controlledStart,TResult Function( RcEventDto_ControlledStop value)?  controlledStop,TResult Function( RcEventDto_InjectError value)?  injectError,required TResult orElse(),}){
+@optionalTypeArgs TResult maybeMap<TResult extends Object?>({TResult Function( RcEventDto_ControlledStart value)?  controlledStart,TResult Function( RcEventDto_ControlledStop value)?  controlledStop,TResult Function( RcEventDto_InjectError value)?  injectError,TResult Function( RcEventDto_ControlledLost value)?  controlledLost,required TResult orElse(),}){
 final _that = this;
 switch (_that) {
 case RcEventDto_ControlledStart() when controlledStart != null:
 return controlledStart(_that);case RcEventDto_ControlledStop() when controlledStop != null:
 return controlledStop(_that);case RcEventDto_InjectError() when injectError != null:
-return injectError(_that);case _:
+return injectError(_that);case RcEventDto_ControlledLost() when controlledLost != null:
+return controlledLost(_that);case _:
   return orElse();
 
 }
@@ -79,13 +80,14 @@ return injectError(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( RcEventDto_ControlledStart value)  controlledStart,required TResult Function( RcEventDto_ControlledStop value)  controlledStop,required TResult Function( RcEventDto_InjectError value)  injectError,}){
+@optionalTypeArgs TResult map<TResult extends Object?>({required TResult Function( RcEventDto_ControlledStart value)  controlledStart,required TResult Function( RcEventDto_ControlledStop value)  controlledStop,required TResult Function( RcEventDto_InjectError value)  injectError,required TResult Function( RcEventDto_ControlledLost value)  controlledLost,}){
 final _that = this;
 switch (_that) {
 case RcEventDto_ControlledStart():
 return controlledStart(_that);case RcEventDto_ControlledStop():
 return controlledStop(_that);case RcEventDto_InjectError():
-return injectError(_that);}
+return injectError(_that);case RcEventDto_ControlledLost():
+return controlledLost(_that);}
 }
 /// A variant of `map` that fallback to returning `null`.
 ///
@@ -99,13 +101,14 @@ return injectError(_that);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( RcEventDto_ControlledStart value)?  controlledStart,TResult? Function( RcEventDto_ControlledStop value)?  controlledStop,TResult? Function( RcEventDto_InjectError value)?  injectError,}){
+@optionalTypeArgs TResult? mapOrNull<TResult extends Object?>({TResult? Function( RcEventDto_ControlledStart value)?  controlledStart,TResult? Function( RcEventDto_ControlledStop value)?  controlledStop,TResult? Function( RcEventDto_InjectError value)?  injectError,TResult? Function( RcEventDto_ControlledLost value)?  controlledLost,}){
 final _that = this;
 switch (_that) {
 case RcEventDto_ControlledStart() when controlledStart != null:
 return controlledStart(_that);case RcEventDto_ControlledStop() when controlledStop != null:
 return controlledStop(_that);case RcEventDto_InjectError() when injectError != null:
-return injectError(_that);case _:
+return injectError(_that);case RcEventDto_ControlledLost() when controlledLost != null:
+return controlledLost(_that);case _:
   return null;
 
 }
@@ -122,12 +125,13 @@ return injectError(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String peer)?  controlledStart,TResult Function( String peer,  String reason)?  controlledStop,TResult Function( String message)?  injectError,required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>({TResult Function( String peer)?  controlledStart,TResult Function( String peer,  String reason)?  controlledStop,TResult Function( String message)?  injectError,TResult Function( String peer)?  controlledLost,required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case RcEventDto_ControlledStart() when controlledStart != null:
 return controlledStart(_that.peer);case RcEventDto_ControlledStop() when controlledStop != null:
 return controlledStop(_that.peer,_that.reason);case RcEventDto_InjectError() when injectError != null:
-return injectError(_that.message);case _:
+return injectError(_that.message);case RcEventDto_ControlledLost() when controlledLost != null:
+return controlledLost(_that.peer);case _:
   return orElse();
 
 }
@@ -145,12 +149,13 @@ return injectError(_that.message);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String peer)  controlledStart,required TResult Function( String peer,  String reason)  controlledStop,required TResult Function( String message)  injectError,}) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>({required TResult Function( String peer)  controlledStart,required TResult Function( String peer,  String reason)  controlledStop,required TResult Function( String message)  injectError,required TResult Function( String peer)  controlledLost,}) {final _that = this;
 switch (_that) {
 case RcEventDto_ControlledStart():
 return controlledStart(_that.peer);case RcEventDto_ControlledStop():
 return controlledStop(_that.peer,_that.reason);case RcEventDto_InjectError():
-return injectError(_that.message);}
+return injectError(_that.message);case RcEventDto_ControlledLost():
+return controlledLost(_that.peer);}
 }
 /// A variant of `when` that fallback to returning `null`
 ///
@@ -164,12 +169,13 @@ return injectError(_that.message);}
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String peer)?  controlledStart,TResult? Function( String peer,  String reason)?  controlledStop,TResult? Function( String message)?  injectError,}) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>({TResult? Function( String peer)?  controlledStart,TResult? Function( String peer,  String reason)?  controlledStop,TResult? Function( String message)?  injectError,TResult? Function( String peer)?  controlledLost,}) {final _that = this;
 switch (_that) {
 case RcEventDto_ControlledStart() when controlledStart != null:
 return controlledStart(_that.peer);case RcEventDto_ControlledStop() when controlledStop != null:
 return controlledStop(_that.peer,_that.reason);case RcEventDto_InjectError() when injectError != null:
-return injectError(_that.message);case _:
+return injectError(_that.message);case RcEventDto_ControlledLost() when controlledLost != null:
+return controlledLost(_that.peer);case _:
   return null;
 
 }
@@ -374,6 +380,73 @@ class _$RcEventDto_InjectErrorCopyWithImpl<$Res>
 @pragma('vm:prefer-inline') $Res call({Object? message = null,}) {
   return _then(RcEventDto_InjectError(
 message: null == message ? _self.message : message // ignore: cast_nullable_to_non_nullable
+as String,
+  ));
+}
+
+
+}
+
+/// @nodoc
+
+
+class RcEventDto_ControlledLost extends RcEventDto {
+  const RcEventDto_ControlledLost({required this.peer}): super._();
+  
+
+/// 被控端设备代码
+ final  String peer;
+
+/// Create a copy of RcEventDto
+/// with the given fields replaced by the non-null parameter values.
+@JsonKey(includeFromJson: false, includeToJson: false)
+@pragma('vm:prefer-inline')
+$RcEventDto_ControlledLostCopyWith<RcEventDto_ControlledLost> get copyWith => _$RcEventDto_ControlledLostCopyWithImpl<RcEventDto_ControlledLost>(this, _$identity);
+
+
+
+@override
+bool operator ==(Object other) {
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is RcEventDto_ControlledLost&&(identical(other.peer, peer) || other.peer == peer));
+}
+
+
+@override
+int get hashCode => Object.hash(runtimeType,peer);
+
+@override
+String toString() {
+  return 'RcEventDto.controlledLost(peer: $peer)';
+}
+
+
+}
+
+/// @nodoc
+abstract mixin class $RcEventDto_ControlledLostCopyWith<$Res> implements $RcEventDtoCopyWith<$Res> {
+  factory $RcEventDto_ControlledLostCopyWith(RcEventDto_ControlledLost value, $Res Function(RcEventDto_ControlledLost) _then) = _$RcEventDto_ControlledLostCopyWithImpl;
+@useResult
+$Res call({
+ String peer
+});
+
+
+
+
+}
+/// @nodoc
+class _$RcEventDto_ControlledLostCopyWithImpl<$Res>
+    implements $RcEventDto_ControlledLostCopyWith<$Res> {
+  _$RcEventDto_ControlledLostCopyWithImpl(this._self, this._then);
+
+  final RcEventDto_ControlledLost _self;
+  final $Res Function(RcEventDto_ControlledLost) _then;
+
+/// Create a copy of RcEventDto
+/// with the given fields replaced by the non-null parameter values.
+@pragma('vm:prefer-inline') $Res call({Object? peer = null,}) {
+  return _then(RcEventDto_ControlledLost(
+peer: null == peer ? _self.peer : peer // ignore: cast_nullable_to_non_nullable
 as String,
   ));
 }

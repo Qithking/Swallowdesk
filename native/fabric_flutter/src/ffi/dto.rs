@@ -50,8 +50,49 @@ pub struct PeerView {
     pub usage: Option<PeerUsageSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    /// 对端授权简报（PF v2.0.1 auth 握手 grant_brief 交换登记；空省略——旧对端/未握手 = 缺失）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<GrantBriefDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+}
+
+/// 授权简报行（PeerView.grants 元素，与基座 auth::GrantBrief serde 同形）：
+/// 对端面向本端的 allow 条目摘要——消费端授权行剩余 TTL 显示面数据源
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GrantBriefDto {
+    /// 条目 proto 模式（"*" = 任意协议）
+    pub proto: String,
+    /// 条目 target 资源模式（glob 单段 '*'）
+    pub target: String,
+    /// 使用有效期秒（自首用起）；缺失 = 不过期/未设置
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_ttl: Option<u64>,
+    /// 该对端（我方）首用墙钟 Unix 秒；缺失 = 未首用（倒计时未起算）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_start: Option<u64>,
+    /// 共享有效期秒（与 share_expires_at 配对计算共享剩余进度）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_ttl: Option<u64>,
+    /// 固化到期 Unix 秒；缺失 = 不过期
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_expires_at: Option<u64>,
+}
+
+/// ffi_allow_usage_starts 行（PF v2.0.1 TTL 显示面查询数据源）：
+/// 消费端 PeerId × 条目模式三元组 → 首用墙钟 Unix 秒
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UsageStartRow {
+    /// 首用发生时的消费端 PeerId（通配条目首用按实际对端记账）
+    pub peer: String,
+    /// 条目自身 peer 模式（"*" 或精确——与 AllowEntry.peer 同值，绑定层按行精确归位）
+    pub entry_peer: String,
+    /// 条目 proto 模式
+    pub proto: String,
+    /// 条目 target 模式
+    pub target: String,
+    /// 首用 Unix 秒
+    pub first_used: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -259,7 +300,8 @@ mod tests {
         let s = r#"[{"short_id":"ab12cd34ef56aa00","peer_id":"12D3KooWX","direction":"out","via_relay":false,
             "sessions":[{"proto":"/peercap/tcp/1.0.0","direction":"out","via_relay":false,"bytes_tx":10,"bytes_rx":20}],
             "grant":"fixed-token","usage":{"as_source":{"count":1,"bytes":2,"secs":3,"last_at":100},
-            "as_consumer":{"count":4,"bytes":5,"secs":6,"last_at":200}}},
+            "as_consumer":{"count":4,"bytes":5,"secs":6,"last_at":200}},
+            "grants":[{"proto":"/peercap/cast/1.0.0","target":"*","usage_ttl":7200,"usage_start":1732771200,"share_ttl":86400,"share_expires_at":1732857600}]},
             {"short_id":"bb22dd34ef56aa01","peer_id":"12D3KooWY","direction":"in","via_relay":true,
             "sessions":[],"grant":null}]"#;
         let dto: Vec<PeerView> = contract(s);
@@ -267,8 +309,14 @@ mod tests {
         assert_eq!(dto[0].grant.as_deref(), Some("fixed-token"));
         let u = dto[0].usage.as_ref().expect("usage 应在");
         assert_eq!(u.as_consumer.bytes, 5);
+        // 对端授权简报（PF v2.0.1）：原样还原；None 字段（share_expires_at 有值时 usage_start 在）
+        assert_eq!(dto[0].grants.len(), 1);
+        assert_eq!(dto[0].grants[0].usage_ttl, Some(7200));
+        assert_eq!(dto[0].grants[0].usage_start, Some(1732771200));
+        assert_eq!(dto[0].grants[0].share_expires_at, Some(1732857600));
         assert_eq!(dto[1].grant, None, "null → None");
         assert!(dto[1].usage.is_none() && dto[1].alias.is_none() && dto[1].capabilities.is_empty());
+        assert!(dto[1].grants.is_empty(), "旧对端无 grants 字段 → 空集");
     }
 
     /// token_list：普通凭据（role 缺失、expires_at=0）与组口令（role=admin）两形态

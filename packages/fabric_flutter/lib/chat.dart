@@ -7,9 +7,9 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `chat_bus`, `chat_in_close`, `chat_in_data`, `chat_in_open`, `chat_out_close`, `chat_out_data`, `chat_state`, `encode_payload`, `init_state`, `mark_closed`, `new`, `next_id`, `now_millis`, `parse_msg`, `pop`, `pump_loop`, `push`, `queue_of_session`, `send_via`, `session_raw`, `shutdown`, `write`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `ChatState`, `SessionQueue`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `fmt`
+// These functions are ignored because they are not marked as `pub`: `chat_bus`, `chat_in_close`, `chat_in_data`, `chat_in_open`, `chat_out_close`, `chat_out_data`, `chat_state`, `encode_payload`, `encode_voice_envelope`, `ensure_session`, `init_state`, `mark_closed`, `new`, `next_id`, `now_millis`, `parse_msg`, `parse_voice`, `pop`, `pump_loop`, `push`, `queue_of_session`, `save_voice`, `send_via`, `session_raw`, `shutdown`, `write`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `ChatState`, `SessionQueue`, `VoiceMeta`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `fmt`, `fmt`
 // These functions are ignored (category: IgnoreBecauseExplicitAttribute): `subscribe_chat_bus`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `has_session`
 
@@ -25,25 +25,63 @@ Future<bool> chatHasSession({required String shortId}) =>
 Future<String> chatSend({required String shortId, required String text}) =>
     RustLib.instance.api.crateChatChatSend(shortId: shortId, text: text);
 
+/// 发送一条语音消息（ticket 06）：本地 wav 文件读入 → 元帧（时长/字节数/文件名/
+/// 波形）+ 64KB 分片帧序列。tx_lock 与文本发送互斥，保证元帧+分片原子不被文本插队。
+/// 返回 msgId（UI 侧本地回显气泡用，同 chat_send 不经事件流）
+Future<String> chatSendVoice({
+  required String shortId,
+  required String wavPath,
+  required int durSecs,
+  required List<int> wave,
+}) => RustLib.instance.api.crateChatChatSendVoice(
+  shortId: shortId,
+  wavPath: wavPath,
+  durSecs: durSecs,
+  wave: wave,
+);
+
 /// 一条聊天消息事件（CHAT_BUS 承载；from = 发送方设备代码）
 class ChatMsgEvent {
   /// 发送方设备代码（short id）
   final String from;
 
-  /// 原文（不转义不加工）
+  /// 原文（语音 = "[语音]" 兜底文案，供旧版对端/降级显示）
   final String text;
 
   /// 发送方时间戳（Unix 毫秒）
   final PlatformInt64 ts;
 
+  /// 消息种类（ticket 06）："text" / "voice"
+  final String kind;
+
+  /// 语音时长（秒；文本恒 0）
+  final int durSecs;
+
+  /// 语音落盘绝对路径（接收端按传输目录口径落盘；文本恒空串）
+  final String voicePath;
+
+  /// 语音波形振幅 0-9（发送端录音采集，随元帧透传；文本空集）
+  final Uint8List wave;
+
   const ChatMsgEvent({
     required this.from,
     required this.text,
     required this.ts,
+    required this.kind,
+    required this.durSecs,
+    required this.voicePath,
+    required this.wave,
   });
 
   @override
-  int get hashCode => from.hashCode ^ text.hashCode ^ ts.hashCode;
+  int get hashCode =>
+      from.hashCode ^
+      text.hashCode ^
+      ts.hashCode ^
+      kind.hashCode ^
+      durSecs.hashCode ^
+      voicePath.hashCode ^
+      wave.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -52,5 +90,9 @@ class ChatMsgEvent {
           runtimeType == other.runtimeType &&
           from == other.from &&
           text == other.text &&
-          ts == other.ts;
+          ts == other.ts &&
+          kind == other.kind &&
+          durSecs == other.durSecs &&
+          voicePath == other.voicePath &&
+          wave == other.wave;
 }

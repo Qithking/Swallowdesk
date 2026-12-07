@@ -47,6 +47,17 @@ dependencies:
   # 批次②：文件发送选择器 + 接收目录更改（openFile/getDirectoryPath）
   file_selector: ^1.1.0
 
+  # ticket 06 会话语音消息：麦克风录音（wav，macOS/Windows 桌面）+ 本地播放
+  record: ^5.2.0
+  audioplayers: ^6.1.0
+
+  # ticket 07 全局快捷键：系统级热键注册（macOS Carbon / Windows RegisterHotKey，
+  # 无需辅助功能权限）+ 设置页录制组件
+  hotkey_manager: ^0.2.3
+
+  # ticket 08 关于对话框：应用版本读取（pubspec 版本经原生打包注入）
+  package_info_plus: ^8.1.0
+
   # The following adds the Cupertino Icons font to your application.
   # Use with the CupertinoIcons class for iOS style icons.
   cupertino_icons: ^1.0.8

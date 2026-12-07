@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart' hide Badge;
 
 import '../data.dart';
@@ -10,9 +12,31 @@ import 'cast_watch_window.dart';
 /// 设备页：双子页签
 /// 我的设备（源端）：树 = 我开通的权限 → 被连接设备（操作：添加/续期/回收）
 /// 连接设备（消费端）：树 = 已连接设备 → 对端授权我的权限（操作：会话/使用）
-class DevicePage extends StatelessWidget {
+class DevicePage extends StatefulWidget {
   final AppState state;
   const DevicePage({super.key, required this.state});
+
+  @override
+  State<DevicePage> createState() => _DevicePageState();
+}
+
+/// 页面态经 getter 转发 widget.state（原方法体引用零改动）；
+/// ticket 03：30s 周期重拉双树，TTL 剩余进度随时间递减（dispose 即释放）
+class _DevicePageState extends State<DevicePage> {
+  AppState get state => widget.state;
+
+  late final Timer _t;
+  @override
+  void initState() {
+    super.initState();
+    _t = Timer.periodic(const Duration(seconds: 30), (_) => state.refreshDeviceTree());
+  }
+
+  @override
+  void dispose() {
+    _t.cancel();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -57,14 +81,16 @@ class DevicePage extends StatelessWidget {
           protoName: s.proto, // 协议号 = 动作参数
           target: s.target,
           sttl: _fmtShareTtl(s.shareExpiresAt),
-          spct: 0, // 共享剩余进度无运行态承载（pct 取 0，不造数据）
+          // 共享剩余比例：起算点 = 到期时刻 − 有效期（登记固化口径）；不过期 = null
+          spct: _sharePct(s.shareExpiresAt, s.shareTtl),
           children: [
             for (final c in s.children)
               ShareChild(
                 peer: c.shortId, // 基座无设备友好名，展示设备代码
                 pid: c.peerId,
-                uttl: _fmtUsageTtl(c.usageTtl),
-                pct: 0, // 使用剩余倒计时为运行态，不暴露
+                // 使用剩余：未首用 = 名义 TTL（倒计时未起算）；已首用 = 剩余倒计时
+                uttl: _fmtTtlLeft(c.usageTtl, c.usageStart, empty: '未设置'),
+                pct: _ttlPct(c.usageStart, c.usageTtl),
                 used: c.used.toInt(),
               ),
           ],
@@ -91,8 +117,9 @@ class DevicePage extends StatelessWidget {
               for (final c in g.children)
                 GrantChild(
                   proto: _protoName(c.proto),
-                  uttl: '—', // 对端授权清单 v1 不可读，使用 TTL 无承载
-                  pct: 0,
+                  // 对端授权简报（PF v2.0.1）：无简报 = '—' 空态；未首用 = 名义 TTL；已首用 = 剩余
+                  uttl: _fmtTtlLeft(c.usageTtl, c.usageStart, empty: '—'),
+                  pct: _ttlPct(c.usageStart, c.usageTtl),
                   used: c.used.toInt(),
                   last: _fmtLastAt(c.lastAt),
                 ),
@@ -115,6 +142,38 @@ class DevicePage extends StatelessWidget {
     if (secs == null) return '未设置';
     final s = secs.toInt();
     return s >= 3600 ? '${s ~/ 3600} 小时 · 自首用起' : '${s ~/ 60} 分钟 · 自首用起';
+  }
+
+  /// 当前 Unix 秒（墙钟；与基座 now_secs 同口径）
+  int get _nowSecs => DateTime.now().millisecondsSinceEpoch ~/ 1000;
+
+  /// 剩余比例 0..100：start = 起算 Unix 秒、ttl = 有效期秒；任一缺失/非正 → null
+  /// （MiniBar 不渲染，R4 不造数据）；未到起算点（时钟偏移）与过期均 → 0
+  int? _ttlPct(BigInt? start, BigInt? ttl) {
+    if (start == null || ttl == null || ttl.toInt() <= 0) return null;
+    final elapsed = _nowSecs - start.toInt();
+    if (elapsed <= 0) return 0;
+    return ((elapsed * 100) ~/ ttl.toInt()).clamp(0, 100);
+  }
+
+  /// 共享剩余比例：起算点 = 到期时刻 − 有效期（登记固化口径）；缺一 → null
+  int? _sharePct(BigInt? expiresAt, BigInt? ttl) =>
+      (expiresAt == null || ttl == null) ? null : _ttlPct(expiresAt - ttl, ttl);
+
+  /// 剩余 TTL 文案：ttl 缺失 = 空态文案（[empty]）；start 缺失 = 未首用
+  /// （倒计时未起算，显示名义 TTL）；已首用 = 剩余倒计时（≤0 已到期，基座到点硬断）
+  String _fmtTtlLeft(BigInt? ttl, BigInt? start, {required String empty}) {
+    if (ttl == null || ttl.toInt() <= 0) return empty;
+    if (start == null) return _fmtUsageTtl(ttl);
+    final left = ttl.toInt() - (_nowSecs - start.toInt());
+    if (left <= 0) return '已到期';
+    return '剩余 ${_durCn(left)}';
+  }
+
+  /// 秒 → 中文时长（"2 小时 13 分" / "59 分钟"；分钟向上取整避免恒显 0）
+  String _durCn(int s) {
+    final h = s ~/ 3600, m = (s % 3600 + 59) ~/ 60;
+    return h > 0 ? '$h 小时 $m 分' : '$m 分钟';
   }
 
   /// 最近使用文案：Unix 秒 → 本地时间点（仅本地记账事实）
@@ -202,6 +261,7 @@ class DevicePage extends StatelessWidget {
             desc: 'code ${s.protoName} · target ${s.target} · 共享 ${s.sttl}',
             count: s.children.fold(0, (a, c) => a + c.used),
             countLabel: '被用次数',
+            pct: s.spct,
             // 展开键 = 协议号×target 组合（同协议多 target 不撞键）
             open: state.openShares.contains('${s.protoName}|${s.target}'),
             onToggle: () { _toggleShare('${s.protoName}|${s.target}'); },
@@ -260,7 +320,7 @@ class DevicePage extends StatelessWidget {
             onToggle: () { _toggleGrant(g.pid); },
             ops: [
               if (g.status == 'online')
-                ActButton('会话', kind: 'blue', onTap: () => showAppToast(context, '发起会话 —— 会话窗口属后续切片')),
+                ActButton('会话', kind: 'blue', onTap: () => state.openChatSession(g.peer)),
             ],
           ),
           if (state.openGrants.contains(g.pid))
@@ -278,7 +338,8 @@ class DevicePage extends StatelessWidget {
                   if (c.proto == _protoName('/peercap/cast/1.0.0'))
                     ActButton('观看屏幕', kind: 'blue', onTap: () => _watchScreen(context, g))
                   else
-                    ActButton('使用', kind: 'blue', onTap: () => showAppToast(context, '使用 ${c.proto} —— 会话窗口属后续切片')),
+                    // ticket 01：协议子行跳会话窗定位到该设备（离线时传输页现有口径呈现）
+                    ActButton('使用', kind: 'blue', onTap: () => state.openChatSession(g.peer)),
                 ],
               ),
             ],
@@ -297,6 +358,8 @@ class DevicePage extends StatelessWidget {
     required String desc,
     required int count,
     required String countLabel,
+    /// 共享剩余比例（源端一级行；null = 不过期/未设置，进度条不渲染，R4）
+    int? pct,
     bool open = false,
     VoidCallback? onToggle,
     List<Widget> ops = const [],
@@ -347,6 +410,10 @@ class DevicePage extends StatelessWidget {
               ]),
             ),
             // 按钮与计数块间距加大 + 按钮之间 8px 间隔（2026-12-03 布局优化）
+            if (pct != null) ...[
+              MiniBar(pct, warn: pct > 60),
+              const SizedBox(width: 12),
+            ],
             const SizedBox(width: 12),
             Row(children: [
               for (var i = 0; i < ops.length; i++) ...[
@@ -368,7 +435,8 @@ class DevicePage extends StatelessWidget {
     required String iconKind,
     required String title,
     required String desc,
-    required int pct,
+    /// 使用剩余比例（null = 无首用/无简报，进度条不渲染，R4 不造数据）
+    required int? pct,
     required List<Widget> ops,
     String? copySid,
   }) {
@@ -388,8 +456,10 @@ class DevicePage extends StatelessWidget {
             Text(desc, style: TextStyle(fontSize: 11, color: AppColors.dim)),
           ]),
         ),
-        MiniBar(pct, warn: pct > 60),
-        const SizedBox(width: 12),
+        if (pct != null) ...[
+          MiniBar(pct, warn: pct > 60),
+          const SizedBox(width: 12),
+        ],
         Row(children: ops),
       ]),
     );

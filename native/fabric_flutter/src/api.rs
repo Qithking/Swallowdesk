@@ -397,6 +397,9 @@ pub async fn init_with_ports(
             .collect::<Vec<_>>(),
         "mdns": true,
         "alias": alias,
+        // 跨网段登记点（ticket 05）：rendezvous.toml 单条地址注入（重启生效；
+        // 文件缺失/未设置 = 空集，仅 mDNS 发现——与批次③前行为一致）
+        "rendezvous": rendezvous_load_from(&dir).into_iter().collect::<Vec<String>>(),
     });
 
     let _ = FABRIC_DIR.set(dir);
@@ -656,6 +659,8 @@ pub struct ShareDto {
     pub target: String,
     /// 共享到期 Unix 秒；None = 不过期（组内取最早非空，保守展示）
     pub share_expires_at: Option<u64>,
+    /// 组内最早到期条目的共享有效期秒（与 share_expires_at 配对计算剩余进度；None = 不过期）
+    pub share_ttl: Option<u64>,
     pub children: Vec<ShareChildDto>,
 }
 
@@ -666,8 +671,10 @@ pub struct ShareChildDto {
     pub peer_id: String,
     /// 设备代码（快照解析；离线对端回退 sha 派生）
     pub short_id: String,
-    /// 使用有效期（秒，自首用起）；None = 未设置（剩余倒计时为运行态，不暴露）
+    /// 使用有效期（秒，自首用起）；None = 未设置
     pub usage_ttl: Option<u64>,
+    /// 该端首用墙钟 Unix 秒（首用表读面；None = 未首用，倒计时未起算）
+    pub usage_start: Option<u64>,
     /// 该端对我方资源的累计使用次数（peer_summary as_source，按端聚合口径）
     pub used: u64,
 }
@@ -682,7 +689,7 @@ pub struct GrantDto {
     pub children: Vec<GrantChildDto>,
 }
 
-/// 消费端子行：按 proto 聚合的本端用量（跨 target 求和）
+/// 消费端子行：按 proto 聚合的本端用量（跨 target 求和）+ 对端授权简报 TTL 摘要
 #[derive(Clone)]
 pub struct GrantChildDto {
     pub proto: String,
@@ -690,6 +697,12 @@ pub struct GrantChildDto {
     pub used: u64,
     /// 最近一次使用（Unix 秒）
     pub last_at: u64,
+    /// 对端授权使用有效期（秒，自首用起；None = 对端未广播/未设置——空态兜底）
+    pub usage_ttl: Option<u64>,
+    /// 我方在对端条目上的首用墙钟 Unix 秒（None = 未首用或对端未广播）
+    pub usage_start: Option<u64>,
+    /// 对端授权固化到期 Unix 秒（None = 不过期或对端未广播）
+    pub share_expires_at: Option<u64>,
 }
 
 /// usage_ttl 透传映射：0 = 不过期/未设置（7.4 口径）→ None（DTO 直出不过滤，
@@ -698,12 +711,18 @@ fn usage_ttl_opt(v: Option<u64>) -> Option<u64> {
     v.filter(|&s| s > 0)
 }
 
-/// 源端树映射纯函数：分组 + 子行解析 + 通配扩展 + 记账事实。
-/// - 分组键 = (proto, target)，保持登记序；组内到期取最早非空（保守展示）；
+/// 源端树映射纯函数：分组 + 子行解析 + 通配扩展 + 记账事实 + 首用墙钟归位。
+/// - 分组键 = (proto, target)，保持登记序；组内到期取最早非空（保守展示），
+///   share_ttl 取该最早到期条目的值（与到期配对计算剩余进度）；
 /// - 通配条目（peer="*"，组授权）扩展为快照内全部对端；
-/// - 离线对端 short_id 回退 sha 派生；被用次数接快照 as_source 四元组。
+/// - 离线对端 short_id 回退 sha 派生；被用次数接快照 as_source 四元组；
+/// - 首用墙钟按 (子行对端, 条目身份三元组) 精确归位（通配条目首用按实际对端记账）。
 #[flutter_rust_bridge::frb(ignore)]
-pub fn shares_tree(entries: &[fdto::AllowEntry], peers: &[fdto::PeerView]) -> Vec<ShareDto> {
+pub fn shares_tree(
+    entries: &[fdto::AllowEntry],
+    peers: &[fdto::PeerView],
+    starts: &[fdto::UsageStartRow],
+) -> Vec<ShareDto> {
     // used 事实源 = 快照 PeerView.usage.as_source（PeerDto 窄化不带 usage，此处以视图对账）
     let src_used = |peer_id: &str| -> u64 {
         peers
@@ -713,19 +732,43 @@ pub fn shares_tree(entries: &[fdto::AllowEntry], peers: &[fdto::PeerView]) -> Ve
             .map(|u| u.as_source.count)
             .unwrap_or(0)
     };
+    // 首用墙钟读面归位：键 = (消费端 PeerId, 条目 peer/proto/target 三元组)
+    let start_of = |child_peer: &str, e: &fdto::AllowEntry| -> Option<u64> {
+        starts
+            .iter()
+            .find(|r| {
+                r.peer == child_peer
+                    && r.entry_peer == e.peer
+                    && r.proto == e.proto
+                    && r.target == e.target
+            })
+            .map(|r| r.first_used)
+    };
     let pdtos: Vec<PeerDto> = peers.iter().map(PeerDto::from).collect();
-    // 分组阶段：保持登记序建组，组内到期取最早非空
+    // 分组阶段：保持登记序建组，组内到期取最早非空（(到期, 有效期) 配对取最早到期条目）
     let mut groups: Vec<ShareDto> = Vec::new();
     for e in entries {
         match groups
             .iter_mut()
             .find(|g| g.proto == e.proto && g.target == e.target)
         {
-            Some(g) => g.share_expires_at = min_opt(g.share_expires_at, e.share_expires_at),
+            Some(g) => {
+                if let Some(exp) = e.share_expires_at {
+                    let replace = match g.share_expires_at {
+                        None => true,
+                        Some(cur) => exp < cur,
+                    };
+                    if replace {
+                        g.share_expires_at = Some(exp);
+                        g.share_ttl = e.share_ttl;
+                    }
+                }
+            }
             None => groups.push(ShareDto {
                 proto: e.proto.clone(),
                 target: e.target.clone(),
                 share_expires_at: e.share_expires_at,
+                share_ttl: e.share_ttl.filter(|_| e.share_expires_at.is_some()),
                 children: Vec::new(),
             }),
         }
@@ -742,6 +785,7 @@ pub fn shares_tree(entries: &[fdto::AllowEntry], peers: &[fdto::PeerView]) -> Ve
                     peer_id: p.peer_id.clone(),
                     short_id: p.short_id.clone(),
                     usage_ttl: usage_ttl_opt(e.usage_ttl),
+                    usage_start: start_of(&p.peer_id, e),
                     used: src_used(&p.peer_id),
                 });
             }
@@ -750,6 +794,7 @@ pub fn shares_tree(entries: &[fdto::AllowEntry], peers: &[fdto::PeerView]) -> Ve
                 peer_id: e.peer.clone(),
                 short_id: short_of(&e.peer, &pdtos),
                 usage_ttl: usage_ttl_opt(e.usage_ttl),
+                usage_start: start_of(&e.peer, e),
                 used: src_used(&e.peer),
             });
         }
@@ -758,10 +803,11 @@ pub fn shares_tree(entries: &[fdto::AllowEntry], peers: &[fdto::PeerView]) -> Ve
 }
 
 /// 消费端树映射纯函数：列全部连接的对端（in/out 均列——反向拨入的共享端同样需要动作入口）；
-/// 子行 = 对端协议能力驱动（AUTH 握手双向交换，PF v1.7）+ 本端记账事实 merge：
+/// 子行 = 对端协议能力驱动（AUTH 握手双向交换，PF v1.7）+ 本端记账事实 merge + 授权简报 TTL
+/// （PF v2.0.1 grant_brief 交换登记）：
 /// 能力行缺省 used=0/last_at=0（真实事实非造数据——修复"首次使用前无记账即无入口"死锁）；
-/// 记账有但能力无（旧版本对端无 capabilities 上报）→ 回退记账行（向后兼容）。
-/// 对端授权清单本体 v1 不可读（无远端 allow 读取协议），能力集即对端注册事实。
+/// 记账有但能力无（旧版本对端无 capabilities 上报）→ 回退记账行（向后兼容）；
+/// 简报无命中行 → TTL 三 None 空态兜底（旧对端/无授权不造数据）。
 #[flutter_rust_bridge::frb(ignore)]
 pub fn grants_tree(
     peers: &[fdto::PeerView],
@@ -776,7 +822,15 @@ pub fn grants_tree(
                 if children.iter().any(|c| c.proto == *proto) {
                     continue;
                 }
-                children.push(GrantChildDto { proto: proto.clone(), used: 0, last_at: 0 });
+                let (usage_ttl, usage_start, share_expires_at) = brief_summary(&p.grants, proto);
+                children.push(GrantChildDto {
+                    proto: proto.clone(),
+                    used: 0,
+                    last_at: 0,
+                    usage_ttl,
+                    usage_start,
+                    share_expires_at,
+                });
             }
             // 记账 merge：used 求和 / last_at 取最近；无能力行的记账为旧对端回退路径
             for a in consumer_usage.iter().filter(|a| a.owner == p.peer_id) {
@@ -785,11 +839,18 @@ pub fn grants_tree(
                         c.used += a.count;
                         c.last_at = c.last_at.max(a.last_at);
                     }
-                    None => children.push(GrantChildDto {
-                        proto: a.proto.clone(),
-                        used: a.count,
-                        last_at: a.last_at,
-                    }),
+                    None => {
+                        let (usage_ttl, usage_start, share_expires_at) =
+                            brief_summary(&p.grants, &a.proto);
+                        children.push(GrantChildDto {
+                            proto: a.proto.clone(),
+                            used: a.count,
+                            last_at: a.last_at,
+                            usage_ttl,
+                            usage_start,
+                            share_expires_at,
+                        });
+                    }
                 }
             }
             children.sort_by(|x, y| x.proto.cmp(&y.proto));
@@ -803,12 +864,28 @@ pub fn grants_tree(
         .collect()
 }
 
-fn min_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (x @ Some(_), None) => x,
-        (None, y) => y,
-    }
+/// 对端授权简报 → 单协议行 TTL 摘要（PF v2.0.1 grant_brief 消费面）：
+/// 命中行 = proto 精确或 "*" 通配；usage 摘要取"最早到期"的已首用行（剩余最小者），
+/// 全未首用则回退首个带 usage_ttl 的行（倒计时未起算语义）；共享到期取最早非空。
+/// 无命中行 → 三 None（空态兜底，不造数据）。
+fn brief_summary(
+    brief: &[fdto::GrantBriefDto],
+    proto: &str,
+) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let hit = |b: &fdto::GrantBriefDto| b.proto == proto || b.proto == "*";
+    let pick = brief
+        .iter()
+        .filter(|b| hit(b) && b.usage_ttl.is_some() && b.usage_start.is_some())
+        .min_by_key(|b| b.usage_start.unwrap_or(0) + b.usage_ttl.unwrap_or(0))
+        .or_else(|| brief.iter().find(|b| hit(b) && b.usage_ttl.is_some()));
+    let usage_ttl = pick.and_then(|b| usage_ttl_opt(b.usage_ttl));
+    let usage_start = pick.and_then(|b| b.usage_start);
+    let share_expires_at = brief
+        .iter()
+        .filter(|b| hit(b))
+        .filter_map(|b| b.share_expires_at)
+        .min();
+    (usage_ttl, usage_start, share_expires_at)
 }
 
 /// 对端 short id：快照直取；非快照对端走 sha 派生；解析失败（非法 PeerId，
@@ -827,10 +904,14 @@ pub async fn allow_entries() -> anyhow::Result<Vec<ShareDto>> {
     let node = node()?;
     let entries: Vec<fdto::AllowEntry> =
         json_call("ffi_allow_entries", |o, c| unsafe { ffi::ffi_allow_entries(node, o, c) })?;
+    // 首用墙钟读面（PF v2.0.1 TTL 显示面查询数据源）
+    let starts: Vec<fdto::UsageStartRow> = json_call("ffi_allow_usage_starts", |o, c| unsafe {
+        ffi::ffi_allow_usage_starts(node, o, c)
+    })?;
     let views: Vec<fdto::PeerView> =
         json_call("ffi_peers_snapshot", |o, c| unsafe { ffi::ffi_peers_snapshot(node, o, c) })?;
     // used 事实源 = 快照 PeerView.usage.as_source（shares_tree 直接对账，无回填）
-    Ok(shares_tree(&entries, &views))
+    Ok(shares_tree(&entries, &views, &starts))
 }
 
 /// 消费端树（设备页「连接设备」tab）：快照 out 方向对端 + 本端消费记账视图
@@ -1164,6 +1245,98 @@ fn group_peers_save(recs: &[GroupPeerRec]) -> anyhow::Result<()> {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
+}
+
+// ---------- rendezvous 服务器地址（ticket 05：设置页编辑，重启生效口径） ----------
+//
+// 生效口径固定为「重启生效」：基座 rendezvous client 注册面在 Swarm 构造期 + runtime
+// 启动拨号时按 NodeConfig.rendezvous 定型（runtime.rs L175 拨号 / re_register 续租），
+// 运行期热更新需重拨号+重注册机制，v1 不做。持久化 = data_dir/rendezvous.toml（绑定层
+// 自管，与 group_peers.toml 同模式），init_with_ports 装配期读入 cfg JSON。
+
+#[flutter_rust_bridge::frb(ignore)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct RendezvousFile {
+    /// 单条服务器地址（host:port 或含 /p2p 的 multiaddr）；None = 未设置
+    addr: Option<String>,
+}
+
+/// 读取登记点地址（显式 dir 版：init 装配期用；文件缺失/损坏/空 = None）
+#[flutter_rust_bridge::frb(ignore)]
+fn rendezvous_load_from(dir: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(dir.join("rendezvous.toml"))
+        .ok()
+        .and_then(|raw| toml::from_str::<RendezvousFile>(&raw).ok())
+        .and_then(|f| f.addr)
+        .filter(|a| !a.trim().is_empty())
+}
+
+/// 地址格式校验（与基座 parse_rendezvous_addr 同源口径：multiaddr 或 host:port）：
+/// - host:port：host 非空 + 端口 1..65535 数字（基座按 /ip4 或 /dns4 + /tcp 拼接拨号）
+/// - multiaddr：结构终判在基座（解析失败仅 warn 拨号跳过），绑定包预检防呆——
+///   须携带 /p2p/<PeerId> 段（extract_peer_id 失败 = 仅拨号不登记，跨网段发现失效）
+fn rendezvous_addr_validate(addr: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(!addr.is_empty() && !addr.chars().any(char::is_whitespace), "地址不能为空或含空白");
+    if addr.starts_with('/') {
+        anyhow::ensure!(
+            addr.contains("/p2p/") && !addr.ends_with("/p2p"),
+            "multiaddr 须携带 /p2p/<PeerId> 段（登记点注册需要服务器 PeerId）"
+        );
+    } else {
+        let (host, port) = addr
+            .rsplit_once(':')
+            .ok_or_else(|| anyhow::anyhow!("地址须为 host:port 或 multiaddr 形态"))?;
+        anyhow::ensure!(!host.is_empty(), "host 不能为空");
+        let p: u16 = port
+            .parse()
+            .map_err(|_| anyhow::anyhow!("端口须为 1-65535 数字"))?;
+        anyhow::ensure!(p > 0, "端口须为 1-65535");
+    }
+    Ok(())
+}
+
+/// 查询登记点地址（设置页展示；"" = 未设置）
+pub fn get_rendezvous_addr() -> anyhow::Result<String> {
+    let dir = FABRIC_DIR
+        .get()
+        .ok_or_else(|| anyhow::anyhow!("基座节点未初始化，请先调用 init"))?;
+    Ok(rendezvous_load_from(dir).unwrap_or_default())
+}
+
+/// 保存登记点地址（校验失败 Err 带 UI 可示提示；空串 = 清除；落盘后重启生效）
+pub fn set_rendezvous_addr(addr: String) -> anyhow::Result<()> {
+    let dir = FABRIC_DIR
+        .get()
+        .ok_or_else(|| anyhow::anyhow!("基座节点未初始化，请先调用 init"))?;
+    let a = addr.trim().to_string();
+    if !a.is_empty() {
+        rendezvous_addr_validate(&a)?;
+    }
+    let path = dir.join("rendezvous.toml");
+    std::fs::write(
+        &path,
+        toml::to_string_pretty(&RendezvousFile { addr: (!a.is_empty()).then_some(a) })?,
+    )?;
+    // 0600 与 group_peers.toml 同口径（unix 收紧；Windows 由用户 profile 目录保护）
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// 应用数据目录（绑定层自管持久文件父目录；语音录音输出 voice-out/ 子目录）
+pub fn get_data_dir() -> anyhow::Result<String> {
+    FABRIC_DIR
+        .get()
+        .map(|d| d.to_string_lossy().to_string())
+        .ok_or_else(|| anyhow::anyhow!("基座节点未初始化，请先调用 init"))
+}
+
+/// 基座绑定层版本串（ffi_version 直读，形如 fabric-ffi vX.Y.Z abi=N；关于对话框展示）
+pub fn get_bind_version() -> anyhow::Result<String> {
+    crate::ffi::version()
 }
 
 /// 组成员视图（成员表条目；基座无名字概念，展示层用短 id）
@@ -1556,4 +1729,278 @@ pub fn group_remove_member(group_id: String, target_short_id: String) -> anyhow:
         ffi::ffi_group_remove_member(node, args.as_ptr(), o, c)
     })
     .map_err(|e| anyhow::anyhow!("GROUP-001 移除成员失败: {e}"))
+}
+
+// ===== 设备页树映射纯函数测试（ticket 03 权限 TTL 显示面） =====
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const P_A: &str = "12D3KooWPeerAAAA";
+    const P_B: &str = "12D3KooWPeerBBBB";
+
+    /// PeerView 样例（usage.as_source.count 驱动 shares_tree used 事实源）
+    fn view(peer_id: &str, used: u64, grants: Vec<fdto::GrantBriefDto>) -> fdto::PeerView {
+        fdto::PeerView {
+            short_id: short_id_of(peer_id).unwrap_or_default(),
+            peer_id: peer_id.into(),
+            direction: "out".into(),
+            via_relay: false,
+            sessions: vec![],
+            grant: Some("fixed-token".into()),
+            usage: Some(fdto::PeerUsageSummary {
+                as_source: fdto::UsageQuad { count: used, ..Default::default() },
+                as_consumer: Default::default(),
+            }),
+            capabilities: vec![],
+            grants,
+            alias: None,
+        }
+    }
+
+    /// allow 条目样例（TTL 缺省 None）
+    fn entry(peer: &str, proto: &str, target: &str) -> fdto::AllowEntry {
+        fdto::AllowEntry {
+            peer: peer.into(),
+            proto: proto.into(),
+            target: target.into(),
+            usage_ttl: None,
+            share_ttl: None,
+            share_expires_at: None,
+        }
+    }
+
+    /// 首用读面行样例
+    fn row(peer: &str, entry_peer: &str, proto: &str, target: &str, at: u64) -> fdto::UsageStartRow {
+        fdto::UsageStartRow {
+            peer: peer.into(),
+            entry_peer: entry_peer.into(),
+            proto: proto.into(),
+            target: target.into(),
+            first_used: at,
+        }
+    }
+
+    /// 授权简报行样例（target 语义不参与摘要命中，恒 "*"）
+    fn brief(
+        proto: &str,
+        usage_ttl: Option<u64>,
+        usage_start: Option<u64>,
+        share_expires_at: Option<u64>,
+    ) -> fdto::GrantBriefDto {
+        fdto::GrantBriefDto {
+            proto: proto.into(),
+            target: "*".into(),
+            usage_ttl,
+            usage_start,
+            share_ttl: None,
+            share_expires_at,
+        }
+    }
+
+    /// 消费端记账聚合行样例
+    fn agg(owner: &str, proto: &str, count: u64, last_at: u64) -> fdto::GroupUsageAgg {
+        fdto::GroupUsageAgg {
+            owner: owner.into(),
+            consumer: "self".into(),
+            proto: proto.into(),
+            target: "t".into(),
+            count,
+            bytes: 0,
+            secs: 0,
+            last_at,
+        }
+    }
+
+    // ---------- shares_tree（源端树） ----------
+
+    /// 具体条目：首用行按 (子行对端, 条目三元组) 精确归位；share_ttl 与最早到期条目配对
+    #[test]
+    fn shares_tree_exact_start_and_paired_ttl() {
+        let mut e = entry(P_A, "/p/tcp", "h:1");
+        e.usage_ttl = Some(3600);
+        e.share_ttl = Some(86400);
+        e.share_expires_at = Some(2_000_000);
+        let peers = vec![view(P_A, 3, vec![])];
+        let starts = vec![row(P_A, P_A, "/p/tcp", "h:1", 1732771200)];
+        let tree = shares_tree(&[e], &peers, &starts);
+        assert_eq!(tree.len(), 1);
+        let g = &tree[0];
+        assert_eq!(g.share_expires_at, Some(2_000_000));
+        assert_eq!(g.share_ttl, Some(86400));
+        assert_eq!(g.children.len(), 1);
+        let c = &g.children[0];
+        assert_eq!(c.usage_ttl, Some(3600));
+        assert_eq!(c.usage_start, Some(1732771200));
+        assert_eq!(c.used, 3);
+    }
+
+    /// 通配条目扩展为快照全部对端，首用按实际对端记账行归位；无记录 → None（不造数据）
+    #[test]
+    fn shares_tree_wildcard_extends_and_locates_per_peer() {
+        let e = entry("*", "/p/udp", "*");
+        let peers = vec![view(P_A, 1, vec![]), view(P_B, 0, vec![])];
+        let starts = vec![row(P_B, "*", "/p/udp", "*", 1732770000)];
+        let tree = shares_tree(&[e], &peers, &starts);
+        let g = &tree[0];
+        assert_eq!(g.children.len(), 2);
+        let a = g.children.iter().find(|c| c.peer_id == P_A).unwrap();
+        let b = g.children.iter().find(|c| c.peer_id == P_B).unwrap();
+        assert_eq!(a.usage_start, None); // A 未首用：空态不造假值
+        assert_eq!(b.usage_start, Some(1732770000)); // 通配条目首用按实际对端记账
+        assert_eq!(b.used, 0);
+        assert_eq!(a.used, 1);
+    }
+
+    /// 组内多条目：到期取最早非空，share_ttl 取该最早到期条目的值（配对语义）
+    #[test]
+    fn shares_tree_group_pairs_earliest_expiry() {
+        let mut e1 = entry(P_A, "/p/tcp", "h:1");
+        e1.share_ttl = Some(86400);
+        e1.share_expires_at = Some(2_000_000);
+        let mut e2 = entry(P_B, "/p/tcp", "h:1");
+        e2.share_ttl = Some(7200);
+        e2.share_expires_at = Some(1_000_000);
+        // 手编异常样例：有 share_ttl 无固化到期 → 视为不过期，不参与最早比较
+        let mut e3 = entry(P_A, "/p/tcp", "h:1");
+        e3.share_ttl = Some(60);
+        let peers = vec![view(P_A, 0, vec![]), view(P_B, 0, vec![])];
+        let tree = shares_tree(&[e1, e2, e3], &peers, &[]);
+        assert_eq!(tree.len(), 1);
+        let g = &tree[0];
+        assert_eq!(g.share_expires_at, Some(1_000_000));
+        assert_eq!(g.share_ttl, Some(7200)); // 与最早到期条目配对，非组内最小 ttl
+        assert_eq!(g.children.len(), 2);
+    }
+
+    // ---------- grants_tree（消费端树） ----------
+
+    /// 简报命中：能力行 TTL 三元组来自对端简报；used 缺省 0（能力行无记账不造数据）
+    #[test]
+    fn grants_tree_brief_hit_exact_proto() {
+        let mut p = view(
+            P_A,
+            0,
+            vec![brief("/p/tcp", Some(7200), Some(1732771200), Some(1732857600))],
+        );
+        p.capabilities = vec!["/p/tcp".into()];
+        let tree = grants_tree(&[p], &[]);
+        assert_eq!(tree.len(), 1);
+        let c = &tree[0].children[0];
+        assert_eq!(c.proto, "/p/tcp");
+        assert_eq!(c.used, 0);
+        assert_eq!(c.usage_ttl, Some(7200));
+        assert_eq!(c.usage_start, Some(1732771200));
+        assert_eq!(c.share_expires_at, Some(1732857600));
+    }
+
+    /// "*" 通配简报命中 + 记账 merge：used 求和、last_at 取最近，TTL 仍来自简报
+    #[test]
+    fn grants_tree_wildcard_brief_and_usage_merge() {
+        let mut p = view(P_A, 0, vec![brief("*", Some(3600), Some(1000), Some(2000))]);
+        p.capabilities = vec!["/p/tcp".into()];
+        let tree = grants_tree(&[p], &[agg(P_A, "/p/tcp", 2, 500), agg(P_A, "/p/tcp", 1, 900)]);
+        let c = &tree[0].children[0];
+        assert_eq!(c.used, 3);
+        assert_eq!(c.last_at, 900);
+        assert_eq!((c.usage_ttl, c.usage_start, c.share_expires_at), (Some(3600), Some(1000), Some(2000)));
+    }
+
+    /// 旧对端无 grants（字段缺失）：TTL 三 None 空态兜底，能力行与记账行均不造数据
+    #[test]
+    fn grants_tree_no_brief_empty_state() {
+        let mut p = view(P_A, 0, vec![]);
+        p.capabilities = vec!["/p/tcp".into()];
+        // 记账有但能力无的旧对端回退路径
+        let mut old = view(P_B, 0, vec![]);
+        old.capabilities = vec![];
+        let tree = grants_tree(&[p, old], &[agg(P_B, "/p/udp", 5, 42)]);
+        let tcp = tree.iter().find(|g| g.peer_id == P_A).unwrap();
+        let c = &tcp.children[0];
+        assert_eq!((c.usage_ttl, c.usage_start, c.share_expires_at), (None, None, None));
+        let udp = tree.iter().find(|g| g.peer_id == P_B).unwrap();
+        let c = &udp.children[0];
+        assert_eq!(c.proto, "/p/udp");
+        assert_eq!(c.used, 5);
+        assert_eq!((c.usage_ttl, c.usage_start, c.share_expires_at), (None, None, None));
+    }
+
+    // ---------- brief_summary（简报摘要） ----------
+
+    /// 已首用行取"最早到期"（start+ttl 最小者）；其余命中行不参与
+    #[test]
+    fn brief_summary_picks_earliest_expiry_among_started() {
+        let rows = vec![
+            brief("/p/tcp", Some(7200), Some(10_000), Some(50_000)), // 到期 17200
+            brief("/p/tcp", Some(600), Some(20_000), None),          // 到期 20600，更晚不参与
+        ];
+        let (ttl, start, share) = brief_summary(&rows, "/p/tcp");
+        assert_eq!((ttl, start, share), (Some(7200), Some(10_000), Some(50_000)));
+    }
+
+    /// 全未首用回退首个带 usage_ttl 行（倒计时未起算语义），usage_start = None
+    #[test]
+    fn brief_summary_falls_back_to_first_ttl_row_when_never_used() {
+        let rows = vec![
+            brief("/p/tcp", None, None, None),
+            brief("/p/tcp", Some(3600), None, Some(99_999)),
+        ];
+        let (ttl, start, share) = brief_summary(&rows, "/p/tcp");
+        assert_eq!((ttl, start, share), (Some(3600), None, Some(99_999)));
+    }
+
+    /// 无命中行（旧对端/无授权）→ 三 None；usage_ttl=0（不过期）过滤为 None
+    #[test]
+    fn brief_summary_no_hit_and_zero_ttl_filtered() {
+        let rows = vec![brief("/p/udp", Some(0), Some(1), Some(2))];
+        assert_eq!(brief_summary(&rows, "/p/tcp"), (None, None, None));
+        let (ttl, _, _) = brief_summary(&rows, "/p/udp");
+        assert_eq!(ttl, None); // 0 = 不过期 → None（usage_ttl_opt 收口）
+    }
+
+    // ---------- rendezvous 地址（ticket 05 配置写路径） ----------
+
+    /// 校验口径：host:port（域名/IP + 端口界）与含 /p2p 的 multiaddr 通过；非法形态拒绝
+    #[test]
+    fn rendezvous_addr_validate_shapes() {
+        assert!(rendezvous_addr_validate("relay.example.com:4001").is_ok());
+        assert!(rendezvous_addr_validate("10.0.0.7:4001").is_ok());
+        assert!(rendezvous_addr_validate("/dns4/relay.example.com/tcp/4001/p2p/12D3KooWX").is_ok());
+        assert!(rendezvous_addr_validate("").is_err()); // 空
+        assert!(rendezvous_addr_validate("relay.example.com:4001 extra").is_err()); // 空白
+        assert!(rendezvous_addr_validate("relay.example.com").is_err()); // 缺端口
+        assert!(rendezvous_addr_validate("host:0").is_err()); // 端口 0
+        assert!(rendezvous_addr_validate("host:65536").is_err()); // 端口越界
+        assert!(rendezvous_addr_validate("/dns4/relay.example.com/tcp/4001").is_err()); // 缺 /p2p
+        assert!(rendezvous_addr_validate("/dns4/h/tcp/4001/p2p").is_err()); // /p2p 无值
+    }
+
+    /// rendezvous.toml 读写 roundtrip：有效值回读、未设置过滤、文件缺失 = None
+    #[test]
+    fn rendezvous_file_roundtrip_and_missing() {
+        let dir = std::env::temp_dir().join(format!("fabric-rdz-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(rendezvous_load_from(&dir), None); // 文件缺失
+        set_file(&dir, "addr = \"relay.example.com:4001\"");
+        assert_eq!(rendezvous_load_from(&dir).as_deref(), Some("relay.example.com:4001"));
+        set_file(&dir, "addr = \"  \"");
+        assert_eq!(rendezvous_load_from(&dir), None); // 空白值按未设置
+        std::fs::remove_dir_all(&dir).ok();
+
+        /// 写测试样例 toml（局部辅助：避免测试依赖 set_rendezvous 的 FABRIC_DIR 单例）
+        fn set_file(dir: &std::path::Path, raw: &str) {
+            std::fs::write(dir.join("rendezvous.toml"), raw).unwrap();
+        }
+    }
+
+    /// 未 init 时 get/set 报错（FABRIC_DIR 单例未装配 = 明确失败，不静默）
+    #[test]
+    fn rendezvous_get_set_require_init() {
+        if FABRIC_DIR.get().is_some() {
+            return; // 并行测试可能已 init：跳过（set/get 失败路径由显式装配用例覆盖）
+        }
+        assert!(get_rendezvous_addr().is_err());
+        assert!(set_rendezvous_addr("relay.example.com:4001".into()).is_err());
+    }
 }

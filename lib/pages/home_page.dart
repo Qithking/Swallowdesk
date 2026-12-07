@@ -384,7 +384,9 @@ class _HomePageState extends State<HomePage> {
       await state.addRecent(RecentEntry(
           shortId: shortId, ts: DateTime.now().millisecondsSinceEpoch ~/ 1000));
       state.commit();
-      showAppToast(context, 'AUTH 通过 · ${formatSid(shortId)} 已准入（会话窗口属后续切片）');
+      showAppToast(context, 'AUTH 通过 · ${formatSid(shortId)} 已准入');
+      // ticket 01：AUTH 成功后自动跳转会话窗并定位该设备
+      state.openChatSession(shortId);
     } catch (e) {
       state.logger.warn('auth', '连接失败：$e', fields: {'peer': shortId});
       if (!context.mounted) return;

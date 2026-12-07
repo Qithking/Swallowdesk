@@ -26,6 +26,9 @@
 	<string>$(PRODUCT_COPYRIGHT)</string>
 	<key>NSMainNibFile</key>
 	<string>MainMenu</string>
+	<!-- ticket 06 会话语音消息：麦克风录音用途说明（系统权限弹窗展示） -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>用于录制会话语音消息。录音仅在对端会话中发送，不会上传到任何服务器。</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

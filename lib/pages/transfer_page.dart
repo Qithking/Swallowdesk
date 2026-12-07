@@ -1,9 +1,12 @@
-import 'dart:io' show File;
+import 'dart:async' show StreamSubscription, Timer;
+import 'dart:io' show Directory, File, Platform;
 
-import 'package:file_selector/file_selector.dart';
+import 'package:audioplayers/audioplayers.dart';
 import 'package:fabric_flutter/fabric_flutter.dart' as fab;
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart' hide Badge;
 import 'package:flutter/services.dart';
+import 'package:record/record.dart';
 
 import '../data.dart';
 import '../icons.dart';
@@ -27,10 +30,40 @@ class _TransferPageState extends State<TransferPage> {
   final flowCtl = ScrollController();
   late String target = widget.current;
 
+  // ticket 06 语音消息：录音采集（record）+ 本地播放（audioplayers）
+  final AudioPlayer _player = AudioPlayer();
+  StreamSubscription? _playerSub;
+  String? _playingPath; // 正在播放的气泡文件路径（再点暂停/播完复位）
+  AudioRecorder? _recorder;
+  StreamSubscription? _ampSub;
+  Timer? _recTimer;
+  bool _recording = false;
+  bool _recCancel = false; // 上滑取消态
+  int _recSecs = 0;
+  List<double> _recWave = []; // 全量振幅采样 0-9（发送时降采样 ≤32 随元帧透传）
+  String? _recPath; // 录音输出文件（dataDir/voice-out/）
+  String? _recTarget; // 录音绑定会话快照（录音中切会话不串发）
+
+  @override
+  void initState() {
+    super.initState();
+    // 播放完成自动复位播放态（手动暂停路径各自复位，不依赖此订阅）
+    _playerSub = _player.onPlayerStateChanged.listen((s) {
+      if (s == PlayerState.completed && mounted && _playingPath != null) {
+        setState(() => _playingPath = null);
+      }
+    });
+  }
+
   @override
   void dispose() {
     inputCtl.dispose();
     flowCtl.dispose();
+    _recTimer?.cancel();
+    _ampSub?.cancel();
+    _playerSub?.cancel();
+    _player.dispose();
+    _recorder?.dispose();
     super.dispose();
   }
 
@@ -359,17 +392,22 @@ class _TransferPageState extends State<TransferPage> {
           ]),
         );
       case 'voice':
-        inner = Row(mainAxisSize: MainAxisSize.min, children: [
-          Container(
-            width: 26, height: 26,
-            decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: sub)),
-            child: Icon(Icons.play_arrow_rounded, size: 16, color: fg),
-          ),
-          const SizedBox(width: 8),
-          Text('${m.sec}″', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: fg)),
-          const SizedBox(width: 8),
-          _wave(m.wave!, fg),
-        ]);
+        // ticket 06：点击播放/暂停（_playingPath 定位当前项；文件缺失 toast 引导）
+        final playing = _playingPath != null && _playingPath == m.path;
+        inner = GestureDetector(
+          onTap: () => _playVoice(m),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            Container(
+              width: 26, height: 26,
+              decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: playing ? AppColors.accent : sub)),
+              child: Icon(playing ? Icons.pause_rounded : Icons.play_arrow_rounded, size: 16, color: playing ? AppColors.accent : fg),
+            ),
+            const SizedBox(width: 8),
+            Text('${m.sec}″', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: fg)),
+            const SizedBox(width: 8),
+            _wave(m.wave!, playing ? AppColors.accent : fg),
+          ]),
+        );
       case 'file':
         inner = SizedBox(
           width: 300,
@@ -445,7 +483,8 @@ class _TransferPageState extends State<TransferPage> {
           const SizedBox(width: 6),
           _tool(Icons.attach_file, enabled: online, onTap: _sendFile),
           const SizedBox(width: 6),
-          _tool(Icons.mic_none, enabled: online, onTap: _sendVoice),
+          // 按住录音：pointer down 开始 / 上滑取消 / 松手发送（Listener 直收指针事件）
+          _micTool(online),
           // 批次③：屏幕共享工具（P2P 会话专属）。
           // monitor = 共享本机屏幕（on 态再点即停止）；eye = 观看对端屏幕
           if (!target.startsWith('g:')) ...[
@@ -457,6 +496,8 @@ class _TransferPageState extends State<TransferPage> {
           const Spacer(),
           if (!online) const Badge('离线 · 不可用', kind: 'offb'),
         ]),
+        // 录音提示条：录制中计时 + 实时波形；上滑变取消态（红色）
+        if (_recording) ...[const SizedBox(height: 6), _recBar()],
         const SizedBox(height: 6),
         TextField(
           controller: inputCtl,
@@ -586,9 +627,198 @@ class _TransferPageState extends State<TransferPage> {
     }
   }
 
-  void _sendVoice() {
-    // 语音消息非批次②范围（基座无承载），demo 会话已撤不再触发
-    showAppToast(context, '语音消息暂未开放');
+  /// 录音按钮：按住录音手势（Listener 直收指针事件，不经手势竞技场——
+  /// down 开始录音后 move/up 仍派发给 down 时命中链上的本按钮）。
+  /// 录音中图标高亮；disabled 样式与 _tool 对齐
+  Widget _micTool(bool enabled) {
+    return Listener(
+      onPointerDown: enabled && !_recording ? (e) => _startRec() : null,
+      onPointerMove: _recording
+          ? (e) {
+              // 上滑超 60px 进入取消态（localPosition 相对按钮，向上为负）
+              if (e.localPosition.dy < -60 && !_recCancel) setState(() => _recCancel = true);
+            }
+          : null,
+      onPointerUp: _recording ? (e) => _finishRec() : null,
+      onPointerCancel: _recording ? (e) => _finishRec() : null,
+      child: Container(
+        width: 28, height: 28,
+        decoration: BoxDecoration(
+          color: _recording ? AppColors.accentBg : Colors.transparent,
+          borderRadius: BorderRadius.circular(7),
+        ),
+        child: Icon(
+          Icons.mic_none,
+          size: 16,
+          color: _recording ? AppColors.accent : (enabled ? AppColors.dim : AppColors.offDot),
+        ),
+      ),
+    );
+  }
+
+  /// 录音提示条：录制状态 + 计时 + 实时波形（降采样视图 ≤32 根）
+  Widget _recBar() {
+    final c = _recCancel ? Colors.red.shade700 : AppColors.accent;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: _recCancel ? Colors.red.withValues(alpha: .08) : AppColors.accentBg,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Row(children: [
+        Icon(_recCancel ? Icons.cancel_outlined : Icons.fiber_manual_record, size: 12, color: c),
+        const SizedBox(width: 8),
+        Text(_recCancel ? '松手取消录音' : '松手发送 · 上滑取消',
+            style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: c)),
+        const Spacer(),
+        _wave(_recWave.isEmpty ? [0] : _downsample(_recWave, 32), c),
+        const SizedBox(width: 10),
+        Text('$_recSecs″', style: mono(11, color: c)),
+      ]),
+    );
+  }
+
+  /// 开始录音（按住 mic）：权限检查 → wav 16k mono 落盘 voice-out/ →
+  /// 1s 计时（60s 上限自动发送）+ 250ms 振幅采样（dB -60..0 → 0-9）
+  Future<void> _startRec() async {
+    if (_recording) return;
+    final st = widget.state;
+    final rec = AudioRecorder();
+    // 麦克风权限：macOS 首次弹系统授权框；拒绝则提示去系统设置
+    if (!await rec.hasPermission()) {
+      await rec.dispose();
+      if (mounted) showAppToast(context, '未获麦克风权限，请在系统设置中允许');
+      return;
+    }
+    // 录音输出须持久化（历史气泡存 path，重启后播放有效）：dataDir/voice-out/
+    String dir;
+    try {
+      dir = '${await st.repo.dataDir()}${Platform.pathSeparator}voice-out';
+    } catch (e) {
+      await rec.dispose();
+      if (mounted) showAppToast(context, '基座未加载，无法录音');
+      return;
+    }
+    try {
+      await Directory(dir).create(recursive: true);
+      final out =
+          '$dir${Platform.pathSeparator}voice-${DateTime.now().millisecondsSinceEpoch}.wav';
+      await rec.start(
+          const RecordConfig(encoder: AudioEncoder.wav, sampleRate: 16000, numChannels: 1),
+          path: out);
+      _recPath = out;
+    } catch (e) {
+      await rec.dispose();
+      if (mounted) showAppToast(context, '录音启动失败：$e');
+      return;
+    }
+    if (!mounted) {
+      await rec.stop();
+      await rec.dispose();
+      return;
+    }
+    _recorder = rec;
+    _recTarget = target;
+    _recSecs = 0;
+    _recWave = [];
+    _recCancel = false;
+    _recording = true;
+    // 振幅采样流（~250ms）→ 0-9 归一化（只累计，不逐帧 setState 全量列表拷贝）
+    _ampSub = rec.onAmplitudeChanged(const Duration(milliseconds: 250)).listen((a) {
+      if (!mounted) return;
+      final lvl = ((a.current.clamp(-60.0, 0.0) + 60) / 60 * 9.99).floor().clamp(0, 9).toDouble();
+      setState(() => _recWave = [..._recWave, lvl]);
+    });
+    _recTimer = Timer.periodic(const Duration(seconds: 1), (t) {
+      if (!mounted) {
+        t.cancel();
+        return;
+      }
+      setState(() => _recSecs++);
+      if (_recSecs >= 60) _finishRec(); // 60s 上限：自动按已录内容发送
+    });
+    setState(() {});
+  }
+
+  /// 结束录音（松手）：cancel 态 / <1s 丢弃；否则发送。
+  /// 会话用 _recTarget 快照（录音中切换会话不串发）；失败 toast 对齐 _send 口径
+  Future<void> _finishRec() async {
+    final rec = _recorder;
+    final path = _recPath;
+    final tgt = _recTarget ?? target;
+    final cancel = _recCancel;
+    final secs = _recSecs;
+    final wave = _recWave;
+    _recorder = null;
+    _recPath = null;
+    _recTarget = null;
+    _recTimer?.cancel();
+    _recTimer = null;
+    await _ampSub?.cancel();
+    _ampSub = null;
+    if (!mounted) {
+      try { await rec?.stop(); await rec?.dispose(); } catch (_) {}
+      return;
+    }
+    setState(() {
+      _recording = false;
+      _recCancel = false;
+    });
+    if (rec == null || path == null) return;
+    String p = path;
+    try { p = await rec.stop() ?? path; } catch (_) {}
+    try { await rec.dispose(); } catch (_) {}
+    // 取消 / 过短（<1s）丢弃并清理录音文件
+    if (cancel || secs < 1) {
+      try { final f = File(p); if (await f.exists()) await f.delete(); } catch (_) {}
+      return;
+    }
+    final st = widget.state;
+    try {
+      // 发送端本地直落 out 气泡（chat_send_voice 不回显，同 _send 口径）
+      await st.addLiveMsg(tgt,
+          ChatMsg(k: 'voice', dir: 'out', sec: secs, wave: wave, path: p, t: _now()));
+      st.logger.user('msg.voice.send', fields: {'peer': tgt, 'secs': secs});
+      await st.repo.sendChatVoice(tgt, p, secs, [for (final w in wave) w.round()]);
+    } catch (e) {
+      st.logger.warn('chat', '语音发送失败：$e', fields: {'peer': tgt});
+      if (mounted) showAppToast(context, '发送失败：$e');
+    }
+  }
+
+  /// 播放/暂停语音气泡：单 AudioPlayer 实例，_playingPath 定位当前项；
+  /// 文件缺失（对端未发/本地清理）toast 引导，不造占位数据
+  Future<void> _playVoice(ChatMsg m) async {
+    final path = m.path;
+    if (path == null || !await File(path).exists()) {
+      if (mounted) showAppToast(context, '语音文件不存在或已清理');
+      return;
+    }
+    if (_playingPath == path) {
+      // 再点暂停 → 复位
+      await _player.stop();
+      if (mounted) setState(() => _playingPath = null);
+      return;
+    }
+    try {
+      await _player.stop();
+      if (!mounted) return;
+      setState(() => _playingPath = path);
+      await _player.play(DeviceFileSource(path));
+      // 播完由 onPlayerStateChanged 订阅复位；此处兜底（异常中断未发 completed）
+      if (mounted && _playingPath == path) setState(() => _playingPath = null);
+    } catch (_) {
+      if (mounted) {
+        setState(() => _playingPath = null);
+        showAppToast(context, '播放失败');
+      }
+    }
+  }
+
+  /// 波形降采样（协议 wave ≤32 项；均匀取点）
+  List<double> _downsample(List<double> w, int n) {
+    if (w.length <= n) return w;
+    return [for (var i = 0; i < n; i++) w[(i * w.length / n).floor()]];
   }
 
   /// 屏幕共享开关（批次③ AC-4 / 决议 4）：未共享 → 档位选择弹窗 → castProvide；

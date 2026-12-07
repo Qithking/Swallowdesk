@@ -35,22 +35,27 @@ class ShareChild {
   final String peer;
   final String? pid; // null = 分组虚拟子项
   final String uttl;
-  final int pct, used;
-  const ShareChild({required this.peer, this.pid, required this.uttl, required this.pct, required this.used});
+  /// 使用剩余比例 0..100；null = 无首用/未设置（MiniBar 不渲染，R4 不造数据）
+  final int? pct;
+  final int used;
+  const ShareChild({required this.peer, this.pid, required this.uttl, this.pct, required this.used});
 }
 
 class Share {
   final String proto, protoName, target, sttl;
-  final int spct;
+  /// 共享剩余比例 0..100；null = 不过期/未设置（MiniBar 不渲染，R4 不造数据）
+  final int? spct;
   final List<ShareChild> children;
-  const Share({required this.proto, required this.protoName, required this.target, required this.sttl, required this.spct, required this.children});
+  const Share({required this.proto, required this.protoName, required this.target, required this.sttl, this.spct, required this.children});
 }
 
 /// 消费端树行形状（设备页「连接设备」：设备 → 对端授权我的权限），
 /// 由 repository.grants() 的 GrantEntry 映射构造
 class GrantChild {
   final String proto, uttl, last;
-  final int pct, used;
+  /// 对端授权使用剩余比例 0..100；null = 无简报/未首用（MiniBar 不渲染，R4 不造数据）
+  final int? pct;
+  final int used;
   const GrantChild({required this.proto, required this.uttl, required this.pct, required this.used, required this.last});
 }
 
@@ -69,7 +74,9 @@ class ChatMsg {
   final int? pct, sec;
   final bool? done;
   final List<double>? wave;
-  const ChatMsg({required this.k, this.dir, this.who, this.tx, this.name, this.size, this.pct, this.done, this.t, this.emo, this.sec, this.wave, this.jobId});
+  /// 语音本地文件路径（ticket 06；气泡点击播放用，随历史持久化）
+  final String? path;
+  const ChatMsg({required this.k, this.dir, this.who, this.tx, this.name, this.size, this.pct, this.done, this.t, this.emo, this.sec, this.wave, this.jobId, this.path});
 
   /// 历史持久化（批次②决议 3：仅本地 shared_preferences，每会话上限 200 条）
   Map<String, Object?> toJson() => {
@@ -86,6 +93,7 @@ class ChatMsg {
         if (sec != null) 'sec': sec,
         if (wave != null) 'wave': wave,
         if (jobId != null) 'jobId': jobId,
+        if (path != null) 'path': path,
       };
   static ChatMsg fromJson(Map<String, Object?> j) => ChatMsg(
         k: j['k'] as String,
@@ -101,13 +109,14 @@ class ChatMsg {
         sec: j['sec'] as int?,
         wave: (j['wave'] as List<Object?>?)?.cast<double>(),
         jobId: j['jobId'] as String?,
+        path: j['path'] as String?,
       );
 
   /// 不可变拷贝（传输气泡进度/完成回填用；null 参数保持原值）
   ChatMsg copyWith({int? pct, bool? done, String? jobId}) => ChatMsg(
         k: k, dir: dir, who: who, tx: tx, name: name, size: size,
         pct: pct ?? this.pct, done: done ?? this.done, t: t, emo: emo,
-        sec: sec, wave: wave, jobId: jobId ?? this.jobId,
+        sec: sec, wave: wave, jobId: jobId ?? this.jobId, path: path,
       );
 }
 

@@ -104,16 +104,23 @@ fn poll_listen_ready(node: u64) -> serde_json::Value {
 
 // ---------- B 端测试转换器观测态（'static 泄漏指针） ----------
 
-/// rc 转换器观测：被控登记/帧流水/关闭（controlled_count = opens - closes）
+/// rc 转换器观测：被控登记/帧流水/关闭/被控会话号（controlled_count = opens - closes）
 struct RcObs {
     opens: Mutex<Vec<String>>,
     frames: Mutex<Vec<(u8, Vec<u8>)>>,
     closes: Mutex<Vec<String>>,
+    /// 被控会话号（body⑤ 主动发 CLOSE 帧用；open_fn 回调记录）
+    sids: Mutex<Vec<u64>>,
 }
 
 impl RcObs {
     fn new() -> Self {
-        Self { opens: Mutex::new(Vec::new()), frames: Mutex::new(Vec::new()), closes: Mutex::new(Vec::new()) }
+        Self {
+            opens: Mutex::new(Vec::new()),
+            frames: Mutex::new(Vec::new()),
+            closes: Mutex::new(Vec::new()),
+            sids: Mutex::new(Vec::new()),
+        }
     }
     /// 在控会话数（rc_state.controlled_count 同口径）
     fn controlled_count(&self) -> usize {
@@ -139,7 +146,7 @@ unsafe fn ctx_field(ctx_json: *const c_char, key: &str) -> String {
         .unwrap_or_default()
 }
 
-unsafe extern "C" fn b_rc_open(ud: *mut c_void, _session: u64, ctx_json: *const c_char) {
+unsafe extern "C" fn b_rc_open(ud: *mut c_void, session: u64, ctx_json: *const c_char) {
     let obs = unsafe { &*(ud as *const RcObs) };
     let peer = unsafe { ctx_field(ctx_json, "peer") };
     if peer.is_empty() {
@@ -147,6 +154,7 @@ unsafe extern "C" fn b_rc_open(ud: *mut c_void, _session: u64, ctx_json: *const 
     }
     let short = api::short_id_of(&peer).unwrap_or(peer.clone());
     obs.opens.lock().unwrap().push(short);
+    obs.sids.lock().unwrap().push(session);
 }
 
 unsafe extern "C" fn b_rc_data(ud: *mut c_void, _session: u64, kind: u8, _flags: u8, data: *const u8, len: u32) {
@@ -405,6 +413,29 @@ async fn recv_peer(
     evs
 }
 
+/// 收集指定对端的 ControlledLost 事件（ticket 02 断连感知专用过滤；
+/// 窗口时长即"1 秒内收口"验收口径的计时体现）
+async fn recv_lost(
+    rx: &mut tokio::sync::broadcast::Receiver<rc::RcEventDto>,
+    peer_tag: &str,
+    dur: Duration,
+) -> rc::RcEventDto {
+    let deadline = tokio::time::Instant::now() + dur;
+    loop {
+        match rx.try_recv() {
+            Ok(ref ev @ rc::RcEventDto::ControlledLost { ref peer }) if peer == peer_tag => {
+                return ev.clone()
+            }
+            Ok(_) => continue,
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                assert!(tokio::time::Instant::now() < deadline, "未在窗口内收 ControlledLost");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(e) => panic!("事件接收失败: {e}"),
+        }
+    }
+}
+
 /// 轮询等待观测态出现指定 kind 帧（回调线程异步落）
 async fn wait_kind(obs: &WatchObs, kind: u8, dur: Duration) {
     let deadline = tokio::time::Instant::now() + dur;
@@ -454,6 +485,7 @@ async fn rc_e2e_suite() {
     body_reverse_disconnect().await;
     body_gate_deny().await;
     body_v2_invalid_envelopes().await;
+    body_controlled_lost().await;
 }
 
 /// ① 全链路：A rc_control(B)（×2 幂等）→ 14 类事件发送 → B 收 14 帧 JSON 逐条
@@ -693,4 +725,48 @@ async fn body_v2_invalid_envelopes() {
     };
     assert_eq!(peer, &b.short);
     assert!(reason.contains("RC-005"), "实际 {reason}");
+}
+
+/// ⑤ 断连感知（ticket 02）：控制端 drain 感知会话结束上抛 ControlledLost{peer}。
+/// B（被控端）本地拆除被控会话（ffi_session_close：发 CLOSE 帧 + 关流，对齐
+/// rc_disconnect/q.shutdown 口径）→ A 收 CLOSE 帧立即 break 收口（不等 close_fn，
+/// 基座异步处理实测可晚于 1s）→ 1s 窗口收 ControlledLost。收口验证：会话表已清，
+/// rc_send_event 报 RC-002（观看窗后续输入静默停发）。EOF/mark_closed 路径与本地
+/// stop 防误报路径由 rc.rs 单测覆盖（e2e 无法模拟进程死的 OS 级断 fd：node_shutdown
+/// 后 swarm 停 poll、连接悬空等 idle timeout，窗口内无 EOF 传播）。
+async fn body_controlled_lost() {
+    let rc_obs: &'static RcObs = Box::leak(Box::new(RcObs::new()));
+    let b = link_ab("rc-lost", None, rc_obs).await;
+    let mut rx = rc::subscribe_rc_bus().unwrap();
+
+    rc::rc_control(b.short.clone()).await.unwrap();
+
+    // B 侧被控会话本地拆除（被控端"点断开"通知路径）
+    let sid = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(s) = rc_obs.sids.lock().unwrap().first().copied() {
+                break s;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "B 被控会话未登记");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::task::spawn_blocking(move || {
+        let reason = std::ffi::CString::new("一键断开").unwrap();
+        ffi::check(unsafe { ffi::ffi_session_close(sid, reason.as_ptr()) }, "ffi_session_close")
+            .unwrap();
+    })
+    .await
+    .unwrap();
+
+    // 1s 窗口收 ControlledLost{peer=B}（验收口径）
+    let lost = recv_lost(&mut rx, &b.short, Duration::from_secs(1)).await;
+    assert!(matches!(&lost, rc::RcEventDto::ControlledLost { peer } if peer == &b.short));
+
+    // 收口验证：会话表已清 → 后续发事件 RC-002
+    let err = rc::rc_send_event(b.short.clone(), r#"{"t":"mm","x":0.5,"y":0.25}"#.to_string())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("RC-002"), "实际 {err}");
 }

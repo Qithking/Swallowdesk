@@ -9,11 +9,11 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'api.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `cjson`, `cstr`, `dirs_fabric_dir`, `ensure_member_conn`, `event_trampoline`, `group_peers_load_from`, `group_peers_load`, `group_peers_save`, `json_call_act`, `json_call`, `member_snapshot`, `min_opt`, `new_registry`, `peer_addr_of`, `quad_dto`, `session_dto`, `short_of`, `spawn_task`, `status_dto`, `usage_ttl_opt`, `usage_views_of`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `EventBus`, `GroupPeerFile`, `GroupPeerRec`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`
+// These functions are ignored because they are not marked as `pub`: `brief_summary`, `cjson`, `cstr`, `dirs_fabric_dir`, `ensure_member_conn`, `event_trampoline`, `group_peers_load_from`, `group_peers_load`, `group_peers_save`, `json_call_act`, `json_call`, `member_snapshot`, `new_registry`, `peer_addr_of`, `quad_dto`, `rendezvous_addr_validate`, `rendezvous_load_from`, `session_dto`, `short_of`, `spawn_task`, `status_dto`, `usage_ttl_opt`, `usage_views_of`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `EventBus`, `GroupPeerFile`, `GroupPeerRec`, `RendezvousFile`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`
 // These functions are ignored (category: IgnoreBecauseExplicitAttribute): `grants_tree`, `group_entries_dto`, `group_members_dto`, `init_with_ports`, `node`, `out_stats_tree`, `peer_id_of_addr`, `shares_tree`, `short_id_of`, `use_stats_tree`
-// These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`, `new`, `publish`, `subscribe`
+// These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`, `default`, `new`, `publish`, `subscribe`
 
 /// 初始化基座节点（进程内自起，桌面端标准形态 R3）：data_dir 缺省 `~/.fabric`。
 /// alias = 本机设备别名（2026-12-03：identify agent_version 广播给其他设备；
@@ -144,6 +144,21 @@ Future<List<UseStatDto>> usageUseStats() =>
 Future<PeerUsageDto> usagePeerSummary({required String peerId}) =>
     RustLib.instance.api.crateApiUsagePeerSummary(peerId: peerId);
 
+/// 查询登记点地址（设置页展示；"" = 未设置）
+Future<String> getRendezvousAddr() =>
+    RustLib.instance.api.crateApiGetRendezvousAddr();
+
+/// 保存登记点地址（校验失败 Err 带 UI 可示提示；空串 = 清除；落盘后重启生效）
+Future<void> setRendezvousAddr({required String addr}) =>
+    RustLib.instance.api.crateApiSetRendezvousAddr(addr: addr);
+
+/// 应用数据目录（绑定层自管持久文件父目录；语音录音输出 voice-out/ 子目录）
+Future<String> getDataDir() => RustLib.instance.api.crateApiGetDataDir();
+
+/// 基座绑定层版本串（ffi_version 直读，形如 fabric-ffi vX.Y.Z abi=N；关于对话框展示）
+Future<String> getBindVersion() =>
+    RustLib.instance.api.crateApiGetBindVersion();
+
 /// 「创建分组」判定：组口令记录存在（cli issue_group_token 同口径）
 Future<bool> groupCreated() => RustLib.instance.api.crateApiGroupCreated();
 
@@ -219,7 +234,7 @@ Future<BigInt?> groupRemoveMember({
   targetShortId: targetShortId,
 );
 
-/// 消费端子行：按 proto 聚合的本端用量（跨 target 求和）
+/// 消费端子行：按 proto 聚合的本端用量（跨 target 求和）+ 对端授权简报 TTL 摘要
 class GrantChildDto {
   final String proto;
 
@@ -229,14 +244,32 @@ class GrantChildDto {
   /// 最近一次使用（Unix 秒）
   final BigInt lastAt;
 
+  /// 对端授权使用有效期（秒，自首用起；None = 对端未广播/未设置——空态兜底）
+  final BigInt? usageTtl;
+
+  /// 我方在对端条目上的首用墙钟 Unix 秒（None = 未首用或对端未广播）
+  final BigInt? usageStart;
+
+  /// 对端授权固化到期 Unix 秒（None = 不过期或对端未广播）
+  final BigInt? shareExpiresAt;
+
   const GrantChildDto({
     required this.proto,
     required this.used,
     required this.lastAt,
+    this.usageTtl,
+    this.usageStart,
+    this.shareExpiresAt,
   });
 
   @override
-  int get hashCode => proto.hashCode ^ used.hashCode ^ lastAt.hashCode;
+  int get hashCode =>
+      proto.hashCode ^
+      used.hashCode ^
+      lastAt.hashCode ^
+      usageTtl.hashCode ^
+      usageStart.hashCode ^
+      shareExpiresAt.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -245,7 +278,10 @@ class GrantChildDto {
           runtimeType == other.runtimeType &&
           proto == other.proto &&
           used == other.used &&
-          lastAt == other.lastAt;
+          lastAt == other.lastAt &&
+          usageTtl == other.usageTtl &&
+          usageStart == other.usageStart &&
+          shareExpiresAt == other.shareExpiresAt;
 }
 
 /// 设备页消费端树节点：我连接的设备 → 该端资源在本端的记账事实
@@ -654,8 +690,11 @@ class ShareChildDto {
   /// 设备代码（快照解析；离线对端回退 sha 派生）
   final String shortId;
 
-  /// 使用有效期（秒，自首用起）；None = 未设置（剩余倒计时为运行态，不暴露）
+  /// 使用有效期（秒，自首用起）；None = 未设置
   final BigInt? usageTtl;
+
+  /// 该端首用墙钟 Unix 秒（首用表读面；None = 未首用，倒计时未起算）
+  final BigInt? usageStart;
 
   /// 该端对我方资源的累计使用次数（peer_summary as_source，按端聚合口径）
   final BigInt used;
@@ -664,12 +703,17 @@ class ShareChildDto {
     required this.peerId,
     required this.shortId,
     this.usageTtl,
+    this.usageStart,
     required this.used,
   });
 
   @override
   int get hashCode =>
-      peerId.hashCode ^ shortId.hashCode ^ usageTtl.hashCode ^ used.hashCode;
+      peerId.hashCode ^
+      shortId.hashCode ^
+      usageTtl.hashCode ^
+      usageStart.hashCode ^
+      used.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -679,6 +723,7 @@ class ShareChildDto {
           peerId == other.peerId &&
           shortId == other.shortId &&
           usageTtl == other.usageTtl &&
+          usageStart == other.usageStart &&
           used == other.used;
 }
 
@@ -689,12 +734,16 @@ class ShareDto {
 
   /// 共享到期 Unix 秒；None = 不过期（组内取最早非空，保守展示）
   final BigInt? shareExpiresAt;
+
+  /// 组内最早到期条目的共享有效期秒（与 share_expires_at 配对计算剩余进度；None = 不过期）
+  final BigInt? shareTtl;
   final List<ShareChildDto> children;
 
   const ShareDto({
     required this.proto,
     required this.target,
     this.shareExpiresAt,
+    this.shareTtl,
     required this.children,
   });
 
@@ -703,6 +752,7 @@ class ShareDto {
       proto.hashCode ^
       target.hashCode ^
       shareExpiresAt.hashCode ^
+      shareTtl.hashCode ^
       children.hashCode;
 
   @override
@@ -713,6 +763,7 @@ class ShareDto {
           proto == other.proto &&
           target == other.target &&
           shareExpiresAt == other.shareExpiresAt &&
+          shareTtl == other.shareTtl &&
           children == other.children;
 }
 

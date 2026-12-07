@@ -3,10 +3,12 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'data.dart';
+import 'hotkeys.dart';
 import 'icons.dart';
 import 'logger.dart';
 import 'pages/device_page.dart';
@@ -89,6 +91,8 @@ class AppState extends ChangeNotifier {
   // 批次②：会话域（气泡数据源 = 各会话键位下的消息列表；key = 设备 shortId）
   Map<String, List<ChatMsg>> liveMsgs = {};
   String recvDirPath = '~/Downloads/Swallowdesk';
+  /// 登记点 rendezvous 地址（ticket 05；绑定层 rendezvous.toml 真相源，空 = 未设置仅 mDNS）
+  String rdzAddr = '';
   final Set<String> _histLoaded = {}; // 会话历史懒装载标记
   // 批次④：设备页双树（源端权限 shares / 消费端授权 grants），事件桥联动重拉
   List<ShareEntry> shares = const [];
@@ -106,6 +110,16 @@ class AppState extends ChangeNotifier {
   /// 当前日志目录（设置页「日志」分区显示与切换用；与 logger.storage 保持同步）
   String logDirPath = defaultLogDir();
   void commit() => notifyListeners();
+
+  /// 打开设备会话窗（ticket 01：AUTH 后/设备页入口跳转）：
+  /// 切传输页 + 定位目标会话 + 懒装载本地历史；离线设备由传输页
+  /// 现有口径呈现（离线徽章 + 输入禁用，历史可看）
+  void openChatSession(String shortId) {
+    page = 1; // 传输页（_navItems 首页/传输/设备… 的 index 1）
+    chatTarget = shortId;
+    ensureHistory(shortId);
+    commit();
+  }
 
   /// 分组域刷新（批次⑤）：我的分组 + 连接分组清单；demoMode 跳过（页面走「基座未加载」空态）
   Future<void> refreshGroups() async {
@@ -320,6 +334,17 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  /// 更改登记点地址（ticket 05）：绑定层 rendezvous.toml 持久化（0600），重启生效；
+  /// 空串 = 清除（回退仅 mDNS）。校验失败（格式非法）由此上抛给设置页 toast 展示
+  Future<void> changeRendezvous(String addr) async {
+    if (demoMode) throw StateError('基座未加载');
+    // 校验/写盘失败在改本地态之前抛出，避免 UI 显示与基座实际值脱节
+    await repo.setRendezvousAddr(addr);
+    rdzAddr = addr;
+    commit();
+    logger.user('rendezvous.set', fields: {'addr': addr.isEmpty ? '(cleared)' : addr});
+  }
+
   /// 批次④：设备页双树重拉（基座源；事件桥与页面动作完成后调用）
   Future<void> refreshDeviceTree() async {
     if (demoMode) return;
@@ -335,6 +360,12 @@ class AppState extends ChangeNotifier {
 
 /// 全局 Navigator key：事件桥回调等"树外 context"场景经此定位 Overlay 弹 toast
 final GlobalKey<NavigatorState> _navKey = GlobalKey<NavigatorState>();
+
+/// ticket 07：全局快捷键装配器（呼出主窗 = show + focus；设置页修改绑定共用此实例）
+final globalHotkeys = GlobalHotkeys(onReveal: () async {
+  await windowManager.show();
+  await windowManager.focus();
+});
 
 const _navItems = [
   (label: '首页', icon: 'monitor'),
@@ -364,6 +395,9 @@ void main() async {
         windowButtonVisibility: false);
     await windowManager.show();
   });
+  // ticket 07：全局快捷键装配（绑定持久化 sp，注册失败仅日志不阻断启动，
+  // 冲突反馈在设置页修改路径）
+  await globalHotkeys.init(onError: (msg) => debugPrint('[hotkey] $msg'));
   runApp(const SwallowdeskApp());
 }
 
@@ -456,6 +490,12 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
       } catch (e) {
         state.logger.warn('backend', '接收目录恢复失败：$e');
       }
+      // ticket 05：登记点地址恢复（绑定层 rendezvous.toml 真相源，无需 sp 覆盖；失败不阻断）
+      try {
+        state.rdzAddr = await repo.rendezvousAddr();
+      } catch (e) {
+        state.logger.warn('backend', '登记点地址恢复失败：$e');
+      }
       // 批次②：会话域事件桥（聊天/传输，演示源空流禁止订阅）
       _bridgeChat(repo);
       _bridgeTransfer(repo);
@@ -534,8 +574,19 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
     final t =
         '${n.hour.toString().padLeft(2, '0')}:${n.minute.toString().padLeft(2, '0')}';
     // 会话收发记录点只记元数据（spec：消息正文严禁入日志，不记 e.text）
-    state.logger.user('msg.recv', fields: {'peer': e.from});
-    state.addLiveMsg(e.from, ChatMsg(k: 'text', dir: 'in', tx: e.text, t: t));
+    state.logger.user('msg.recv', fields: {'peer': e.from, 'kind': e.kind});
+    // ticket 06：语音消息（元帧 + 分片，绑定层已按传输目录落盘）→ voice 气泡
+    final m = e.kind == 'voice'
+        ? ChatMsg(
+            k: 'voice',
+            dir: 'in',
+            t: t,
+            sec: e.durSecs,
+            wave: e.wave.map((w) => w.toDouble()).toList(),
+            path: e.voicePath.isEmpty ? null : e.voicePath,
+          )
+        : ChatMsg(k: 'text', dir: 'in', tx: e.text, t: t);
+    state.addLiveMsg(e.from, m);
   }
 
   /// 传输流桥接（批次② AC-3）：事件 → 会话气泡定位/更新。
@@ -720,6 +771,7 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    globalHotkeys.dispose(); // ticket 07：退出注销全局热键（进程退出 OS 回收兜底）
     super.dispose();
   }
 
@@ -899,7 +951,7 @@ class _AppShellState extends State<AppShell> {
         MouseRegion(
           cursor: SystemMouseCursors.click,
           child: GestureDetector(
-            onTap: () => showAppToast(context, 'Swallowdesk · 基于 PeerFabric 基座'),
+            onTap: () => _showAbout(context, state),
             child: Container(
               height: 40,
               padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -915,6 +967,80 @@ class _AppShellState extends State<AppShell> {
       ]),
     );
   }
+
+  /// 关于对话框（ticket 08）：应用版本（pubspec 经原生打包注入，package_info 读取）
+  /// + 基座构建信息（ffi_version 直读）+ 协议清单（protoOptions 同源）+ 开源致谢；
+  /// 基座未加载时版本行提示不造数据。
+  Future<void> _showAbout(BuildContext context, AppState state) async {
+    final pkg = await PackageInfo.fromPlatform();
+    String bind;
+    try {
+      bind = await state.repo.bindVersion();
+    } catch (_) {
+      bind = '基座未加载';
+    }
+    if (!context.mounted) return;
+    await showAppDialog<void>(
+      context,
+      builder: (dctx) => Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const DlgHead('关于 Swallowdesk',
+              desc: '基于 PeerFabric 基座的点对点协同桌面端；消息、语音、文件均为对端直连，不上传任何服务器。'),
+          const SizedBox(height: 14),
+          _aboutRow('版本', '${pkg.version} (${pkg.buildNumber})'),
+          const SizedBox(height: 6),
+          _aboutRow('基座', bind),
+          const SizedBox(height: 14),
+          const Text('协议目录', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+          const SizedBox(height: 6),
+          // 协议清单同源：直接引用 data.dart protoOptions（与设备页/统计页同一常量）
+          Container(
+            constraints: const BoxConstraints(maxHeight: 200),
+            decoration: BoxDecoration(color: AppColors.panel2, borderRadius: BorderRadius.circular(8)),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              child: Column(children: [
+                for (final (name, cap) in protoOptions)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 3),
+                    child: Row(children: [
+                      Expanded(child: Text(name, style: const TextStyle(fontSize: 12))),
+                      Text(cap, style: mono(11, color: AppColors.faint)),
+                    ]),
+                  ),
+              ]),
+            ),
+          ),
+          const SizedBox(height: 14),
+          const Text('开源致谢', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+          const SizedBox(height: 4),
+          Text(
+            'Flutter · Rust · PeerFabric · flutter_rust_bridge · window_manager · shared_preferences · '
+            'file_selector · hotkey_manager · record · audioplayers · package_info_plus · '
+            'Noto Sans SC · JetBrains Mono',
+            style: TextStyle(fontSize: 11, height: 1.6, color: AppColors.dim),
+          ),
+          const SizedBox(height: 16),
+          Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+            ActButton('关闭', onTap: () => Navigator.pop(dctx)),
+          ]),
+        ],
+      ),
+    );
+  }
+
+  /// 关于对话框标签行（标签定宽对齐，值用等宽字体）
+  Widget _aboutRow(String label, String value) => Row(
+        children: [
+          SizedBox(
+            width: 44,
+            child: Text(label, style: TextStyle(fontSize: 12, color: AppColors.dim)),
+          ),
+          Text(value, style: mono(12)),
+        ],
+      );
 
   Widget _navBtn(BuildContext context, int i) {
     final it = _navItems[i];

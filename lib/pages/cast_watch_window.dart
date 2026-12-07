@@ -76,6 +76,8 @@ class _CastWatchWindowState extends State<CastWatchWindow> with SingleTickerProv
   bool _rcOk = false;
   StreamSubscription<CastFrameView>? _framesSub;
   StreamSubscription<CastEventView>? _eventsSub;
+  /// rc 控制会话事件（ticket 02）：对端断开通知 controlledLost → 立即收口
+  StreamSubscription<RcEventView>? _rcSub;
   late final Ticker _ticker;
   /// 图像区域 RenderBox 定位 + 帧固有尺寸（坐标归一化输入）
   final _imgKey = GlobalKey();
@@ -139,6 +141,17 @@ class _CastWatchWindowState extends State<CastWatchWindow> with SingleTickerProv
     repo.castScreens().then((s) {
       if (mounted) setState(() => _screens = s);
     }).catchError((Object e) {});
+    // rc 控制会话断连感知（ticket 02）：被控端点断开/一键断开/退出 → 基座
+    // ControlledLost → 1 秒内 toast + 收口 _rcOk（后续输入静默停发）。
+    // 仅 _rcOk 时提示：发送失败路径已提示过则静默，双向去重防双重提示
+    _rcSub = repo.rcEvents().listen((e) {
+      if (e.kind == 'controlledLost' && e.peer == widget.shortId && _rcOk && mounted) {
+        _rcOk = false;
+        // 对端断开记录点（错误路径 warn）
+        widget.state.logger.warn('rc', '远控被对端断开', fields: {'peer': widget.shortId});
+        showAppToast(context, '对方已断开远控，控制已结束');
+      }
+    });
     _ticker = createTicker((_) {
       // 帧脏 or 质量文案变化（fps/码率/延迟任一更新）才重建，避免 60fps 空转
       if (mounted && (_dirty || _meter.label != _lastQualityLabel)) {
@@ -166,6 +179,7 @@ class _CastWatchWindowState extends State<CastWatchWindow> with SingleTickerProv
     _ticker.dispose();
     _framesSub?.cancel();
     _eventsSub?.cancel();
+    _rcSub?.cancel();
     super.dispose();
   }
 

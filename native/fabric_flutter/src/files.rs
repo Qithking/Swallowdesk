@@ -91,8 +91,8 @@ pub fn default_recv_dir() -> PathBuf {
     home.join("Downloads").join("Swallowdesk")
 }
 
-/// 当前接收目录快照
-fn recv_dir_now() -> PathBuf {
+/// 当前接收目录快照（chat 语音落盘同用，ticket 06）
+pub(crate) fn recv_dir_now() -> PathBuf {
     RECV_DIR
         .get()
         .map(|l| l.lock().unwrap().clone())
@@ -524,4 +524,27 @@ fn next_id(prefix: &str) -> String {
         .unwrap_or_default()
         .as_nanos();
     format!("{prefix}:{n:x}-{}", ID_SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
+// ---------- 接收目录（ticket 04 默认值链路测试） ----------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RECV_DIR 为 OnceLock 单向注入，合并串行单测避免并行测试相互污染：
+    /// 默认值 = HOME 绝对路径展开（非 ~ 字面量，与 UI 占位对齐口径）+ set→get 即时生效
+    #[test]
+    fn recv_dir_default_and_set_get() {
+        let d = default_recv_dir();
+        assert!(d.is_absolute(), "默认目录须为绝对路径: {d:?}");
+        if let Ok(home) = std::env::var("HOME") {
+            assert_eq!(d, PathBuf::from(home).join("Downloads").join("Swallowdesk"));
+        }
+        if RECV_DIR.get().is_none() {
+            assert_eq!(get_recv_dir().unwrap(), d.to_string_lossy());
+        }
+        init_recv_dir(PathBuf::from("/tmp/fabric-ffi-test-recv"));
+        assert_eq!(get_recv_dir().unwrap(), "/tmp/fabric-ffi-test-recv");
+    }
 }

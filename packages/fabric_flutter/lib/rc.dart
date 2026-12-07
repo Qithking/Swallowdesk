@@ -58,4 +58,12 @@ sealed class RcEventDto with _$RcEventDto {
     /// 错误描述（RC-004 + 引导文案）
     required String message,
   }) = RcEventDto_InjectError;
+
+  /// 控制端视角：被控端已断开本控制会话（对端 CLOSE / 连接断开；观看窗
+  /// 立即收口 rcCtl，对齐 cast watchEnded 口径。本地 rc_stop_control 不发——
+  /// 那是用户主动行为，drain 退出时表中已无登记可区分）
+  const factory RcEventDto.controlledLost({
+    /// 被控端设备代码
+    required String peer,
+  }) = RcEventDto_ControlledLost;
 }

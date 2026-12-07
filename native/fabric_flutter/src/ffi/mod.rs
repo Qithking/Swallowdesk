@@ -107,6 +107,7 @@ extern "C" {
     pub fn ffi_sweep_expired(node: u64, out: *mut c_char, cap: usize) -> i32;
     pub fn ffi_add_credential(node: u64, in_json: *const c_char) -> i32;
     pub fn ffi_allow_entries(node: u64, out: *mut c_char, cap: usize) -> i32;
+    pub fn ffi_allow_usage_starts(node: u64, out: *mut c_char, cap: usize) -> i32;
     pub fn ffi_allow_add(node: u64, in_json: *const c_char) -> i32;
     pub fn ffi_allow_revoke(node: u64, in_json: *const c_char, out: *mut c_char, cap: usize) -> i32;
     pub fn ffi_allow_renew(node: u64, in_json: *const c_char, out: *mut c_char, cap: usize) -> i32;

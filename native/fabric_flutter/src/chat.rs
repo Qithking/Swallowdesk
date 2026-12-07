@@ -37,11 +37,37 @@ const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct ChatMsgEvent {
     /// 发送方设备代码（short id）
     pub from: String,
-    /// 原文（不转义不加工）
+    /// 原文（语音 = "[语音]" 兜底文案，供旧版对端/降级显示）
     pub text: String,
     /// 发送方时间戳（Unix 毫秒）
     pub ts: i64,
+    /// 消息种类（ticket 06）："text" / "voice"
+    pub kind: String,
+    /// 语音时长（秒；文本恒 0）
+    pub dur_secs: u32,
+    /// 语音落盘绝对路径（接收端按传输目录口径落盘；文本恒空串）
+    pub voice_path: String,
+    /// 语音波形振幅 0-9（发送端录音采集，随元帧透传；文本空集）
+    pub wave: Vec<u8>,
 }
+
+/// 语音消息元数据（信封 voice 字段；ticket 06）
+#[derive(Debug, Clone)]
+pub(crate) struct VoiceMeta {
+    /// 时长（秒）
+    pub dur: u32,
+    /// 音频总字节数（分片收流边界）
+    pub bytes: u64,
+    /// 落盘文件名（voice-<nanos:x>-<seq>.wav，msgId 唯一段防冲突）
+    pub name: String,
+    /// 波形振幅 0-9（≤32 项）
+    pub wave: Vec<u8>,
+}
+
+/// 语音单条上限（60s 上限下 wav 16k mono ≈ 2MB，留余量防异常超长录音）
+const VOICE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// 音频分片帧大小（单帧 ≤ 64KB，远低于基座 1MiB 帧上限）
+const VOICE_CHUNK: usize = 64 * 1024;
 
 /// 消息事件总线（进程级：本端 api 与对端拨入转换器共用，from 字段区分来源）
 static CHAT_BUS: OnceLock<Bus<ChatMsgEvent>> = OnceLock::new();
@@ -60,6 +86,9 @@ pub(crate) struct SessionQueue {
     closed: AtomicBool,
     /// 生产者通知
     notify: tokio::sync::Notify,
+    /// 发送互斥（ticket 06）：语音 = 元帧 + 多分片帧序列，须与文本帧串行，
+    /// 防文本帧插入分片间破坏接收端收流状态机
+    pub(crate) tx_lock: tokio::sync::Mutex<()>,
 }
 
 impl SessionQueue {
@@ -69,6 +98,7 @@ impl SessionQueue {
             rx: Mutex::new(VecDeque::new()),
             closed: AtomicBool::new(false),
             notify: tokio::sync::Notify::new(),
+            tx_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -241,20 +271,91 @@ unsafe extern "C" fn chat_in_close(ud: *mut c_void, session: u64, _err: *const c
     }
 }
 
-/// 读循环：DATA→信封→消息总线；CLOSE/EOM/EOF 结束会话；非法信封违规计数
+/// 读循环：DATA→信封→消息总线；语音消息 = 元帧 + 分片帧序列（ticket 06），
+/// 元帧声明字节数，收满即落盘发布；CLOSE/EOM/EOF 结束会话；非法信封违规计数
 /// （累计 3 次断连 FR-SESS-04）。governance=false（拨号方向，无治理面）解析失败
 /// 直接结束会话；true（拨入方向）超限经 report_violation 断连。
 async fn pump_loop(peer: &str, q: &SessionQueue, governance: bool) {
+    // 语音收流中（元帧已至，等待后续分片帧收满 bytes；元帧 ts 一并保存）
+    let mut voice_rx: Option<(VoiceMeta, Vec<u8>, i64)> = None;
     loop {
         let Some((kind, flags, payload)) = q.pop().await else {
             return; // EOF（close_fn 已触发）= 会话结束
         };
         match kind {
             KIND_DATA => {
+                // 语音收流态：所有 DATA 帧都是音频分片（发送互斥保证帧序）
+                if let Some((meta, buf, _ts)) = voice_rx.as_mut() {
+                    buf.extend_from_slice(&payload);
+                    if buf.len() as u64 > meta.bytes {
+                        // 超声明字节数 = 协议破坏，按违规处理
+                        voice_rx = None;
+                        let ok = if governance {
+                            let reason = cstr("chat 语音分片超长").expect("固定文案无 NUL");
+                            let rc =
+                                unsafe { ffi::ffi_session_report_violation(q.session_raw(), reason.as_ptr()) };
+                            rc == 1
+                        } else {
+                            false
+                        };
+                        if ok {
+                            q.shutdown("chat 语音分片超长断连（FR-SESS-04）").await;
+                        }
+                        if !governance {
+                            return; // 拨号方向直接结束
+                        }
+                        continue;
+                    }
+                    if buf.len() as u64 == meta.bytes {
+                        let (meta, buf, ts) = voice_rx.take().unwrap();
+                        let path = save_voice(&meta.name, &buf);
+                        chat_bus().publish(ChatMsgEvent {
+                            from: peer.to_string(),
+                            text: "[语音]".into(),
+                            ts,
+                            kind: "voice".into(),
+                            dur_secs: meta.dur,
+                            voice_path: path,
+                            wave: meta.wave,
+                        });
+                    }
+                    if flags & FLAG_EOM != 0 {
+                        return; // EOM = 会话结束（PF v1.6 §8.7.1）
+                    }
+                    continue;
+                }
                 // 消息送达（EOM 帧的 payload 也是最后一条消息，先送达再结束）
                 match parse_msg(&payload) {
-                    Ok((text, ts)) => {
-                        chat_bus().publish(ChatMsgEvent { from: peer.to_string(), text, ts });
+                    Ok((text, ts, voice)) => {
+                        if let Some(meta) = voice {
+                            // 语音元帧：转入收流态，等待后续分片帧（bytes=0 视为空语音直接发布）
+                            if meta.bytes == 0 {
+                                let path = save_voice(&meta.name, &[]);
+                                chat_bus().publish(ChatMsgEvent {
+                                    from: peer.to_string(),
+                                    text: "[语音]".into(),
+                                    ts,
+                                    kind: "voice".into(),
+                                    dur_secs: meta.dur,
+                                    voice_path: path,
+                                    wave: meta.wave,
+                                });
+                            } else {
+                                // 先取容量再移交所有权（避免 clone）
+                                let cap = meta.bytes as usize;
+                                voice_rx = Some((meta, Vec::with_capacity(cap), ts));
+                            }
+                        } else {
+                            chat_bus().publish(ChatMsgEvent {
+                                from: peer.to_string(),
+                                text,
+                                ts,
+                                kind: "text".into(),
+                                dur_secs: 0,
+                                voice_path: String::new(),
+                                wave: Vec::new(),
+                            });
+                        }
                     }
                     Err(()) => {
                         if governance {
@@ -278,6 +379,19 @@ async fn pump_loop(peer: &str, q: &SessionQueue, governance: bool) {
             KIND_CLOSE => return, // 对端 CLOSE = 会话结束
             _ => {}               // Ack/Ping/Meta chat v1 不处理，忽略
         }
+    }
+}
+
+/// 语音落盘（接收端，按传输目录口径）：recv_dir/<name>；目录未创建先建；
+/// 失败返回空串（事件照发，path 空 = 播放不可用，气泡降级显示时长）
+fn save_voice(name: &str, data: &[u8]) -> String {
+    let dst = crate::files::recv_dir_now().join(name);
+    if let Some(p) = dst.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    match std::fs::write(&dst, data) {
+        Ok(()) => dst.to_string_lossy().to_string(),
+        Err(_) => String::new(),
     }
 }
 
@@ -333,55 +447,177 @@ pub fn chat_has_session(short_id: String) -> anyhow::Result<bool> {
     Ok(chat_state()?.has_session(&short_id))
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 语音元帧信封 roundtrip：编码 → 解码全字段还原（ticket 06 验收④协议层）
+    #[test]
+    fn voice_envelope_roundtrip() {
+        let meta = VoiceMeta {
+            dur: 12,
+            bytes: 384_000,
+            name: "voice-19a2b3c-7.wav".into(),
+            wave: vec![0, 3, 7, 9, 5, 1],
+        };
+        let payload = encode_voice_envelope("msg:abc-1", 1733500000000, &meta);
+        let (text, ts, voice) = parse_msg(&payload).expect("合法信封");
+        assert_eq!(text, "[语音]"); // 兜底文案随信封保留
+        assert_eq!(ts, 1733500000000);
+        let v = voice.expect("voice 字段识别");
+        assert_eq!(v.dur, 12);
+        assert_eq!(v.bytes, 384_000);
+        assert_eq!(v.name, "voice-19a2b3c-7.wav");
+        assert_eq!(v.wave, vec![0, 3, 7, 9, 5, 1]);
+    }
+
+    /// 文本信封无 voice 字段 → None（旧消息形状不受影响）
+    #[test]
+    fn plain_text_envelope_has_no_voice() {
+        let payload = encode_payload("msg:t-1", 42, "hello");
+        let (text, ts, voice) = parse_msg(&payload).expect("合法信封");
+        assert_eq!((text.as_str(), ts), ("hello", 42));
+        assert!(voice.is_none());
+    }
+
+    /// 分片收流状态机：元帧 → 2 分片 → 收满落盘发布 voice 事件（path 文件内容 = 分片拼接）
+    #[tokio::test]
+    async fn voice_rx_state_machine_saves_file() {
+        // 与 files.rs 接收目录测试共用临时目录（OnceLock 单向注入，先到先定；
+        // 文件名含纳秒唯一，双方互不冲突且不污染用户 Downloads）
+        crate::files::init_recv_dir(std::path::PathBuf::from("/tmp/fabric-ffi-test-recv"));
+        let mut rx = subscribe_chat_bus().expect("总线订阅");
+        let q = SessionQueue::new();
+        let audio: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let meta = VoiceMeta {
+            dur: 3,
+            bytes: audio.len() as u64,
+            name: format!("voice-test-{}.wav", std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()),
+            wave: vec![9, 4],
+        };
+        q.push(KIND_DATA, 0, &encode_voice_envelope("msg:rx-1", 1733500000001, &meta));
+        let (a, b) = audio.split_at(60_000);
+        q.push(KIND_DATA, 0, a);
+        q.push(KIND_DATA, 0, b);
+        q.push(KIND_DATA, 0, &encode_payload("msg:rx-2", 1733500000002, "hi")); // 收满后的后续文本
+        q.push(KIND_CLOSE, 0, b"");
+        // 测试进程无 init 装配的 RT Handle，直接用测试自身的 tokio runtime
+        tokio::spawn(async move { pump_loop("P_A", &q, false).await; });
+        let mut voice_ev = None;
+        let mut text_ev = None;
+        for _ in 0..2 {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .expect("事件超时")
+                .expect("总线未关闭");
+            if ev.kind == "voice" && voice_ev.is_none() {
+                voice_ev = Some(ev);
+            } else if ev.kind == "text" {
+                text_ev = Some(ev);
+            }
+        }
+        let ev = voice_ev.expect("voice 事件未发布");
+        assert_eq!(ev.from, "P_A");
+        assert_eq!(ev.dur_secs, 3);
+        assert_eq!(ev.wave, vec![9, 4]);
+        assert_eq!(ev.ts, 1733500000001);
+        assert!(!ev.voice_path.is_empty(), "落盘失败 path 为空");
+        let saved = std::fs::read(&ev.voice_path).expect("落盘文件可读");
+        assert_eq!(saved, audio, "落盘内容 = 分片拼接");
+        assert!(text_ev.is_some(), "收满后的文本帧正常解析发布");
+    }
+}
+
 /// 发送一条聊天文本（复用既有会话，含对端拨入的；否则反查地址拨号建会话）
 pub async fn chat_send(short_id: String, text: String) -> anyhow::Result<String> {
     let state = chat_state()?;
-    // 快路径：会话已在（对端拨入或此前拨出的）；guard 先释放（跨 await 非 Send）
-    let existing = state.sessions.lock().unwrap().get(&short_id).cloned();
-    if let Some(q) = existing {
-        return send_via(&q, &text).await;
-    }
-    // 拨号路径（串行化防并发双拨产生双会话）；双检防等待期间另一请求已建会话
-    let _guard = state.dial_guard.lock().await;
-    let existing = state.sessions.lock().unwrap().get(&short_id).cloned();
-    if let Some(q) = existing {
-        return send_via(&q, &text).await;
-    }
-    let node = node()?;
-    let addr = peer_addr_of(node, &short_id, DIAL_TIMEOUT).await?;
-    let q = Arc::new(SessionQueue::new());
-    // Pumped：帧可在 open_tunnel 返回前到达 → 回调 ud 先行装配
-    // （ud = Arc 托管引用 +1，close_fn 首次触发时释放；进程级兜底不注销）
-    let ud = Arc::into_raw(q.clone()) as *mut SessionQueue as *mut c_void as usize;
-    let cbs = SessionDataCbs { data_fn: Some(chat_out_data), close_fn: Some(chat_out_close) };
-    let (a, p, t) = (cstr(&addr)?, cstr(CHAT_PROTO)?, cstr("*")?);
-    // last_error 是线程局部：须在产生 rc 的同线程取回（spawn_blocking 跨线程读恒为空）；
-    // 句柄在闭包内声明并返回带出（u64 是 Copy，外层变量经 move 捕获的是副本，写不回去）
-    let (rc, last, sess) = tokio::task::spawn_blocking(move || unsafe {
-        let mut sess = 0u64;
-        let rc = ffi::ffi_open_tunnel(
-            node, a.as_ptr(), p.as_ptr(), t.as_ptr(),
-            DIAL_TIMEOUT.as_millis() as u64, cbs, ud as *mut c_void, &mut sess,
-        );
-        (rc, ffi::last_error(), sess)
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!("chat 拨号任务失败: {e}"))?;
-    anyhow::ensure!(rc == 0, "chat 拨号失败: rc={rc}（{last}）");
-    q.session.store(sess, Ordering::SeqCst);
-    state.sessions.lock().unwrap().insert(short_id.clone(), q.clone());
-    // 出站读循环：退出（CLOSE/EOM/EOF）清会话表；无治理面
-    let st = state.clone();
-    let peer = short_id.clone();
-    let pump_q = q.clone();
-    crate::api::spawn_task(async move {
-        pump_loop(&peer, &pump_q, false).await;
-        st.sessions.lock().unwrap().remove(&peer);
-    });
+    let q = ensure_session(&state, &short_id).await?;
+    let _tx = q.tx_lock.lock().await;
     send_via(&q, &text).await
 }
 
-/// 经既有会话发一条消息（每条独立 DATA 帧不带 EOM，长会话语义）
+/// 发送一条语音消息（ticket 06）：本地 wav 文件读入 → 元帧（时长/字节数/文件名/
+/// 波形）+ 64KB 分片帧序列。tx_lock 与文本发送互斥，保证元帧+分片原子不被文本插队。
+/// 返回 msgId（UI 侧本地回显气泡用，同 chat_send 不经事件流）
+pub async fn chat_send_voice(
+    short_id: String,
+    wav_path: String,
+    dur_secs: u32,
+    wave: Vec<u8>,
+) -> anyhow::Result<String> {
+    // 本地文件读入（上限校验防异常超长录音挤占会话）
+    let audio = tokio::fs::read(&wav_path)
+        .await
+        .map_err(|e| anyhow::anyhow!("语音文件读取失败: {e}"))?;
+    anyhow::ensure!(
+        !audio.is_empty() && audio.len() as u64 <= VOICE_MAX_BYTES,
+        "语音文件为空或超出上限 {VOICE_MAX_BYTES} 字节"
+    );
+    anyhow::ensure!(wave.len() <= 32, "波形数据超出 32 项上限");
+
+    let state = chat_state()?;
+    let q = ensure_session(&state, &short_id).await?;
+    let _tx = q.tx_lock.lock().await;
+    let msg_id = next_id("msg");
+    // 文件名 = voice-<msgId 唯一段>.wav（msgId 含纳秒+序号全局唯一，落盘零冲突）
+    let name = format!("voice-{}.wav", msg_id.trim_start_matches("msg:"));
+    let meta = VoiceMeta { dur: dur_secs, bytes: audio.len() as u64, name, wave };
+    q.write(KIND_DATA, 0, &encode_voice_envelope(&msg_id, now_millis(), &meta)).await?;
+    for chunk in audio.chunks(VOICE_CHUNK) {
+        q.write(KIND_DATA, 0, chunk).await?;
+    }
+    Ok(msg_id)
+}
+
+/// 会话就绪（快路径 → dial_guard 串行拨号 → 双检；chat_send/chat_send_voice 共用）
+async fn ensure_session(state: &Arc<ChatState>, short_id: &str) -> anyhow::Result<Arc<SessionQueue>> {
+        let existing = state.sessions.lock().unwrap().get(short_id).cloned();
+        if let Some(q) = existing {
+            return Ok(q);
+        }
+        let _guard = state.dial_guard.lock().await;
+        let existing = state.sessions.lock().unwrap().get(short_id).cloned();
+        if let Some(q) = existing {
+            return Ok(q);
+        }
+        let node = node()?;
+        let addr = peer_addr_of(node, short_id, DIAL_TIMEOUT).await?;
+        let q = Arc::new(SessionQueue::new());
+        // Pumped：帧可在 open_tunnel 返回前到达 → 回调 ud 先行装配
+        // （ud = Arc 托管引用 +1，close_fn 首次触发时释放；进程级兜底不注销）
+        let ud = Arc::into_raw(q.clone()) as *mut SessionQueue as *mut c_void as usize;
+        let cbs = SessionDataCbs { data_fn: Some(chat_out_data), close_fn: Some(chat_out_close) };
+        let (a, p, t) = (cstr(&addr)?, cstr(CHAT_PROTO)?, cstr("*")?);
+        // last_error 是线程局部：须在产生 rc 的同线程取回（spawn_blocking 跨线程读恒为空）；
+        // 句柄在闭包内声明并返回带出（u64 是 Copy，外层变量经 move 捕获的是副本，写不回去）
+        let short = short_id.to_string();
+        let (rc, last, sess) = tokio::task::spawn_blocking(move || unsafe {
+            let mut sess = 0u64;
+            let rc = ffi::ffi_open_tunnel(
+                node, a.as_ptr(), p.as_ptr(), t.as_ptr(),
+                DIAL_TIMEOUT.as_millis() as u64, cbs, ud as *mut c_void, &mut sess,
+            );
+            (rc, ffi::last_error(), sess)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("chat 拨号任务失败: {e}"))?;
+        anyhow::ensure!(rc == 0, "chat 拨号失败: rc={rc}（{last}）");
+        q.session.store(sess, Ordering::SeqCst);
+        state.sessions.lock().unwrap().insert(short.clone(), q.clone());
+        // 出站读循环：退出（CLOSE/EOM/EOF）清会话表；无治理面
+        let st = state.clone();
+        let peer = short.clone();
+        let pump_q = q.clone();
+        crate::api::spawn_task(async move {
+            pump_loop(&peer, &pump_q, false).await;
+            st.sessions.lock().unwrap().remove(&peer);
+        });
+        Ok(q)
+}
+
+/// 经既有会话发一条文本消息（每条独立 DATA 帧不带 EOM，长会话语义；
+/// 发送锁由调用方持有——chat_send/chat_send_voice 共用同一把防插队）
 async fn send_via(q: &SessionQueue, text: &str) -> anyhow::Result<String> {
     let msg_id = next_id("msg");
     let payload = encode_payload(&msg_id, now_millis(), text);
@@ -419,8 +655,38 @@ pub(crate) fn encode_payload(msg_id: &str, ts: i64, text: &str) -> Vec<u8> {
     payload
 }
 
-/// 解码 chat 信封；len 严格匹配（信封自校验），失败由调用方按违规处理
-pub(crate) fn parse_msg(payload: &[u8]) -> Result<(String, i64), ()> {
+/// 编码语音元帧 payload：信封 voice 字段携带时长/字节数/文件名/波形（ticket 06）。
+/// text 保留 "[语音]" 兜底文案（无 voice 字段的消费方可降级显示）
+pub(crate) fn encode_voice_envelope(msg_id: &str, ts: i64, meta: &VoiceMeta) -> Vec<u8> {
+    let body = serde_json::json!({
+        "msgId": msg_id, "ts": ts, "text": "[语音]",
+        "voice": {"dur": meta.dur, "bytes": meta.bytes, "name": meta.name, "wave": meta.wave},
+    })
+    .to_string();
+    let mut payload = Vec::with_capacity(4 + body.len());
+    payload.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    payload.extend_from_slice(body.as_bytes());
+    payload
+}
+
+/// 语音元数据解码（信封 voice 字段；缺失/形状不符 = None 走文本路径）
+fn parse_voice(v: &serde_json::Value) -> Option<VoiceMeta> {
+    let v = v.get("voice")?;
+    Some(VoiceMeta {
+        dur: v.get("dur")?.as_u64()? as u32,
+        bytes: v.get("bytes")?.as_u64()?,
+        name: v.get("name")?.as_str()?.to_string(),
+        wave: v
+            .get("wave")
+            .and_then(|w| w.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as u8)).collect())
+            .unwrap_or_default(),
+    })
+}
+
+/// 解码 chat 信封；len 严格匹配（信封自校验），失败由调用方按违规处理。
+/// 返回 (text, ts, voice)；voice = Some 即语音元帧（ticket 06）
+pub(crate) fn parse_msg(payload: &[u8]) -> Result<(String, i64, Option<VoiceMeta>), ()> {
     if payload.len() < 4 {
         return Err(());
     }
@@ -431,5 +697,5 @@ pub(crate) fn parse_msg(payload: &[u8]) -> Result<(String, i64), ()> {
     let v: serde_json::Value = serde_json::from_slice(&payload[4..]).map_err(|_| ())?;
     let text = v.get("text").ok_or(())?.as_str().ok_or(())?.to_string();
     let ts = v.get("ts").ok_or(())?.as_i64().ok_or(())?;
-    Ok((text, ts))
+    Ok((text, ts, parse_voice(&v)))
 }

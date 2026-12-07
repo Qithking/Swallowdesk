@@ -2,11 +2,13 @@ import 'dart:io';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:hotkey_manager/hotkey_manager.dart' show HotKey, HotKeyRecorder;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../hotkeys.dart' show hotkeyLabel;
 import '../icons.dart';
 import '../logger.dart' show logDirPrefKey, logEnabledPrefKey, SizeRotatingStorage;
-import '../main.dart' show AppState;
+import '../main.dart' show AppState, globalHotkeys;
 import '../theme.dart';
 import '../widgets.dart';
 
@@ -83,6 +85,13 @@ class _SettingsPageState extends State<SettingsPage> {
             headers: const ['快捷键', '功能', ''],
             flexes: const [1, 3, 1],
             rows: [
+              // ticket 07：全局快捷键（应用后台生效）——呼出主窗，可查看/修改/持久化
+              [
+                _code(hotkeyLabel(globalHotkeys.reveal)),
+                Text('显示主窗口（应用在后台时按下生效）', style: const TextStyle(fontSize: 12)),
+                ActButton('修改', onTap: () => _editRevealHotkey(context)),
+              ],
+              // 应用内固定行为，无修改入口
               for (final (k, d) in const [
                 ('1 - 6', '切换页面：首页 / 传输 / 设备 / 分组 / 统计 / 设置'),
                 ('Esc', '断开当前会话 / 关闭对话框'),
@@ -91,7 +100,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 [
                   _code(k),
                   Text(d, style: const TextStyle(fontSize: 12)),
-                  ActButton('修改', onTap: () => showAppToast(context, '修改快捷键（原型演示）')),
+                  const Text(''),
                 ],
             ],
           ),
@@ -103,8 +112,11 @@ class _SettingsPageState extends State<SettingsPage> {
           _setRow('局域网自动发现',
               _dCode('[discovery].mdns', ' —— 默认关闭，显式开启生效；应答仅含 PeerId + 地址（连接一律凭口令）'),
               AppSwitch(on: state.discover, onChanged: (v) { state.discover = v; state.commit(); })),
-          _setRow('登记点 rendezvous', _dCode('relay.example.com:4001', ''),
-              ActButton('编辑', onTap: () => showAppToast(context, '编辑（原型演示）')), last: true),
+          _setRow('登记点 rendezvous',
+              // ticket 05：展示绑定层 rendezvous.toml 当前值（空 = 未设置，仅 mDNS）
+              _dCode(state.rdzAddr.isEmpty ? '未设置' : state.rdzAddr,
+                  ' —— 未设置时仅局域网 mDNS 发现；跨网段需登记点，保存后重启生效'),
+              ActButton('编辑', onTap: () => _editRendezvous(context, state)), last: true),
         ]),
       ]),
     );
@@ -248,5 +260,86 @@ class _SettingsPageState extends State<SettingsPage> {
     state.logger.flush();
     state.logger.storage.clear();
     if (context.mounted) showAppToast(context, '日志已清空');
+  }
+
+  /// 登记点地址编辑（ticket 05）：对话框预填当前值 → 校验/持久化在绑定层
+  /// （set_rendezvous_addr Err 即格式非法，toast 提示原文）；成功提示重启生效。
+  /// demoMode：基座未加载拦截提示（与接收目录更改同口径）
+  Future<void> _editRendezvous(BuildContext context, AppState state) async {
+    if (state.demoMode) return showAppToast(context, '基座未加载，无法连接基座服务');
+    final ctl = TextEditingController(text: state.rdzAddr);
+    final saved = await showAppDialog<bool>(
+      context,
+      builder: (dctx) => Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const DlgHead('编辑登记点', desc: 'host:port 或含 /p2p/<PeerId> 的 multiaddr；清空保存 = 恢复仅 mDNS 发现。'),
+          const SizedBox(height: 12),
+          TextField(
+            controller: ctl,
+            autofocus: true,
+            style: mono(12, color: AppColors.fg),
+            decoration: const InputDecoration(
+              hintText: 'relay.example.com:4001',
+              isDense: true,
+              border: OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 16),
+          Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+            ActButton('取消', onTap: () => Navigator.pop(dctx, false)),
+            const SizedBox(width: 8),
+            ActButton('保存', onTap: () => Navigator.pop(dctx, true)),
+          ]),
+        ],
+      ),
+    );
+    if (saved != true) return;
+    final addr = ctl.text.trim();
+    ctl.dispose();
+    try {
+      await state.changeRendezvous(addr);
+      if (context.mounted) showAppToast(context, '已保存，重启应用后生效');
+    } catch (e) {
+      if (context.mounted) showAppToast(context, '保存失败：$e');
+    }
+  }
+
+  /// 修改呼出主窗快捷键（ticket 07）：HotKeyRecorder 录制新组合 → 保存即
+  /// rebind 注册生效并持久化；注册失败（组合冲突）toast 提示，原绑定回滚不丢失。
+  /// 热键注册是应用自身能力不依赖基座，demoMode 不拦。
+  Future<void> _editRevealHotkey(BuildContext context) async {
+    HotKey? recorded;
+    final saved = await showAppDialog<bool>(
+      context,
+      builder: (dctx) => Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const DlgHead('修改快捷键',
+              desc: '点击下方输入框，按下新组合键后保存（保存即注册生效）。与其他应用占用冲突时保存会失败并提示。'),
+          const SizedBox(height: 16),
+          HotKeyRecorder(
+            initalHotKey: globalHotkeys.reveal,
+            onHotKeyRecorded: (hk) => recorded = hk,
+          ),
+          const SizedBox(height: 16),
+          Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+            ActButton('取消', onTap: () => Navigator.pop(dctx, false)),
+            const SizedBox(width: 8),
+            ActButton('保存', onTap: () => Navigator.pop(dctx, true)),
+          ]),
+        ],
+      ),
+    );
+    if (saved != true || recorded == null) return;
+    try {
+      await globalHotkeys.rebind(recorded!);
+      if (context.mounted) showAppToast(context, '快捷键已更新');
+      setState(() {}); // 刷新表行绑定显示
+    } catch (_) {
+      if (context.mounted) showAppToast(context, '注册失败，可能与其他应用的快捷键冲突');
+    }
   }
 }
