@@ -669,24 +669,59 @@ rerun_latest_action() {
         exit 1
     fi
 
-    echo_info "最新版本: $latest_tag"
+    # 重触发基准 = 远程 main 最新提交（正式版语义；tag 落后旧提交时 CI
+    # 跑的是旧提交上的 workflow——2026-12-07 用户需求：操作 6 必须重触发最新代码）
+    echo_info "拉取远程 main 最新状态..."
+    if ! git fetch "$remote_name" main --prune; then
+        echo_error "git fetch 失败，请检查网络连接"
+        return 1
+    fi
+    if ! git show-ref --verify --quiet "refs/remotes/$remote_name/main"; then
+        echo_error "远程仓库无 main 分支"
+        return 1
+    fi
+    latest_commit=$(git rev-parse --short "$remote_name/main")
+    old_commit=$(git rev-parse --short "$latest_tag" 2>/dev/null || echo "未知")
+
     echo ""
-    read -p "确认重新触发 $latest_tag 的构建? (y/n): " confirm
+    echo_info "版本 tag: $latest_tag"
+    echo_info "当前指向: $old_commit"
+    echo_info "将移至  : $latest_commit（远程 main 最新）"
+    echo ""
+    echo "将执行以下操作："
+    echo "  1. 删除 GitHub release $latest_tag（连带旧资产）"
+    echo "  2. 把 $latest_tag 移到远程 main 最新提交并重新推送"
+    echo "  3. 触发全新构建（CI 使用新提交上的 workflow，产物为最新代码）"
+    echo ""
+    read -p "确认重新触发? (y/n): " confirm
 
     if [ "$confirm" != "y" ] && [ "$confirm" != "Y" ]; then
         echo_info "已取消"
         return
     fi
 
-    # 删除并重新推送 tag
-    echo ""
-    echo_info "删除远程 tag..."
+    # 1. 删除已存在的 release 对象（否则新构建的 gh release create 会撞名失败）
+    echo_info "删除 GitHub release $latest_tag..."
+    gh release delete "$latest_tag" --repo "$REPO_NAME" --yes 2>/dev/null \
+        || echo_warning "release $latest_tag 不存在或已删除，跳过"
+
+    # 2. 本地 tag 移到远程 main 最新提交（-f 覆盖旧指向）
+    if ! git tag -f "$latest_tag" "$remote_name/main"; then
+        echo_error "本地 tag 移位失败"
+        return 1
+    fi
+
+    # 3. 先删远程旧 tag 再推新（直接 force-push 更新已有 tag 不会触发 workflow）
+    echo_info "删除远程旧 tag..."
     git push "$remote_name" --delete "$latest_tag" 2>/dev/null || echo_warning "远程 tag 可能不存在"
 
-    echo_info "重新推送 tag: $latest_tag"
-    git push "$remote_name" "$latest_tag"
+    echo_info "重新推送 tag: $latest_tag → $latest_commit"
+    if ! git push "$remote_name" "refs/tags/$latest_tag"; then
+        echo_error "tag 推送失败，构建未触发"
+        return 1
+    fi
 
-    echo_success "已重新触发 GitHub Actions!"
+    echo_success "已重新触发 GitHub Actions（基于最新代码 $latest_commit）!"
     echo_info "查看构建进度: https://github.com/$REPO_NAME/actions"
 }
 
@@ -982,7 +1017,7 @@ show_menu() {
     echo "║  3. 下载最新版本                                ║"
     echo "║  4. 清除 Actions                               ║"
     echo "║  5. 删除 Tag                                   ║"
-    echo "║  6. 重新触发最新版本 GitHub Actions            ║"
+    echo "║  6. 重新发布最新版本 (tag 移到最新代码)          ║"
     echo "║  7. 推送 beta 内容到远程 main 分支               ║"
     echo "║  8. 本地编译运行（release 产物）                 ║"
     echo "║  9. 发布测试版 (指定分支, 默认 beta)             ║"
