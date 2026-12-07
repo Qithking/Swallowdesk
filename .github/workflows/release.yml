@@ -1,5 +1,8 @@
 # 发布构建（tag v* 触发；资产命名与 release.sh download_latest 资产口径一致）
-# 资产：swallowdesk-{tag}-{triple}.zip（macOS 双架构 + Windows x64 Flutter 应用包）
+# 资产：macOS 双架构 DMG + Windows Inno Setup 安装器（2026-12-07 用户需求：
+#   不再发 zip 压缩包——macOS 拖拽安装 dmg / Windows 按步骤安装 setup.exe）
+#   swallowdesk-{tag}-{triple}.dmg（aarch64 / x86_64-apple-darwin 各一）
+#   swallowdesk-{tag}-windows-x64-setup.exe（windows/swallowdesk.iss 编译产物）
 #   菜单 1/2 = macOS Apple Silicon / Intel（aarch64 / x86_64-apple-darwin）
 #   Windows = x64（执行文档 168 条：Rust 侧 gnu 口径 DLL 运行时加载 + Flutter msvc runner，
 #   两种工具链互不耦合——DLL 自足，无 msvc/gnu 链接口径冲突）
@@ -77,8 +80,9 @@ jobs:
           cache: true
 
       # 逐架构顺序构建：dylib → 归位 Bundle Framework 引用路径 → Flutter → 打包。
-      # zip 必须保留 framework 内 symlink（-y），否则 app 包结构损坏无法启动
-      - name: 构建并打包（macOS 双架构）
+      # DMG 打包：app bundle 完整拷入 staging（cp -R 保留 framework 内 symlink），
+      # hdiutil UDZO（zlib 压缩镜像）= macOS 标准分发形态，挂载后拖拽安装
+      - name: 构建并打包（macOS 双架构 DMG）
         run: |
           TAG="${{ github.ref_name }}"
           mkdir -p release_dist target/release
@@ -94,7 +98,12 @@ jobs:
             flutter build macos --release
             APP=build/macos/Build/Products/Release/swallowdesk.app
             test -d "$APP"
-            zip -qry "release_dist/swallowdesk-${TAG}-${triple}.zip" "$APP"
+            STAGE="release_dist/.stage-$arch"
+            mkdir -p "$STAGE"
+            cp -R "$APP" "$STAGE/"
+            hdiutil create -volname "Swallowdesk ($arch)" -srcfolder "$STAGE" \
+              -ov -format UDZO "release_dist/swallowdesk-${TAG}-${triple}.dmg"
+            rm -rf "$STAGE"
           done
           sed -i '' '/^ARCHS =/d' macos/Runner/Configs/Release.xcconfig
           ls -l release_dist
@@ -103,13 +112,14 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: swallowdesk-${{ github.ref_name }}-macos
-          path: release_dist/swallowdesk-*.zip
+          path: release_dist/swallowdesk-*.dmg
           if-no-files-found: error
 
   # Windows 构建（执行文档 168 条）：与 macOS 同构口径——cargo gnu 工具链构建
   # fabric_flutter.dll（静态链接基座 windows-gnu .a，与基座 ffi-desktop windows job
   # 同构 mingw 口径）→ DLL 复制进 Flutter Release 目录（frb loader stem='fabric_flutter'
-  # → Windows 加载 fabric_flutter.dll，exe 目录搜索优先）→ flutter build windows → zip。
+  # → Windows 加载 fabric_flutter.dll，exe 目录搜索优先）→ flutter build windows
+  # → Inno Setup 安装器 exe。
   # Flutter/CMake runner 层用 msvc（runner 自带 VS），与 Rust DLL 运行时加载模式无关。
   build-windows:
     runs-on: windows-latest
@@ -163,23 +173,29 @@ jobs:
           channel: 'stable'
           cache: true
 
-      - name: 构建并打包（Windows x64）
+      - name: 构建并打包（Windows x64 安装器）
         run: |
           $tag = $env:GITHUB_REF_NAME
+          $ver = $tag -replace '^v',''
           cargo build --release -p fabric_flutter --target x86_64-pc-windows-gnu
           flutter build windows --release
           $rel = 'build\windows\x64\runner\Release'
           # DLL 归位：frb loader 在 exe 目录搜索 fabric_flutter.dll
           Copy-Item 'target\x86_64-pc-windows-gnu\release\fabric_flutter.dll' "$rel\"
           New-Item -ItemType Directory -Force release_dist
-          Compress-Archive -Path "$rel\*" "release_dist\swallowdesk-${tag}-windows-x64.zip"
+          # Inno Setup 打包（runner 预装 ISCC.exe；缺失时 choco 兜底安装）
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          if (-not (Test-Path $iscc)) { $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          & $iscc /DAPP_VERSION=$ver /DTAG=$tag /Orelease_dist windows\swallowdesk.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup 编译失败（exit $LASTEXITCODE）" }
           Get-ChildItem release_dist
 
       - name: 上传构建产物
         uses: actions/upload-artifact@v4
         with:
           name: swallowdesk-${{ github.ref_name }}-windows
-          path: release_dist/swallowdesk-*.zip
+          path: release_dist/swallowdesk-*.exe
           if-no-files-found: error
 
   release:
@@ -240,4 +256,4 @@ jobs:
             --title "Swallowdesk $TAG$TITLE_SUFFIX" \
             --notes-file ../release-notes.md \
             $PRERELEASE_FLAG \
-            swallowdesk-*.zip
+            swallowdesk-*.dmg swallowdesk-*.exe

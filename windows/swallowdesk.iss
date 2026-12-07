@@ -1,0 +1,53 @@
+; Swallowdesk Windows 安装包脚本（Inno Setup 6）
+; CI 调用（release.yml build-windows job，/O 覆盖输出目录）：
+;   iscc /DAPP_VERSION=1.0.1 /DTAG=v1.0.1 /Orelease_dist windows\swallowdesk.iss
+; 版本口径：tag v*.*.* → APP_VERSION = tag 去掉 v 前缀（Inno 自动补版本第四段 .0）；
+; TAG 原样进资产名 swallowdesk-{TAG}-windows-x64-setup.exe
+; AppId 固定 GUID：升级/重装时识别同一产品（覆盖安装 + 卸载入口一致）
+
+#ifndef APP_VERSION
+  #define APP_VERSION "0.0.0"
+#endif
+#ifndef TAG
+  #define TAG "dev"
+#endif
+
+[Setup]
+AppId={{D4C1A8F3-92C1-4E7B-B3A2-1F0E5D6C7A89}
+AppName=Swallowdesk
+AppVersion={#APP_VERSION}
+VersionInfoVersion={#APP_VERSION}.0
+AppPublisher=Qithking
+; {autopf} = C:\Program Files（64 位安装模式）
+DefaultDirName={autopf}\Swallowdesk
+DefaultGroupName=Swallowdesk
+DisableProgramGroupPage=yes
+OutputBaseFilename=swallowdesk-{#TAG}-windows-x64-setup
+Compression=lzma2/max
+SolidCompression=yes
+WizardStyle=modern
+; 64 位安装模式（x64 兼容 Inno 6.x 全系；6.3+ 新写法 x64compatible 有弃用兼容层）
+ArchitecturesInstallIn64BitMode=x64
+UninstallDisplayIcon={app}\swallowdesk.exe
+
+[Languages]
+Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; \
+    GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
+[Files]
+; 打包 Flutter Release 全量（exe + flutter_windows.dll + fabric_flutter.dll + data/ 等）；
+; Source 相对路径基于本脚本所在目录（windows/），故带 ..\ 前缀
+Source: "..\build\windows\x64\runner\Release\*"; DestDir: "{app}"; \
+    Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{group}\Swallowdesk"; Filename: "{app}\swallowdesk.exe"
+Name: "{autodesktop}\Swallowdesk"; Filename: "{app}\swallowdesk.exe"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\swallowdesk.exe"; Description: "{cm:LaunchProgram,Swallowdesk}"; \
+    Flags: nowait postinstall skipifsilent
