@@ -23,10 +23,9 @@ class StatsPage extends StatelessWidget {
         PageTabs(tabs: const ['我的统计', '使用统计'], current: state.stab,
             onChanged: (i) { state.stab = i; state.commit(); }),
         const SizedBox(height: 4),
-        // 批次⑥：demoMode 保留原型常量；真实分支走四元组双视图（R4 不造数据）
-        mine
-            ? (state.demoMode ? _mineBody() : _realMineBody())
-            : (state.demoMode ? _useBody(context) : _realUseBody()),
+        // 批次⑥：真实分支走四元组双视图（R4 不造数据）；demoMode（基座未加载）
+        // statsOut/statsUse 恒空 → KPI 归零 + 空态提示
+        mine ? _realMineBody() : _realUseBody(),
       ]),
     );
   }
@@ -148,8 +147,9 @@ class StatsPage extends StatelessWidget {
     ]);
   }
 
-  /// 空账本提示（无使用事件）
-  Widget _emptyHint() => Text('暂无使用记录（记账在 Gate 放行会话关闭后聚合）',
+  /// 空账本提示（无使用事件）；demoMode（基座未加载）改提示基座不可用
+  Widget _emptyHint() => Text(
+      state.demoMode ? '基座未加载，无法连接基座服务' : '暂无使用记录（记账在 Gate 放行会话关闭后聚合）',
       style: TextStyle(fontSize: 12, color: AppColors.faint));
 
   /// 协议显示名：protoOptions 反查首个命中（查不到显示协议号本身；账本 proto 为线上全名）
@@ -184,113 +184,6 @@ class StatsPage extends StatelessWidget {
     final t = DateTime.fromMillisecondsSinceEpoch(secs.toInt() * 1000);
     String p2(int v) => v.toString().padLeft(2, '0');
     return '${p2(t.month)}-${p2(t.day)} ${p2(t.hour)}:${p2(t.minute)}';
-  }
-
-  // ================= 我的统计（出向用量，演示分支） =================
-
-  /// demo 设备名反查 shortId（peers 表 name 匹配；查不到返回 null 仅显示别名）
-  String? _demoSid(String name) {
-    for (final p in peers) {
-      if (p.name == name) return p.shortId;
-    }
-    return null;
-  }
-
-  Widget _mineBody() {
-    // 各权限被用总次数（占比条数据源）
-    final totals = [for (final s in outStats) s.users.fold(0, (a, u) => a + u.$2)];
-    final maxN = totals.fold(0, (a, b) => a > b ? a : b);
-    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      const SizedBox(height: 16),
-      _kpis([('${kpiOut.opened}', '开通权限数'), ('${kpiOut.activePeers}', '使用中的设备'),
-        ('${kpiOut.times}', '累计被用次数'), (kpiOut.bytes, '累计被用流量')]),
-      const SizedBox(height: 14),
-      _card('chart', '各权限使用次数占比（我开通出去的）', [
-        AppTable(
-          headers: const ['权限', '使用设备数', '总次数', '指标', '占比'],
-          flexes: const [2, 1, 1, 2, 2],
-          rows: [
-            for (var i = 0; i < outStats.length; i++) [
-              Text(outStats[i].proto, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
-              Text('${outStats[i].users.length}', style: const TextStyle(fontSize: 12)),
-              Text('${totals[i]}', style: const TextStyle(fontSize: 12)),
-              Text(outStats[i].metric, style: TextStyle(fontSize: 12, color: AppColors.dim)),
-              _Bar(maxN == 0 ? 0 : totals[i] * 100 ~/ maxN),
-            ],
-          ],
-        ),
-      ]),
-      const SizedBox(height: 14),
-      // 每个权限的"谁在使用"明细卡
-      for (final s in outStats) ...[
-        _card(protoIcon(s.proto), '${s.proto} · 谁在使用', [
-          AppTable(
-            headers: const ['设备', '次数', '最近使用', '说明'],
-            flexes: const [2, 1, 2, 2],
-            rows: [
-              for (final u in s.users) [
-                // 设备列：别名(设备代码) + 复制图标（2026-12-03 二轮）
-                Row(mainAxisSize: MainAxisSize.min, children: [
-                  Flexible(child: Text(_demoSid(u.$1) != null ? aliasSidLabel(u.$1, _demoSid(u.$1)!) : u.$1,
-                      style: const TextStyle(fontSize: 12), maxLines: 1, overflow: TextOverflow.ellipsis)),
-                  if (_demoSid(u.$1) != null) CopySidBtn(_demoSid(u.$1)!),
-                ]),
-                Text('${u.$2}', style: const TextStyle(fontSize: 12)),
-                Text(u.$3, style: TextStyle(fontSize: 12, color: AppColors.dim)),
-                Text(s.metric, style: TextStyle(fontSize: 12, color: AppColors.dim)),
-              ],
-            ],
-          ),
-        ]),
-        const SizedBox(height: 14),
-      ],
-    ]);
-  }
-
-  // ================= 使用统计（入向用量，按设备聚合） =================
-  Widget _useBody(BuildContext context) {
-    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      const SizedBox(height: 16),
-      _kpis([('${kpiUse.peers}', '使用的设备'), ('${kpiUse.times}', '累计使用次数'),
-        (kpiUse.files, '传输文件'), (kpiUse.bytes, '传输流量')]),
-      const SizedBox(height: 14),
-      for (final g in useStats) ...[
-        PanelCard(
-          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Row(children: [
-              LineIcon('monitor', size: 16, color: AppColors.fg),
-              const SizedBox(width: 8),
-              // 设备卡头：别名(设备代码) + 复制图标（2026-12-03 二轮）
-              Flexible(child: Text(_demoSid(g.peer) != null ? aliasSidLabel(g.peer, _demoSid(g.peer)!) : g.peer,
-                  style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700), maxLines: 1, overflow: TextOverflow.ellipsis)),
-              if (_demoSid(g.peer) != null) CopySidBtn(_demoSid(g.peer)!),
-              const SizedBox(width: 8),
-              Badge('${g.rows.length} 项权限'),
-              const Spacer(),
-              Text('我用 ${g.rows.fold(0, (a, r) => a + r.n)} 次',
-                  style: TextStyle(fontSize: 11, color: AppColors.faint)),
-            ]),
-            const SizedBox(height: 12),
-            AppTable(
-              headers: const ['权限', '使用次数', '文件 / 流量', '最近使用', ''],
-              flexes: const [2, 1, 2, 2, 1],
-              rows: [
-                for (final r in g.rows) [
-                  Text(r.proto, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
-                  Text('${r.n}', style: const TextStyle(fontSize: 12)),
-                  Text(r.files, style: TextStyle(fontSize: 12, color: AppColors.dim)),
-                  Text(r.last, style: TextStyle(fontSize: 12, color: AppColors.dim)),
-                  ActButton('明细', kind: 'blue',
-                      onTap: () => showAppToast(context, '用量明细：时长 · 字节 · 事件（原型演示）')),
-                ],
-              ],
-            ),
-          ]),
-        ),
-        const SizedBox(height: 14),
-      ],
-    ]);
   }
 
   /// 白卡 + 卡头（icon + 标题）

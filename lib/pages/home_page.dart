@@ -1,7 +1,5 @@
 import 'package:flutter/material.dart' hide Badge;
-import 'package:flutter/services.dart';
 
-import '../data.dart';
 import '../icons.dart';
 import '../main.dart' show AppState, RecentEntry;
 import '../theme.dart';
@@ -73,8 +71,23 @@ class _HomePageState extends State<HomePage> {
   }
 
   /// 上段：标题行（本机设备代码 +（别名）+ 别名设置/复制图标）/ 设备代码行 /
-  /// 口令区（下拉切换+掩码显示+眼睛查看）/ 接受传入连接（2026-12-03 二轮）
+  /// 口令区（下拉切换+掩码显示+眼睛查看）/ 接受传入连接（2026-12-03 二轮）。
+  /// demoMode（基座未加载）：整体占位提示，设备代码/口令均由基座服务提供
   Widget _paneMe(BuildContext context) {
+    if (state.demoMode) {
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(22, 18, 22, 16),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          _paneHead('monitor', '本机设备代码'),
+          const SizedBox(height: 14),
+          Text('基座未加载，无法连接基座服务',
+              style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: AppColors.dim)),
+          const SizedBox(height: 8),
+          Text('基座动态库加载后此处显示本机设备代码与连接口令',
+              style: TextStyle(fontSize: 11, color: AppColors.faint)),
+        ]),
+      );
+    }
     final sid = formatSid(state.shortId);
     final alias = state.localAlias[state.shortId];
     return Padding(
@@ -135,9 +148,7 @@ class _HomePageState extends State<HomePage> {
   Widget _pwdRow(BuildContext context) {
     final fixed = pwdKind == 1;
     final unset = fixed && state.fixedPwd == null; // 固定口令未设置
-    final plain = !fixed
-        ? (state.demoMode ? tempPwd : (state.tokenPlain ?? ''))
-        : (state.fixedPlain ?? '');
+    final plain = !fixed ? (state.tokenPlain ?? '') : (state.fixedPlain ?? '');
     final known = plain.isNotEmpty; // 明文是否可获取（临时恒可 / 固定需本会话设置过）
     final hiddenTip = unset ? '固定口令未设置，请先设置' : '固定口令明文仅在设置时可见，可重新设置';
     return Wrap(spacing: 8, runSpacing: 8, crossAxisAlignment: WrapCrossAlignment.center, children: [
@@ -167,7 +178,7 @@ class _HomePageState extends State<HomePage> {
       ),
       // 随选中项的操作：临时=刷新+复制；固定=设置+复制（固定无刷新）
       if (!fixed) _iconBtn(Icons.refresh_outlined, '刷新临时口令', onTap: () => _rotateToken(context)),
-      if (fixed) _iconBtn(Icons.key_outlined, '设置固定口令', onTap: state.demoMode ? null : () => _editFixedPwd(context)),
+      if (fixed) _iconBtn(Icons.key_outlined, '设置固定口令', onTap: () => _editFixedPwd(context)),
       _iconBtn(Icons.copy_outlined, '复制口令', onTap: () {
         if (!known) return showAppToast(context, hiddenTip);
         copyText(context, plain, fixed ? '固定口令已复制' : '临时口令已复制');
@@ -254,23 +265,34 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  /// 下段：连接他机（设备代码 + 口令 → 校验 → AUTH；对端由 mDNS 自动发现，无需地址）
+  /// 下段：连接他机（设备代码 + 口令 → 校验 → AUTH；对端由 mDNS 自动发现，无需地址）。
+  /// demoMode（基座未加载）：输入区禁用 + 提示，连接按钮点击提示不发起
   Widget _paneConnect(BuildContext context) {
+    final demo = state.demoMode;
     return Padding(
       padding: const EdgeInsets.fromLTRB(22, 16, 22, 18),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         _paneHead('link', '连接其他设备'),
         const SizedBox(height: 14),
-        _cnInput(idCtl, hint: '对方设备代码 xxxx-xxxx-xxxx-xxxx', obscure: false),
+        _cnInput(idCtl, hint: '对方设备代码 xxxx-xxxx-xxxx-xxxx', obscure: false, enabled: !demo),
         const SizedBox(height: 12),
         Text('对端口令（明文仅签发时可见）', style: TextStyle(fontSize: 11, color: AppColors.faint)),
         const SizedBox(height: 6),
-        _cnInput(pwdCtl, hint: '口令', obscure: true),
+        _cnInput(pwdCtl, hint: '口令', obscure: true, enabled: !demo),
+        // demoMode：基座未加载提示（输入区已禁用）
+        if (demo) ...[
+          const SizedBox(height: 10),
+          Text('基座未加载，无法连接基座服务', style: TextStyle(fontSize: 12, color: AppColors.faint)),
+        ],
         const SizedBox(height: 14),
         MouseRegion(
           cursor: SystemMouseCursors.click,
           child: GestureDetector(
-            onTap: state.connectBusy ? null : () => _directConnect(context, idCtl.text, pwdCtl.text),
+            onTap: state.connectBusy
+                ? null
+                : () => demo
+                    ? showAppToast(context, '基座未加载，无法连接基座服务')
+                    : _directConnect(context, idCtl.text, pwdCtl.text),
             child: Container(
               width: double.infinity,
               margin: const EdgeInsets.only(top: 14),
@@ -289,7 +311,8 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _cnInput(TextEditingController ctl, {required String hint, required bool obscure}) {
+  Widget _cnInput(TextEditingController ctl,
+      {required String hint, required bool obscure, bool enabled = true}) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 14),
       decoration: BoxDecoration(
@@ -299,6 +322,7 @@ class _HomePageState extends State<HomePage> {
       ),
       child: TextField(
         controller: ctl,
+        enabled: enabled,
         obscureText: obscure,
         style: mono(16, color: AppColors.fg).copyWith(letterSpacing: 1.5),
         decoration: InputDecoration(
@@ -312,9 +336,9 @@ class _HomePageState extends State<HomePage> {
   }
 
   /// 刷新临时口令（批次③步骤1 接真）：调基座轮换，旧临时口令全部撤销；
-  /// 演示模式沿用原型提示
+  /// demoMode 拦截提示（正常情况下口令区占位已隐藏该入口，此处兜底）
   Future<void> _rotateToken(BuildContext context) async {
-    if (state.demoMode) return showAppToast(context, '临时口令由基座签发（原型固定演示值）');
+    if (state.demoMode) return showAppToast(context, '基座未加载，无法连接基座服务');
     try {
       final tk = await state.repo.tempTokenRotate('swallowdesk', 3600);
       if (!context.mounted) return;
@@ -329,28 +353,15 @@ class _HomePageState extends State<HomePage> {
   }
 
   /// 直连校验（批次③ AC-2 接真；设备代码 id 为唯一对接凭证，地址由基座 mDNS 自动发现）：
-  /// 格式/必填/自连；演示模式沿用原型假校验
+  /// 格式/必填/自连；demoMode 拦截提示（连接按钮已先行提示，此处兜底）
   void _directConnect(BuildContext context, String rawId, String pwd) {
-    if (state.demoMode) return _demoConnect(context, rawId, pwd);
+    if (state.demoMode) return showAppToast(context, '基座未加载，无法连接基座服务');
     final id = rawId.trim().replaceAll('-', '');
     if (rawId.trim().isEmpty) return showAppToast(context, '请输入对方设备代码');
     if (!rawId.contains('-')) return showAppToast(context, '设备代码格式为 xxxx-xxxx-xxxx-xxxx');
     if (pwd.isEmpty) return showAppToast(context, '请输入对端口令');
     if (id == state.shortId) return showAppToast(context, '不能连接自己');
     _runConnect(context, id, pwd);
-  }
-
-  /// 演示模式连接（原型行为保留：假校验 + AUTH 模拟）
-  void _demoConnect(BuildContext context, String rawId, String pwd) {
-    final id = rawId.trim().replaceAll('-', '');
-    if (rawId.trim().isEmpty) return showAppToast(context, '请输入对方设备代码');
-    if (!rawId.contains('-')) return showAppToast(context, '设备代码格式为 xxxx-xxxx-xxxx-xxxx');
-    if (pwd.isEmpty) return showAppToast(context, '请输入对端口令');
-    if (id == state.shortId) return showAppToast(context, '不能连接自己');
-    final p = peerBy(id);
-    if (p == null) return showAppToast(context, '设备代码不存在');
-    if (!p.online) return showAppToast(context, '该设备当前离线');
-    _openConnect(context, p.shortId, prePwd: pwd);
   }
 
   /// 发起 AUTH 连接（批次③步骤2 接真 / AC-2；设备代码 id 为唯一对接凭证，mDNS 自动发现）：
@@ -375,28 +386,14 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  /// 最近连接列表（批次③接真）：Fabric 模式读持久化记录；演示模式沿用原型假数据
+  /// 最近连接列表（批次③接真）：Fabric 模式读持久化记录；
+  /// demoMode（基座未加载）显示空态，不读本地历史记录（避免误导）
   Widget _recentList(BuildContext context) {
     if (state.demoMode) {
-      return Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-        decoration: BoxDecoration(color: AppColors.panel, borderRadius: BorderRadius.circular(14), boxShadow: shadow),
-        child: Column(children: [
-          for (final rc in recents) ...[
-            _demoRecentRow(context, rc.id, rc.t),
-            if (rc != recents.last) Divider(height: 1, color: AppColors.line.withValues(alpha: .6)),
-          ],
-        ]),
-      );
+      return _recentEmpty('基座未加载，无法连接基座服务');
     }
     if (state.recents.isEmpty) {
-      return Container(
-        width: double.infinity,
-        padding: const EdgeInsets.symmetric(vertical: 18),
-        decoration: BoxDecoration(color: AppColors.panel, borderRadius: BorderRadius.circular(14), boxShadow: shadow),
-        child: Text('暂无最近连接 · 凭对端口令发起 AUTH 后记录（本地保留最近 10 条）',
-            textAlign: TextAlign.center, style: TextStyle(fontSize: 12, color: AppColors.faint)),
-      );
+      return _recentEmpty('暂无最近连接 · 凭对端口令发起 AUTH 后记录（本地保留最近 10 条）');
     }
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
@@ -410,29 +407,13 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  /// 演示模式最近连接行（原原型 peerBy 版本保留）
-  Widget _demoRecentRow(BuildContext context, String id, String t) {
-    final p = peerBy(id);
-    if (p == null) return const SizedBox.shrink();
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: Row(children: [
-        Avatar(p.name, p.avc),
-        const SizedBox(width: 12),
-        Expanded(
-          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(p.name, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-            const SizedBox(height: 2),
-            Row(children: [
-              Text(formatSid(p.shortId), style: mono(11, color: AppColors.faint)),
-              CopySidBtn(p.shortId),
-              Expanded(child: Text('· $t', style: mono(11, color: AppColors.faint), maxLines: 1, overflow: TextOverflow.ellipsis)),
-            ]),          ]),
-        ),
-        if (p.via != null) Badge(p.via!, kind: p.via == 'RELAY' ? 'relay' : 'ok') else const Badge('离线', kind: 'offb'),
-        const SizedBox(width: 10),
-        ActButton('连接', kind: 'blue', icon: 'link', onTap: p.online ? () => _openConnect(context, p.shortId) : null),
-      ]),
+  /// 最近连接空态容器（复用现有空态风格）
+  Widget _recentEmpty(String text) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(vertical: 18),
+      decoration: BoxDecoration(color: AppColors.panel, borderRadius: BorderRadius.circular(14), boxShadow: shadow),
+      child: Text(text, textAlign: TextAlign.center, style: TextStyle(fontSize: 12, color: AppColors.faint)),
     );
   }
 
@@ -493,8 +474,10 @@ class _HomePageState extends State<HomePage> {
   }
 
   /// 连接对话框（批次③ AC-2 接真；设备代码 id 为唯一对接凭证，无需地址）：
-  /// 目标设备 + 口令 → AUTH；最近连接行复用入口（预填设备代码）
+  /// 目标设备 + 口令 → AUTH；最近连接行复用入口（预填设备代码）。
+  /// demoMode（基座未加载）：入口拦截提示，不弹 AUTH 模拟
   Future<void> _openConnect(BuildContext context, String preId, {String prePwd = ''}) async {
+    if (state.demoMode) return showAppToast(context, '基座未加载，无法连接基座服务');
     final idCtl = TextEditingController(text: preId.isEmpty ? '' : formatSid(preId));
     final pwdCtl = TextEditingController(text: prePwd);
     int kind = 0;
@@ -530,14 +513,6 @@ class _HomePageState extends State<HomePage> {
       ),
     );
     if (res == null || !context.mounted) return;
-    if (state.demoMode) {
-      // 演示模式：AUTH 模拟（原型行为保留，会话窗口属后续切片）
-      showAppToast(context, 'AUTH 认证中…');
-      Future.delayed(const Duration(milliseconds: 1100), () {
-        if (context.mounted) showAppToast(context, 'AUTH 通过 · 会话窗口属后续切片（原型已含会话形态）');
-      });
-      return;
-    }
     await _runConnect(context, res.$1, res.$2);
   }
 }

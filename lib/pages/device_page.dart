@@ -49,69 +49,58 @@ class DevicePage extends StatelessWidget {
   // ================= 批次④ AC-3：双树数据源与文案换算 =================
   // R4：UI 适配可得字段，取不到显示「未设置 / —」，不造数据。
 
-  /// 源端树（Fabric → 基座双树映射为页面行形状；demoMode → 演示常量）
-  List<Share> get _shareRows => state.demoMode
-      ? myShares
-      : [
-          for (final s in state.shares)
-            Share(
-              proto: _protoName(s.proto), // 显示名（protoOptions 反查）
-              protoName: s.proto, // 协议号 = 动作参数
-              target: s.target,
-              sttl: _fmtShareTtl(s.shareExpiresAt),
-              spct: 0, // 共享剩余进度无运行态承载（pct 取 0，不造数据）
-              children: [
-                for (final c in s.children)
-                  ShareChild(
-                    peer: c.shortId, // 基座无设备友好名，展示设备代码
-                    pid: c.peerId,
-                    uttl: _fmtUsageTtl(c.usageTtl),
-                    pct: 0, // 使用剩余倒计时为运行态，不暴露
-                    used: c.used.toInt(),
-                  ),
-              ],
-            ),
-        ];
+  /// 源端树（repository.shares() → 页面行形状映射；demoMode shares 恒空 → 空态）
+  List<Share> get _shareRows => [
+      for (final s in state.shares)
+        Share(
+          proto: _protoName(s.proto), // 显示名（protoOptions 反查）
+          protoName: s.proto, // 协议号 = 动作参数
+          target: s.target,
+          sttl: _fmtShareTtl(s.shareExpiresAt),
+          spct: 0, // 共享剩余进度无运行态承载（pct 取 0，不造数据）
+          children: [
+            for (final c in s.children)
+              ShareChild(
+                peer: c.shortId, // 基座无设备友好名，展示设备代码
+                pid: c.peerId,
+                uttl: _fmtUsageTtl(c.usageTtl),
+                pct: 0, // 使用剩余倒计时为运行态，不暴露
+                used: c.used.toInt(),
+              ),
+          ],
+        ),
+    ];
 
   /// 设备标题（2026-12-03 二轮）：别名(设备代码)。
-  /// demo 数据 peer 字段直接为别名（原型口径），拼格式化 pid；
   /// 真实数据 peer 为 shortId，走 devLabelOf（别名优先，无别名回退代码）；
   /// pid 为空 = 分组虚拟子项（非设备），显示原样
   String _devTitle(String peer, String? pid) {
     if (pid == null || pid.isEmpty) return peer;
-    return state.demoMode ? aliasSidLabel(peer, pid) : state.devLabelOf(pid, peer);
+    return state.devLabelOf(pid, peer);
   }
 
-  /// 消费端树（out 对端 + 本地记账；行 + desc 成对返回，两源 desc 口径不同）
-  List<(Grant, String)> get _grantRows => state.demoMode
-      ? [
-          for (final g in myGrants)
-            (
-              g,
-              'code ${formatSid(g.pid)} · ${peerBy(g.pid)?.platform ?? ''} · ${g.children.length} 项可用权限',
-            ),
-        ]
-      : [
-          for (final g in state.grants)
-            (
-              Grant(
-                peer: g.shortId,
-                pid: g.peerId,
-                status: state.peers.any((p) => p.shortId == g.shortId) ? 'online' : 'offline',
-                children: [
-                  for (final c in g.children)
-                    GrantChild(
-                      proto: _protoName(c.proto),
-                      uttl: '—', // 对端授权清单 v1 不可读，使用 TTL 无承载
-                      pct: 0,
-                      used: c.used.toInt(),
-                      last: _fmtLastAt(c.lastAt),
-                    ),
-                ],
-              ),
-              'code ${g.shortId} · ${g.grant ?? '未登记授权'} · ${g.children.length} 项可用权限（本地记账）',
-            ),
-        ];
+  /// 消费端树（out 对端 + 本地记账；行 + desc 成对返回；demoMode grants 恒空 → 空态）
+  List<(Grant, String)> get _grantRows => [
+      for (final g in state.grants)
+        (
+          Grant(
+            peer: g.shortId,
+            pid: g.peerId,
+            status: state.peers.any((p) => p.shortId == g.shortId) ? 'online' : 'offline',
+            children: [
+              for (final c in g.children)
+                GrantChild(
+                  proto: _protoName(c.proto),
+                  uttl: '—', // 对端授权清单 v1 不可读，使用 TTL 无承载
+                  pct: 0,
+                  used: c.used.toInt(),
+                  last: _fmtLastAt(c.lastAt),
+                ),
+            ],
+          ),
+          'code ${g.shortId} · ${g.grant ?? '未登记授权'} · ${g.children.length} 项可用权限（本地记账）',
+        ),
+    ];
 
   /// 共享到期文案：null = 不过期；值 = 本地到期时间点（登记时固化的 Unix 秒）
   String _fmtShareTtl(BigInt? at) {
@@ -158,21 +147,13 @@ class DevicePage extends StatelessWidget {
     }
   }
 
-  /// 续期（一级行 = 通配整组重置；demoMode 沿用演示行为）
+  /// 续期（一级行 = 通配整组重置；基座 API）
   void _renewShare(BuildContext context, Share s) {
-    if (state.demoMode) {
-      showAppToast(context, '续期成功：使用有效期墙钟已重置');
-      return;
-    }
     _run(context, () => state.repo.allowRenew('*', s.protoName, s.target), '续期成功：同组全部对端墙钟已重置');
   }
 
   /// 续期（二级行 = 指定对端）
   void _renewChild(BuildContext context, Share s, ShareChild c) {
-    if (state.demoMode) {
-      showAppToast(context, '续期成功：墙钟重置（${c.peer}）');
-      return;
-    }
     _run(context, () => state.repo.allowRenew(c.pid!, s.protoName, s.target), '续期成功：墙钟已重置（${c.peer}）');
   }
 
@@ -247,12 +228,10 @@ class DevicePage extends StatelessWidget {
       decoration: BoxDecoration(color: AppColors.panel, borderRadius: BorderRadius.circular(14), boxShadow: shadow),
       child: Column(children: [
         if (_grantRows.isEmpty)
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 18),
-            child: state.demoMode
-                ? const EmptyHint('—')
-                : const EmptyHint('尚无连接的设备',
-                    sub: '在首页凭对端设备代码连接后\n此处展示其开放的权限树'),
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 18),
+            child: EmptyHint('尚无连接的设备',
+                sub: '在首页凭对端设备代码连接后\n此处展示其开放的权限树'),
           ),
         for (final (g, desc) in _grantRows) ...[
           _lvl1(
@@ -283,9 +262,9 @@ class DevicePage extends StatelessWidget {
                 desc: '使用 ${c.uttl} · 我用 ${c.used} 次 · 最近 ${c.last}',
                 pct: c.pct,
                 ops: [
-                  // 批次③：cast 协议行接真（Fabric 观看该对端屏幕）；demoMode 与
-                  // 其余 proto 保持占位（会话窗口属后续切片，决议 5 不造入口）
-                  if (c.proto == _protoName('/peercap/cast/1.0.0') && !state.demoMode)
+                  // 批次③：cast 协议行接真（Fabric 观看该对端屏幕）；其余 proto 保持
+                  // 占位（会话窗口属后续切片，决议 5 不造入口）
+                  if (c.proto == _protoName('/peercap/cast/1.0.0'))
                     ActButton('观看屏幕', kind: 'blue', onTap: () => _watchScreen(context, g))
                   else
                     ActButton('使用', kind: 'blue', onTap: () => showAppToast(context, '使用 ${c.proto} —— 会话窗口属后续切片')),
@@ -421,45 +400,23 @@ class DevicePage extends StatelessWidget {
   void _toggleShare(String key) { state.openShares.contains(key) ? state.openShares.remove(key) : state.openShares.add(key); state.commit(); }
   void _toggleGrant(String key) { state.openGrants.contains(key) ? state.openGrants.remove(key) : state.openGrants.add(key); state.commit(); }
 
-  /// 回收（一级行 = 通配整组下线；demoMode 沿用演示常量内存行为）
+  /// 回收（一级行 = 通配整组下线；基座 API）
   void _revokeShare(BuildContext context, Share s) {
-    if (state.demoMode) {
-      myShares.remove(s);
-      state.commit();
-      showAppToast(context, '已回收 ${s.proto}（条目下线 + 断开在建会话）');
-      return;
-    }
     _run(context, () => state.repo.allowRevoke('*', s.protoName, s.target), '已回收 ${s.proto}（整组下线 + 断开在建会话）');
   }
 
   /// 回收（二级行 = 指定对端条目下线）
   void _revokeChild(BuildContext context, Share s, ShareChild c) {
-    if (state.demoMode) {
-      final i = myShares.indexOf(s);
-      myShares[i] = Share(
-        proto: s.proto, protoName: s.protoName, target: s.target, sttl: s.sttl, spct: s.spct,
-        children: s.children.where((x) => x != c).toList(),
-      );
-      state.commit();
-      showAppToast(context, '已回收对 ${c.peer} 的使用授权');
-      return;
-    }
     _run(context, () => state.repo.allowRevoke(c.pid!, s.protoName, s.target), '已回收对 ${c.peer} 的使用授权');
   }
 
   /// 开放权限对话框（移植原型 dlg）：授权对象 / 协议 / target / 双有效期
   Future<void> _openGrant(BuildContext context) async {
-    // 批次④：授权对象 Fabric → 快照对端（value=完整 PeerId，Gate 匹配口径；v1 无分组，
-    // 分组共享属批次⑤）；demoMode → 演示常量 + 分组
-    final demo = state.demoMode;
-    final targets = demo
-        ? [
-            for (final p in peers) (p.shortId, p.name),
-            for (final g in groups) ('g:${g.id}', '分组 · ${g.name}'),
-          ]
-        : [for (final p in state.peers) (p.peerId, p.shortId)];
+    // 批次④：授权对象 → 快照对端（value=完整 PeerId，Gate 匹配口径；v1 无分组，
+    // 分组共享属批次⑤）
+    final targets = [for (final p in state.peers) (p.peerId, p.shortId)];
     if (targets.isEmpty) {
-      showAppToast(context, demo ? '演示数据异常' : '暂无已发现对端，先在首页连接设备');
+      showAppToast(context, '暂无已发现对端，先在首页连接设备');
       return;
     }
     String peer = targets.first.$1;
@@ -515,20 +472,6 @@ class DevicePage extends StatelessWidget {
     if (res == null) return;
     if (!context.mounted) return; // 跨 async gap：对话框关闭后页面可能已卸载
     final (peerId, protoName, protoCode, u, s) = res;
-    if (demo) {
-      // 原型行为：演示常量内存插入（分组虚拟子项）
-      final isGroup = peerId.startsWith('g:');
-      final target = isGroup ? '分组 · ${groups.where((g) => 'g:${g.id}' == peerId).first.name}（分组共享）' : targetCtl.text;
-      myShares.insert(0, Share(
-        proto: protoName, protoName: protoCode, target: target,
-        sttl: s == '未设置（不过期）' ? '不过期' : '$s · 刚生效', spct: 0,
-        children: [ShareChild(peer: isGroup ? '分组 · ${groups.where((g) => 'g:${g.id}' == peerId).first.name} · 刚入组' : peerBy(peerId)!.name, pid: isGroup ? null : peerId, uttl: u, pct: 0, used: 0)],
-      ));
-      state.dtab = 0;
-      state.commit();
-      showAppToast(context, '已开放 $protoName → $target（Gate 白名单已登记）');
-      return;
-    }
     final target = targetCtl.text.trim();
     state.dtab = 0;
     state.commit();

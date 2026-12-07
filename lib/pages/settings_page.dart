@@ -167,9 +167,9 @@ class _SettingsPageState extends State<SettingsPage> {
       );
 
   /// 接收目录更改（批次②决议 2）：file_selector 选目录 → 基座运行期生效 +
-  /// shared_preferences 持久化；demoMode 下提示（演示源无此能力）
+  /// shared_preferences 持久化；demoMode：基座未加载拦截提示
   Future<void> _pickRecvDir(BuildContext context, AppState state) async {
-    if (state.demoMode) return showAppToast(context, '演示模式 · 基座接入后可更改');
+    if (state.demoMode) return showAppToast(context, '基座未加载，无法连接基座服务');
     final dir = await getDirectoryPath();
     if (dir == null) return;
     await state.changeRecvDir(dir);

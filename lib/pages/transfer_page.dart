@@ -77,9 +77,9 @@ class _TransferPageState extends State<TransferPage> {
 
   @override
   Widget build(BuildContext context) {
-    // 空态：会话清单为空（demo 撤演示会话 / Fabric 无对端无分组）→ 右栏提示
+    // 空态：会话清单为空（demoMode 基座未加载 / Fabric 无对端无分组）→ 右栏提示
     if (_convKeys().isEmpty) {
-      final hint = widget.state.demoMode ? '演示模式 · 基座接入后可发起传输' : '连接对端或加入分组后可发起传输';
+      final hint = widget.state.demoMode ? '基座未加载，无法连接基座服务' : '连接对端或加入分组后可发起传输';
       return Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         _buildSide(context),
         Expanded(
@@ -229,7 +229,7 @@ class _TransferPageState extends State<TransferPage> {
                   const SizedBox(width: 4),
                   Container(width: 7, height: 7, decoration: BoxDecoration(
                     shape: BoxShape.circle,
-                    // 批次②接真：会话列表在线点（demo 沿用演示常量）
+                    // 批次②接真：会话列表在线点（peerOnline 查实时快照）
                     color: widget.state.peerOnline(key, meta.online) ? AppColors.ok : AppColors.offDot,
                   )),
                 ]),
@@ -243,7 +243,7 @@ class _TransferPageState extends State<TransferPage> {
 
   /// 会话头：名称 + 徽章 + 等宽 sid
   Widget _buildHeader(BuildContext context, meta) {
-    // 批次②接真：头部在线徽章（demo 沿用演示常量）
+    // 批次②接真：头部在线徽章（peerOnline 查实时快照）
     final online = widget.state.peerOnline(target, meta.online);
     final isGroup = target.startsWith('g:');
     return Container(
@@ -258,8 +258,8 @@ class _TransferPageState extends State<TransferPage> {
         const SizedBox(width: 8),
         Badge(isGroup ? 'GROUP' : (online ? '在线' : '离线'), kind: isGroup ? 'purple' : (online ? 'ok' : 'offb')),
         const SizedBox(width: 6),
-        // RELAY 徽标（批次⑦接真）：demo 沿用原型恒显；Fabric 设备按 via_relay 快照，分组会话不显示
-        if (widget.state.demoMode || (!target.startsWith('g:') && widget.state.peers.any((p) => p.shortId == target && p.viaRelay)))
+        // RELAY 徽标（批次⑦接真）：Fabric 设备按 via_relay 快照，分组会话不显示
+        if (!target.startsWith('g:') && widget.state.peers.any((p) => p.shortId == target && p.viaRelay))
           Badge('RELAY', kind: 'relay'),
         const Spacer(),
         // 右侧设备标识：别名(设备代码) + 复制图标；分组会话显示组 id（G 节点设备代码）
@@ -446,9 +446,9 @@ class _TransferPageState extends State<TransferPage> {
           _tool(Icons.attach_file, enabled: online, onTap: _sendFile),
           const SizedBox(width: 6),
           _tool(Icons.mic_none, enabled: online, onTap: _sendVoice),
-          // 批次③：屏幕共享工具（P2P 会话专属；demoMode 不展示——决议 5）。
+          // 批次③：屏幕共享工具（P2P 会话专属）。
           // monitor = 共享本机屏幕（on 态再点即停止）；eye = 观看对端屏幕
-          if (!target.startsWith('g:') && !st.demoMode) ...[
+          if (!target.startsWith('g:')) ...[
             const SizedBox(width: 6),
             _tool(Icons.screen_share_outlined, on: st.castSharing, enabled: online, onTap: _toggleCast),
             const SizedBox(width: 6),

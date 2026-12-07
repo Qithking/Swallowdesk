@@ -1,8 +1,7 @@
-/// 数据源抽象层（backend-integration plan 批次①：Demo/Fabric 双数据源）。
+/// 数据源抽象层（Demo/Fabric 双数据源）。
 ///
-/// 批次①只含身份面（shortId/peerId）；后续批次按 plan 逐步扩展
-/// peers/status/token/allow/group/usage 接口。基座不可达时回退
-/// 演示数据源并显式标注（演示断层处理原则：禁止静默混用）。
+/// 基座不可达时回退空数据源并显式标注（断层处理原则：禁止静默混用；
+/// 2026-12-07 演示数据移除，空数据源仅提供空集合/空流/零值默认）。
 library;
 
 import 'dart:io' show File, Platform; // 三端 dylib 加载链（平台判定 + exe 目录拼接）
@@ -11,8 +10,6 @@ import 'dart:typed_data' show Uint8List; // CastFrameView 帧载荷类型
 import 'package:fabric_flutter/fabric_flutter.dart' as fab;
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated_io.dart' as frb;
-
-import 'data.dart' as demo;
 
 /// 本机身份快照
 class Identity {
@@ -538,7 +535,7 @@ abstract class AppRepository {
   /// 远控事件流（被控端：接入/结束/注入失败引导；控制端 v1 无事件）
   Stream<RcEventView> rcEvents();
 
-  /// 数据源探测：优先基座（绑定包动态库就绪），失败回退演示数据
+  /// 数据源探测：优先基座（绑定包动态库就绪），失败回退空数据源
   static Future<AppRepository> detect() async {
     final repo = FabricRepository();
     try {
@@ -546,49 +543,50 @@ abstract class AppRepository {
       return repo;
     } catch (e) {
       // 动态库未就绪（未构建 / 符号不匹配需重建 dylib / 非 macOS 平台批次⑧才覆盖）
-      // → 演示数据源；回退原因落日志可观测（禁止静默混用）
-      debugPrint('[backend] 基座动态库加载失败，回退演示数据源：$e');
+      // → 空数据源（demoMode：页面显示「基座未加载」空态）；回退原因落日志可观测（禁止静默混用）
+      debugPrint('[backend] 基座动态库加载失败，回退空数据源：$e');
       return DemoRepository();
     }
   }
 }
 
-/// 演示数据源：包装 data.dart 常量（行为与原型一致）
+/// 空数据源（2026-12-07 演示数据移除）：基座动态库加载失败 / init 异常时的回退。
+/// 查询类返回空集合 / 空流 / 零值等合理默认；写操作与无意义操作抛
+/// StateError('基座未加载') 兜底——UI 层在 demoMode 下应先行拦截不发起调用。
 class DemoRepository implements AppRepository {
   @override
   Future<Identity> init({String? alias}) async =>
-      const Identity(shortId: demo.Me.shortId, peerId: demo.Me.peerId);
+      // 基座未加载：无真实身份，shortId/peerId 留空（页面显示「基座未加载」占位）
+      const Identity(shortId: '', peerId: '');
 
-  // 演示源无实时对端快照（在线态由页面沿用 chatPeerMeta 常量口径）
+  // 基座未加载：无实时对端快照
   @override
   Future<List<PeerSnapshot>> peers() async => const [];
 
-  // 演示源无事件（事件桥只接基座源，Stream.empty 立即 onDone 禁止订阅）
+  // 无事件桥（事件桥只接基座源，Stream.empty 立即 onDone 禁止订阅）
   @override
   Stream<fab.NodeEventDto> events() => const Stream.empty();
 
-  // 演示源无口令/连接能力（页面 demoMode 分支不触达，触达即编码错误）
+  // 口令域：清单查询返回空；签发/撤销/设置与连接均为写操作，抛错兜底
   @override
   Future<TokenIssued> tempTokenRotate(String name, int expiresSecs) async =>
-      throw UnsupportedError('演示数据源无口令签发能力');
+      throw StateError('基座未加载');
 
   @override
-  Future<List<TokenView>> tokenList() async =>
-      throw UnsupportedError('演示数据源无口令清单能力');
+  Future<List<TokenView>> tokenList() async => const [];
 
   @override
-  Future<bool> tokenRevoke(String id) async =>
-      throw UnsupportedError('演示数据源无口令撤销能力');
+  Future<bool> tokenRevoke(String id) async => false;
 
   @override
   Future<TokenView> tokenFixedSet(String name, String plaintext) async =>
-      throw UnsupportedError('演示数据源无固定口令设置能力');
+      throw StateError('基座未加载');
 
   @override
   Future<String> connect(String shortId, String token, int timeoutSecs) async =>
-      throw UnsupportedError('演示数据源无 AUTH 连接能力');
+      throw StateError('基座未加载');
 
-  // 演示源无权限树/管理能力（页面 demoMode 分支用演示常量，触达即编码错误）
+  // 权限树：查询返回空；管理写操作抛错兜底
   @override
   Future<List<ShareEntry>> shares() async => const [];
 
@@ -597,100 +595,97 @@ class DemoRepository implements AppRepository {
 
   @override
   Future<void> allowAdd(String peerId, String proto, String target, int usageTtlSecs, int shareTtlSecs) async =>
-      throw UnsupportedError('演示数据源无权限管理能力');
+      throw StateError('基座未加载');
 
   @override
   Future<void> allowRenew(String peerId, String proto, String target) async =>
-      throw UnsupportedError('演示数据源无权限管理能力');
+      throw StateError('基座未加载');
 
   @override
   Future<void> allowRevoke(String peerId, String proto, String target) async =>
-      throw UnsupportedError('演示数据源无权限管理能力');
+      throw StateError('基座未加载');
 
-  // 演示源无统计视图（页面 demoMode 分支用演示常量，触达即编码错误）
+  // 统计视图：无记账数据
   @override
-  Future<List<OutStatView>> outStats() async => throw UnsupportedError('演示数据源无统计能力');
-
-  @override
-  Future<List<UseStatView>> useStats() async => throw UnsupportedError('演示数据源无统计能力');
-
-  // 演示源无组域能力（页面 demoMode 分支用演示常量，触达即编码错误）
-  @override
-  Future<bool> groupCreated() async => throw UnsupportedError('演示数据源无组域能力');
+  Future<List<OutStatView>> outStats() async => const [];
 
   @override
-  Future<TokenIssued> groupCreate() async => throw UnsupportedError('演示数据源无组域能力');
+  Future<List<UseStatView>> useStats() async => const [];
+
+  // 组域：未建组查询返回 false（合法默认）；其余操作均需基座，抛错兜底
+  @override
+  Future<bool> groupCreated() async => false;
 
   @override
-  Future<TokenIssued> groupRotate() async => throw UnsupportedError('演示数据源无组域能力');
+  Future<TokenIssued> groupCreate() async => throw StateError('基座未加载');
 
   @override
-  Future<GroupView> groupMyView() async => throw UnsupportedError('演示数据源无组域能力');
+  Future<TokenIssued> groupRotate() async => throw StateError('基座未加载');
+
+  @override
+  Future<GroupView> groupMyView() async => throw StateError('基座未加载');
 
   @override
   Future<GroupView> groupJoin(String groupId, String addr, String token, int timeoutSecs) async =>
-      throw UnsupportedError('演示数据源无组域能力');
+      throw StateError('基座未加载');
 
   @override
-  Future<Map<String, GroupView?>> groupJoinedViews() async =>
-      throw UnsupportedError('演示数据源无组域能力');
+  Future<Map<String, GroupView?>> groupJoinedViews() async => const {};
 
   @override
   Future<BigInt> groupGrant(String groupId, String proto, String target, int usageTtlSecs, int shareTtlSecs) async =>
-      throw UnsupportedError('演示数据源无组域能力');
+      throw StateError('基座未加载');
 
   @override
   Future<BigInt?> groupRevoke(String groupId, String proto, String target) async =>
-      throw UnsupportedError('演示数据源无组域能力');
+      throw StateError('基座未加载');
 
   @override
-  Future<BigInt> groupLeave(String groupId) async => throw UnsupportedError('演示数据源无组域能力');
+  Future<BigInt> groupLeave(String groupId) async => throw StateError('基座未加载');
 
   @override
   Future<BigInt?> groupRemoveMember(String groupId, String targetShortId) async =>
-      throw UnsupportedError('演示数据源无组域能力');
+      throw StateError('基座未加载');
 
-  // 演示源无会话能力（批次②决议 5：demoMode 下传输页不展示演示数据，触达即编码错误）
+  // 会话域：发送均为写操作，抛错兜底；事件流返回空
   @override
   Future<String> sendChat(String shortId, String text) async =>
-      throw UnsupportedError('演示数据源无消息发送能力');
+      throw StateError('基座未加载');
 
   @override
   Stream<ChatEvView> chatEvents() => const Stream.empty();
 
   @override
   Future<String> sendFile(String shortId, String localPath) async =>
-      throw UnsupportedError('演示数据源无文件传输能力');
+      throw StateError('基座未加载');
 
   @override
   Stream<TransferEvView> transferEvents() => const Stream.empty();
 
+  // 接收目录：返回合理默认值；更改属写操作，抛错兜底
   @override
   Future<String> recvDir() async => '~/Downloads/Swallowdesk';
 
   @override
-  Future<void> setRecvDir(String dir) async =>
-      throw UnsupportedError('演示数据源无接收目录更改能力');
+  Future<void> setRecvDir(String dir) async => throw StateError('基座未加载');
 
-  // 演示源无屏幕共享能力（批次③决议 5：demoMode 下共享/观看入口不展示，触达即编码错误）
+  // 屏幕共享：屏幕清单查询返回空；共享/观看/调节为写操作，抛错兜底
   @override
   Future<void> castProvide(int tier, {int? screenId}) async =>
-      throw UnsupportedError('演示数据源无屏幕共享能力');
+      throw StateError('基座未加载');
 
   @override
-  Future<List<fab.ScreenDto>> castScreens() async =>
-      throw UnsupportedError('演示数据源无屏幕共享能力');
+  Future<List<fab.ScreenDto>> castScreens() async => const [];
 
   @override
-  Future<void> castStop() async => throw UnsupportedError('演示数据源无屏幕共享能力');
+  Future<void> castStop() async => throw StateError('基座未加载');
 
   @override
-  Future<void> castWatch(String shortId) async =>
-      throw UnsupportedError('演示数据源无屏幕观看能力');
+  Future<void> castWatch(String shortId) async => throw StateError('基座未加载');
 
   @override
   Future<void> castStopWatch(String shortId) async =>
-      throw UnsupportedError('演示数据源无屏幕观看能力');
+      throw StateError('基座未加载');
 
   @override
   Stream<CastEventView> castEvents() => const Stream.empty();
@@ -698,21 +693,22 @@ class DemoRepository implements AppRepository {
   @override
   Stream<CastFrameView> castFrames() => const Stream.empty();
 
-  // 演示源无剪贴板/锁定/运行时调节能力（demoMode 不触达，触达即编码错误）
   @override
   Future<void> castUpdate(int? tier, {int? screenId}) async =>
-      throw UnsupportedError('演示数据源无运行时调节能力');
+      throw StateError('基座未加载');
 
+  // 剪贴板：发送为写操作，抛错兜底；事件流返回空
   @override
   Future<void> clipSend(String shortId, String text) async =>
-      throw UnsupportedError('演示数据源无剪贴板同步能力');
+      throw StateError('基座未加载');
 
   @override
   Stream<ClipEvView> clipEvents() => const Stream.empty();
 
+  // 输入锁定：状态查询返回 false（无锁定，合法默认）；设置为写操作，抛错兜底
   @override
   Future<void> rcBlockLocalInput(bool enable) async =>
-      throw UnsupportedError('演示数据源无输入锁定能力');
+      throw StateError('基座未加载');
 
   @override
   Future<bool> rcBlockLocalInputState() async => false;
@@ -720,21 +716,20 @@ class DemoRepository implements AppRepository {
   @override
   Stream<String> blockInputEvents() => const Stream.empty();
 
-  // 演示源无远控能力（观看窗 demoMode 不触达，触达即编码错误）
+  // 远控：均为写操作，抛错兜底；事件流返回空
   @override
-  Future<void> rcConnect(String shortId) async =>
-      throw UnsupportedError('演示数据源无远控能力');
+  Future<void> rcConnect(String shortId) async => throw StateError('基座未加载');
 
   @override
   Future<void> rcSendEvent(String shortId, String payload) async =>
-      throw UnsupportedError('演示数据源无远控能力');
+      throw StateError('基座未加载');
 
   @override
   Future<void> rcStopControl(String shortId) async =>
-      throw UnsupportedError('演示数据源无远控能力');
+      throw StateError('基座未加载');
 
   @override
-  Future<void> rcDisconnect() async => throw UnsupportedError('演示数据源无远控能力');
+  Future<void> rcDisconnect() async => throw StateError('基座未加载');
 
   @override
   Stream<RcEventView> rcEvents() => const Stream.empty();

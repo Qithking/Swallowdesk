@@ -60,14 +60,14 @@ class AppState extends ChangeNotifier {
   int theme = 0; // 0 亮色 1 深色 2 跟随系统（驱动 MaterialApp themeMode + AppColors 双色板）
   String? fixedPwd; // 本机固定口令（2026-12-03 接通：用户自设，经 tokenFixedSet 覆盖写，明文不回显）
   String? fixedPlain; // 固定口令明文（2026-12-03 UI：仅本会话内存暂存，设置成功后可查看/复制；重启后基座不回显则不可见）
-  // 身份面（批次①）：数据源探测后填充；demoMode=true 时页面显示演示标注
+  // 身份面（批次①）：数据源探测后填充；demoMode=true 时页面显示「基座未加载」空态
   AppRepository repo = DemoRepository();
   bool demoMode = true;
-  String shortId = Me.shortId;
-  String peerId = Me.peerId;
+  String shortId = ''; // 基座 init 后填充；demoMode 留空（页面显示「基座未加载」占位）
+  String peerId = '';
   // 实时对端快照（批次② AC-6）：事件只驱动重拉此快照，不携带状态（触发器原则）
   List<PeerSnapshot> peers = const [];
-  // 批次⑤：分组域状态（demoMode 分支用演示常量；基座模式走 repository）
+  // 批次⑤：分组域状态（demoMode 跳过刷新、页面走「基座未加载」空态；基座模式走 repository）
   GroupView? myGroup; // 我的分组（G 面权威视图；未创建 = null）
   Map<String, GroupView?> joinedGroups = {}; // 连接分组（组 id → 快照；G 不可达 = null）
   String? groupTokenPlain; // 组口令明文（签发/轮换响应缓存，重启后不可再取——邀请展示用）
@@ -101,7 +101,7 @@ class AppState extends ChangeNotifier {
   RcControlledView? rcCtl;
   void commit() => notifyListeners();
 
-  /// 分组域刷新（批次⑤）：我的分组 + 连接分组清单；演示源跳过（分组页走演示常量）
+  /// 分组域刷新（批次⑤）：我的分组 + 连接分组清单；demoMode 跳过（页面走「基座未加载」空态）
   Future<void> refreshGroups() async {
     final r = repo;
     if (demoMode || r is! FabricRepository) return;
@@ -128,8 +128,8 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  /// 会话在线态（批次② AC-6 接真）：Fabric 模式查实时快照；演示模式沿用演示
-  /// 常量（demoOnline 为 chatPeerMeta 现状口径）；分组会话（g: 前缀）在线态
+  /// 会话在线态（批次② AC-6 接真）：Fabric 模式查实时快照；demoMode 沿用调用方
+  /// 给定值（真实分支渲染对端恒按离线处理）；分组会话（g: 前缀）在线态
   /// 批次⑦精确化：我的分组（本端在组内）恒在线；连接分组按快照态（null = G 不可达离线）
   bool peerOnline(String key, bool demoOnline) {
     if (demoMode) return demoOnline;
@@ -371,7 +371,7 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
     super.initState();
     // 监听系统深浅色切换：主题为"跟随系统"时重建取色
     WidgetsBinding.instance.addObserver(this);
-    // 批次①：启动即探测基座数据源（优先 Fabric，失败回退演示数据）
+    // 批次①：启动即探测基座数据源（优先 Fabric，失败回退空数据源）
     _initBackend();
   }
 
@@ -390,7 +390,7 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
       // 默认 true 被短路，设备树永不装载（GUI 取证确认的初始化时序缺陷）
       state.demoMode = repo is DemoRepository;
       debugPrint(state.demoMode
-          ? '[backend] 演示数据源就绪 shortId=${id.shortId}（基座动态库未就绪）'
+          ? '[backend] 空数据源就绪（基座动态库未就绪，页面显示「基座未加载」空态）'
           : '[backend] 基座数据源就绪 shortId=${id.shortId}');
       // 批次③：签发本机临时口令（明文仅本次可见，重启重签；失败不阻断身份面）
       try {
@@ -436,8 +436,8 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
       // 批次②：事件桥只接基座源（演示源空流会立即 onDone，禁止订阅）
       await _bridgeEvents(repo);
     } catch (e) {
-      // 基座拉起异常 → 显式回退演示数据源（禁止静默混用），原因落日志可观测
-      debugPrint('[backend] 基座未就绪，回退演示数据源：$e');
+      // 基座拉起异常 → 显式回退空数据源（禁止静默混用），原因落日志可观测
+      debugPrint('[backend] 基座未就绪，回退空数据源：$e');
       final repo = DemoRepository();
       final id = await repo.init();
       state.repo = repo;
@@ -761,9 +761,9 @@ class _AppShellState extends State<AppShell> {
     return KeyEventResult.ignored;
   }
 
-  /// 会话缺省（批次②接真）：真实模式取 peers 首个 → 我的分组 → 连接分组，全空返回空串（传输页空态）；demo 无演示会话返回空串（决议 5）
+  /// 会话缺省（批次②接真）：真实模式取 peers 首个 → 我的分组 → 连接分组，全空返回空串（传输页空态）；demoMode 返回空串走空态
   String _chatFirst(AppState state) {
-    if (state.demoMode) return ''; // 决议 5：demo 不展示演示会话，传输页走空态
+    if (state.demoMode) return ''; // demoMode 不展示会话，传输页走「基座未加载」空态
     if (state.peers.isNotEmpty) return state.peers.first.shortId;
     if (state.myGroup != null) return 'g:${state.myGroup!.id}';
     return state.joinedGroups.keys.isNotEmpty ? 'g:${state.joinedGroups.keys.first}' : '';
@@ -777,7 +777,7 @@ class _AppShellState extends State<AppShell> {
       child: AnimatedBuilder(
         animation: state,
         builder: (context, _) {
-          // 会话缺省（批次⑦接真）：用户未选择时取真实清单首个；demo 沿用假消息键序
+          // 会话缺省（批次⑦接真）：用户未选择时取真实清单首个；demoMode 返回空串走空态
           final chat = state.chatTarget ?? _chatFirst(state);
           final page = switch (state.page) {
             0 => HomePage(state: state),
@@ -820,7 +820,8 @@ class _AppShellState extends State<AppShell> {
       ),
       padding: const EdgeInsets.all(10),
       child: Column(children: [
-        // 本机信息卡（me）：只保留 logo 占位 + 名称（2026-12-03 UI 简化）
+        // 本机信息卡（me）：只保留 logo 占位 + 名称（2026-12-03 UI 简化）；
+        // demoMode 显示「基座未加载」占位（基座未加载，无本机身份可展示）
         Container(
           margin: const EdgeInsets.only(bottom: 10),
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
@@ -838,18 +839,28 @@ class _AppShellState extends State<AppShell> {
             ),
             const SizedBox(width: 10),
             Expanded(
-              child: Text(Me.name, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, height: 1.3), maxLines: 1, overflow: TextOverflow.ellipsis),
+              child: Text(
+                state.demoMode ? '基座未加载' : '我的工作站',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  height: 1.3,
+                  color: state.demoMode ? AppColors.faint : null,
+                ),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
             ),
           ]),
         ),
         // 六页导航
         for (var i = 0; i < _navItems.length; i++) _navBtn(context, i),
         const Spacer(),
-        // 关于（占位演示）
+        // 关于
         MouseRegion(
           cursor: SystemMouseCursors.click,
           child: GestureDetector(
-            onTap: () => showAppToast(context, 'Swallowdesk · 基于 PeerFabric 基座（原型演示）'),
+            onTap: () => showAppToast(context, 'Swallowdesk · 基于 PeerFabric 基座'),
             child: Container(
               height: 40,
               padding: const EdgeInsets.symmetric(horizontal: 12),

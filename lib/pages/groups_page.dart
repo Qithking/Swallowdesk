@@ -18,13 +18,15 @@ class GroupsPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final mine = state.gtab == 0;
-    if (state.demoMode) return _demoBody(context, mine);
     return _realBody(context, mine);
   }
 
-  // ================= 原型分支（demoMode：沿用演示常量，行为不变） =================
+  // ================= 组域视图（demoMode：组域恒空 → 「基座未加载」空态） =================
 
-  Widget _demoBody(BuildContext context, bool mine) {
+  Widget _realBody(BuildContext context, bool mine) {
+    final my = state.myGroup;
+    final joined = state.joinedGroups;
+    final demo = state.demoMode; // 基座未加载：组域数据不可用，动作点击提示
     return SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -36,159 +38,30 @@ class GroupsPage extends StatelessWidget {
               onChanged: (i) { state.gtab = i; state.commit(); }),
           const Spacer(),
           if (mine)
-            PrimaryBtn('创建分组', icon: 'users',
-                onTap: () => showAppToast(context, '创建分组：生成组 id（G 节点 PeerId）+ 随机组口令（原型演示）'))
-          else
-            GhostBtn('加入分组', icon: 'key',
-                onTap: () => showAppToast(context, '凭组 id + 组口令入组（原型演示）')),
-        ]),
-        // tab 与分组列表间距对齐设备/统计页节奏（16，2026-12-03 UI 统一）
-        const SizedBox(height: 16),
-        for (final g in groups.where((g) => g.isOwner == mine)) ...[
-          _gcard(context, g, mine: mine),
-          const SizedBox(height: 14),
-        ],
-      ]),
-    );
-  }
-
-  /// 分组卡（gcard：卡头 / 接入设备 chips / 共享的权限 pills）
-  Widget _gcard(BuildContext context, Group g, {required bool mine}) {
-    return PanelCard(
-      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        // 卡头：users 图标 + 名称 + 身份徽章 + 成员数 + 组 id + 操作
-        Row(children: [
-          LineIcon('users', size: 16, color: AppColors.fg),
-          const SizedBox(width: 8),
-          Flexible(child: Text(g.name, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
-              maxLines: 1, overflow: TextOverflow.ellipsis)),
-          const SizedBox(width: 8),
-          Badge(g.isOwner ? '我创建 · 管理员' : '成员', kind: g.isOwner ? 'relay' : 'purple'),
-          const SizedBox(width: 6),
-          Badge('${g.members.length} 成员'),
-          const Spacer(),
-          Flexible(child: Text('组 id（G 节点 ShortId）${formatSid(g.id)}',
-              style: mono(10, color: AppColors.faint), maxLines: 1, overflow: TextOverflow.ellipsis)),
-          // 组 id 即 G 节点设备代码，提供复制入口（demo 沿用同交互）
-          CopySidBtn(g.id),
-          const SizedBox(width: 8),
-          if (mine)
-            ActButton('邀请成员', kind: 'blue', icon: 'plus',
-                onTap: () => showAppToast(context, '邀请成员：分享组 id + 组口令（原型演示）'))
-          else
-            ActButton('退出分组', kind: 'danger',
-                onTap: () => showAppToast(context, '退出分组：本机条目整批回收（原型演示）')),
-          if (mine) ...[
-            const SizedBox(width: 6),
-            ActButton('管理', onTap: () => showAppToast(context, '管理分组：登记权限 / 移除成员（原型演示）')),
-          ],
-        ]),
-        // 接入设备 chips（"我"高亮；在线绿点 / 离线灰点）
-        _gsec('接入设备（${g.members.length}）'),
-        Wrap(spacing: 6, runSpacing: 6, children: [for (final m in g.members) _chip(m)]),
-        // 共享的权限池 pills（连接分组中"我共享的"打 relay 标签）
-        _gsec('共享的权限（${g.perms.length}）'),
-        Wrap(spacing: 8, runSpacing: 6, children: [for (final pp in g.perms) _perm(pp, mine: mine, g: g)]),
-      ]),
-    );
-  }
-
-  Widget _gsec(String t) => Padding(
-        padding: const EdgeInsets.only(top: 10, bottom: 6),
-        child: Text(t, style: TextStyle(fontSize: 11, color: AppColors.faint)),
-      );
-
-  /// 成员 chip：在线状态点 + 别名(设备代码) + 复制图标（2026-12-03 二轮；
-  /// demo 数据 peers 表按 name 反查 shortId，查不到时仅显示别名）
-  Widget _chip(String m) {
-    final isMe = m == Me.name;
-    var online = isMe;
-    String? sid;
-    if (!online) {
-      for (final p in peers) {
-        if (p.name == m) {
-          online = p.online;
-          sid = p.shortId;
-          break;
-        }
-      }
-    }
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-      decoration: BoxDecoration(
-        color: isMe ? AppColors.accentBg : AppColors.panel2,
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: isMe ? onColor(AppColors.accent, .30) : AppColors.line),
-      ),
-      child: Row(mainAxisSize: MainAxisSize.min, children: [
-        Container(width: 6, height: 6,
-            decoration: BoxDecoration(shape: BoxShape.circle, color: online ? AppColors.ok : AppColors.offDot)),
-        const SizedBox(width: 6),
-        Text(isMe ? '$m（我）' : (sid != null ? aliasSidLabel(m, sid) : m), style: TextStyle(
-          fontSize: 11,
-          fontWeight: isMe ? FontWeight.w600 : FontWeight.w400,
-          color: isMe ? AppColors.accent : AppColors.dim,
-        )),
-        if (sid != null) CopySidBtn(sid),
-      ]),
-    );
-  }
-
-  /// 权限 pill：协议图标 + 协议名 + 来自谁（连接分组中我共享进组的加"我共享的"徽章）
-  Widget _perm(GroupPerm pp, {required bool mine, required Group g}) {
-    final mineTag = !mine && g.minePerms.contains(pp.proto);
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
-      decoration: BoxDecoration(color: AppColors.panel2, borderRadius: BorderRadius.circular(7),
-          border: Border.all(color: AppColors.line)),
-      child: Row(mainAxisSize: MainAxisSize.min, children: [
-        LineIcon(protoIcon(pp.proto), size: 13, color: AppColors.dim),
-        const SizedBox(width: 5),
-        Text(pp.proto, style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: AppColors.fg)),
-        const SizedBox(width: 5),
-        Text('来自 ${pp.from}', style: TextStyle(fontSize: 10, color: AppColors.dim)),
-        if (mineTag) ...[
-          const SizedBox(width: 6),
-          const Badge('我共享的', kind: 'relay'),
-        ],
-      ]),
-    );
-  }
-
-  // ================= 真实分支（基座模式：组域视图 + 组口令动作） =================
-
-  Widget _realBody(BuildContext context, bool mine) {
-    final my = state.myGroup;
-    final joined = state.joinedGroups;
-    return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        const PageHeader('分组', sub: '虚拟云端分组 G：组 id = G 节点 PeerId（ShortId 形态）· 组口令入组 · 流量点对点直达不经 G 中转 · 创建者即管理员'),
-        const SizedBox(height: 14),
-        // 2026-12-03 UI：主行动按钮移至页签右侧，随页签切换显示（同 demo 分支口径）
-        Row(children: [
-          PageTabs(tabs: const ['我的分组', '连接分组'], current: state.gtab,
-              onChanged: (i) { state.gtab = i; state.commit(); }),
-          const Spacer(),
-          if (mine)
             PrimaryBtn('创建分组', icon: 'users', onTap: () => _createGroup(context))
           else
             GhostBtn('加入分组', icon: 'key', onTap: () => _joinDialog(context)),
         ]),
-        // 同上：tab 与列表间距统一（2026-12-03）
+        // tab 与分组列表间距对齐设备/统计页节奏（16，2026-12-03 UI 统一）
         const SizedBox(height: 16),
         if (mine) ...[
           // 我的分组：未创建 → 空态；已创建 → G 面权威视图
+          // demoMode：组域不可用 → 「基座未加载」空态（动作点击提示）
           if (my == null)
-            _emptyCard('尚未创建分组', '创建分组即本机承载 G 节点（管理员）· 组 id = 本机设备代码')
+            _emptyCard(
+              demo ? '基座未加载' : '尚未创建分组',
+              demo ? '无法连接基座服务，分组数据不可用' : '创建分组即本机承载 G 节点（管理员）· 组 id = 本机设备代码',
+            )
           else ...[
             _realCard(context, my, mine: true),
             const SizedBox(height: 14),
           ],
         ] else ...[
           if (joined.isEmpty)
-            _emptyCard('尚未加入任何分组', '凭组 id + 组口令入组 · AUTH 通过即自动入组（4.7.3）')
+            _emptyCard(
+              demo ? '基座未加载' : '尚未加入任何分组',
+              demo ? '无法连接基座服务，分组数据不可用' : '凭组 id + 组口令入组 · AUTH 通过即自动入组（4.7.3）',
+            )
           else ...[
             for (final e in joined.entries) ...[
               e.value == null
@@ -203,7 +76,12 @@ class GroupsPage extends StatelessWidget {
     );
   }
 
-  /// 空态卡（未创建 / 未加入）
+  Widget _gsec(String t) => Padding(
+        padding: const EdgeInsets.only(top: 10, bottom: 6),
+        child: Text(t, style: TextStyle(fontSize: 11, color: AppColors.faint)),
+      );
+
+  /// 空态卡（未创建 / 未加入 / demoMode 基座未加载）
   Widget _emptyCard(String title, String desc) {
     return PanelCard(
       padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 22),
@@ -343,8 +221,10 @@ class GroupsPage extends StatelessWidget {
   void _fail(BuildContext context, String what, Object e) =>
       showAppToast(context, '$what失败：$e');
 
-  /// 创建分组 = 签发组口令（明文一次性）→ 缓存 + 弹邀请框
+  /// 创建分组 = 签发组口令（明文一次性）→ 缓存 + 弹邀请框；
+  /// demoMode：基座未加载拦截提示（口径：动作不可用，不发起仓库调用）
   Future<void> _createGroup(BuildContext context) async {
+    if (state.demoMode) return showAppToast(context, '基座未加载，无法连接基座服务');
     try {
       final r = await state.repo.groupCreate();
       state.groupTokenPlain = r.plaintext;
@@ -355,8 +235,10 @@ class GroupsPage extends StatelessWidget {
     }
   }
 
-  /// 邀请成员：组 id + 组口令明文展示（明文仅签发/轮换响应可见；缺失提示轮换）
+  /// 邀请成员：组 id + 组口令明文展示（明文仅签发/轮换响应可见；缺失提示轮换）；
+  /// demoMode：基座未加载拦截提示
   Future<void> _inviteDialog(BuildContext context) async {
+    if (state.demoMode) return showAppToast(context, '基座未加载，无法连接基座服务');
     final gid = state.myGroup?.id ?? state.shortId;
     final plain = state.groupTokenPlain;
     await showAppDialog<void>(context, builder: (ctx) => Column(mainAxisSize: MainAxisSize.min,
@@ -395,8 +277,10 @@ class GroupsPage extends StatelessWidget {
         ]),
       );
 
-  /// 凭 id 入组：组 id + 组口令（addr 空 → 绑定层发现驱动，同网段 mDNS 命中即拨）
+  /// 凭 id 入组：组 id + 组口令（addr 空 → 绑定层发现驱动，同网段 mDNS 命中即拨）；
+  /// demoMode：基座未加载拦截提示
   Future<void> _joinDialog(BuildContext context) async {
+    if (state.demoMode) return showAppToast(context, '基座未加载，无法连接基座服务');
     final gidCtl = TextEditingController();
     final tokCtl = TextEditingController();
     final res = await showAppDialog<(String, String)>(
@@ -431,8 +315,10 @@ class GroupsPage extends StatelessWidget {
     }
   }
 
-  /// 退出分组：确认 → 成员面 leave（条目整批回收；重启不再恢复）
+  /// 退出分组：确认 → 成员面 leave（条目整批回收；重启不再恢复）；
+  /// demoMode：基座未加载拦截提示
   Future<void> _leaveDialog(BuildContext context, String gid) async {
+    if (state.demoMode) return showAppToast(context, '基座未加载，无法连接基座服务');
     final ok = await showAppDialog<bool>(
       context,
       builder: (ctx) => Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -456,8 +342,10 @@ class GroupsPage extends StatelessWidget {
     }
   }
 
-  /// 管理面板：成员清单 + 移除（条目整批回收 + 断开其连接，4.7.4）
+  /// 管理面板：成员清单 + 移除（条目整批回收 + 断开其连接，4.7.4）；
+  /// demoMode：基座未加载拦截提示
   Future<void> _manageDialog(BuildContext context, GroupView g) async {
+    if (state.demoMode) return showAppToast(context, '基座未加载，无法连接基座服务');
     final victims = <String>{}; // 待移除短 id 集合
     await showAppDialog<void>(
       context,
