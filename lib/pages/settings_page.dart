@@ -1,12 +1,16 @@
+import 'dart:io';
+
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../icons.dart';
+import '../logger.dart' show logDirPrefKey, logEnabledPrefKey, SizeRotatingStorage;
 import '../main.dart' show AppState;
 import '../theme.dart';
 import '../widgets.dart';
 
-/// 设置页：卡片分节（通用 / 启动 / 提醒 / 文件 / 快捷键 / 连接与发现）
+/// 设置页：卡片分节（通用 / 启动 / 提醒 / 文件 / 日志 / 快捷键 / 连接与发现）
 /// 开关收口在 AppState —— "接受传入连接"与首页是同一状态，天然同步
 class SettingsPage extends StatefulWidget {
   final AppState state;
@@ -56,10 +60,22 @@ class _SettingsPageState extends State<SettingsPage> {
           _setRow('默认接受文件目录',
               // 批次②决议 2：展示基座实际接收目录（启动时恢复用户上一次选择）
               _dCode(state.recvDirPath, ' · 传输的文件自动保存至此，可按设备建子目录'),
-              ActButton('更改', onTap: () => _pickRecvDir(context, state))),
-          _setRow('日志保存目录',
-              _dCode('~/Library/Logs/Swallowdesk', ' · 运行日志与会话事件，便于排查'),
-              ActButton('打开', onTap: () => showAppToast(context, '打开日志目录（原型演示）')), last: true),
+              ActButton('更改', onTap: () => _pickRecvDir(context, state)), last: true),
+        ]),
+        const SizedBox(height: 14),
+        _card('term', '日志', [
+          _setRow('记录开关', Text('关闭后不再写入新的日志行（开关与目录设置重启后保留）',
+              style: _dStyle),
+              AppSwitch(on: state.logger.enabled, onChanged: (v) => _toggleLog(state, v))),
+          _setRow('保存目录',
+              // 日志分区②：展示当前生效目录（启动装配恢复用户上一次选择）
+              _dCode(state.logDirPath, ' · 单文件 5MB 滚动，保留最近 5 个'),
+              ActButton('更改', onTap: () => _pickLogDir(context, state))),
+          _setRow('打开目录', Text('在系统文件管理器中查看日志文件（macOS 访达 / Windows 资源管理器）',
+              style: _dStyle),
+              ActButton('打开', onTap: () => _openLogDir(context, state))),
+          _setRow('清空日志', Text('删除目录下全部日志文件，操作不可撤销', style: _dStyle),
+              ActButton('清空', onTap: () => _clearLogs(context, state)), last: true),
         ]),
         const SizedBox(height: 14),
         _card('chev', '快捷键', [
@@ -173,5 +189,64 @@ class _SettingsPageState extends State<SettingsPage> {
     final dir = await getDirectoryPath();
     if (dir == null) return;
     await state.changeRecvDir(dir);
+  }
+
+  // ---- 日志分区四项（spec 设置分区）：变更即时持久化，重启由启动装配恢复 ----
+
+  /// ① 记录开关：切 AppLogger.enabled（关闭后 log/user 直接 no-op）+ 持久化
+  Future<void> _toggleLog(AppState state, bool on) async {
+    state.logger.enabled = on;
+    state.commit();
+    final sp = await SharedPreferences.getInstance();
+    await sp.setBool(logEnabledPrefKey, on);
+  }
+
+  /// ② 保存目录：file_selector 选目录（复用接收目录的目录选择器交互）→
+  /// 切换存储实现（新目录从空开始）+ 持久化
+  Future<void> _pickLogDir(BuildContext context, AppState state) async {
+    final dir = await getDirectoryPath();
+    if (dir == null || dir == state.logDirPath) return;
+    state.logger.flush(); // 旧目录先收敛在途行，避免丢尾
+    state.logger.storage = SizeRotatingStorage(dir: dir);
+    state.logDirPath = dir;
+    state.commit();
+    final sp = await SharedPreferences.getInstance();
+    await sp.setString(logDirPrefKey, dir);
+    if (context.mounted) showAppToast(context, '日志目录已更改');
+  }
+
+  /// ③ 打开目录：macOS `open` / Windows `explorer`；目录不存在先创建
+  Future<void> _openLogDir(BuildContext context, AppState state) async {
+    try {
+      await Directory(state.logDirPath).create(recursive: true);
+      final cmd = Platform.isWindows ? 'explorer' : 'open';
+      await Process.run(cmd, [state.logDirPath]);
+    } catch (e) {
+      if (context.mounted) showAppToast(context, '打开日志目录失败：$e');
+    }
+  }
+
+  /// ④ 清空日志：确认后先 flush 收敛队列再清全部文件（开关/目录设置保留）
+  Future<void> _clearLogs(BuildContext context, AppState state) async {
+    final ok = await showAppDialog<bool>(
+      context,
+      builder: (dctx) => Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const DlgHead('清空日志', desc: '删除日志目录下全部日志文件（含滚动历史），操作不可撤销。'),
+          const SizedBox(height: 16),
+          Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+            ActButton('取消', onTap: () => Navigator.pop(dctx, false)),
+            const SizedBox(width: 8),
+            ActButton('清空', onTap: () => Navigator.pop(dctx, true)),
+          ]),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    state.logger.flush();
+    state.logger.storage.clear();
+    if (context.mounted) showAppToast(context, '日志已清空');
   }
 }

@@ -259,8 +259,11 @@ class _HomePageState extends State<HomePage> {
       state.fixedPwd = 'set'; // 仅存"已设置"标记，明文不落盘
       state.fixedPlain = a; // 本会话暂存明文（2026-12-03 UI：供查看/复制，重启后不可见）
       state.commit();
+      // 口令记录点：只记动作成败，固定口令明文严禁入日志
+      state.logger.user('fixedPwd.set', fields: {'ok': true});
       if (context.mounted) showAppToast(context, '固定口令已保存，新连接将使用固定口令验证');
     } catch (e) {
+      state.logger.warn('auth', '固定口令设置失败：$e');
       if (context.mounted) showAppToast(context, '固定口令设置失败：$e');
     }
   }
@@ -345,8 +348,11 @@ class _HomePageState extends State<HomePage> {
       state.tokenPlain = tk.plaintext;
       state.tokenId = tk.token.id;
       state.commit();
+      // 口令记录点：只记元数据，不记明文与口令 id（键名含 token 会被脱敏）
+      state.logger.user('tempPwd.rotate', fields: {'ok': true});
       showAppToast(context, '临时口令已轮换 · 旧口令全部失效（已准入设备不受影响）');
     } catch (e) {
+      state.logger.warn('auth', '临时口令轮换失败：$e');
       if (!context.mounted) return;
       showAppToast(context, '轮换失败：$e');
     }
@@ -372,12 +378,15 @@ class _HomePageState extends State<HomePage> {
     state.commit();
     try {
       await state.repo.connect(shortId, token, 15);
+      // AUTH 连接记录点（spec user story 7）：只记设备代码与成败，口令明文不入日志
+      state.logger.user('connect', fields: {'peer': shortId, 'ok': true});
       if (!context.mounted) return;
       await state.addRecent(RecentEntry(
           shortId: shortId, ts: DateTime.now().millisecondsSinceEpoch ~/ 1000));
       state.commit();
       showAppToast(context, 'AUTH 通过 · ${formatSid(shortId)} 已准入（会话窗口属后续切片）');
     } catch (e) {
+      state.logger.warn('auth', '连接失败：$e', fields: {'peer': shortId});
       if (!context.mounted) return;
       showAppToast(context, '连接失败：$e');
     } finally {

@@ -136,25 +136,33 @@ class DevicePage extends StatelessWidget {
   static const _uttlSecs = {'未设置（不过期）': 0, '30 分钟': 1800, '2 小时': 7200, '8 小时': 28800, '24 小时': 86400};
   static const _sttlSecs = {'未设置（不过期）': 0, '24 小时': 86400, '7 天': 604800, '30 天': 2592000};
 
-  /// 批次④：Fabric 动作统一执行（基座 API → 双树重拉 → toast；失败不崩页）
-  Future<void> _run(BuildContext context, Future<void> Function() act, String okMsg) async {
+  /// 批次④：Fabric 动作统一执行（基座 API → 双树重拉 → toast；失败不崩页）。
+  /// [action]/[fields] 供权限记录点（spec：开放/续期/回收可追溯，只记元数据不记口令）
+  Future<void> _run(BuildContext context, Future<void> Function() act, String okMsg,
+      {String action = 'perm', Map<String, Object?> fields = const {}}) async {
     try {
       await act();
+      state.logger.user(action, fields: {...fields, 'ok': true});
       await state.refreshDeviceTree();
       if (context.mounted) showAppToast(context, okMsg);
     } catch (e) {
+      state.logger.warn('perm', '权限操作失败：$e', fields: fields);
       if (context.mounted) showAppToast(context, '操作失败：${'$e'.split('\n').first}');
     }
   }
 
   /// 续期（一级行 = 通配整组重置；基座 API）
   void _renewShare(BuildContext context, Share s) {
-    _run(context, () => state.repo.allowRenew('*', s.protoName, s.target), '续期成功：同组全部对端墙钟已重置');
+    _run(context, () => state.repo.allowRenew('*', s.protoName, s.target),
+        '续期成功：同组全部对端墙钟已重置',
+        action: 'perm.renew', fields: {'scope': '*', 'proto': s.protoName, 'target': s.target});
   }
 
   /// 续期（二级行 = 指定对端）
   void _renewChild(BuildContext context, Share s, ShareChild c) {
-    _run(context, () => state.repo.allowRenew(c.pid!, s.protoName, s.target), '续期成功：墙钟已重置（${c.peer}）');
+    _run(context, () => state.repo.allowRenew(c.pid!, s.protoName, s.target),
+        '续期成功：墙钟已重置（${c.peer}）',
+        action: 'perm.renew', fields: {'peer': c.peer, 'proto': s.protoName, 'target': s.target});
   }
 
   /// 观看对端屏幕（批次③ AC-4，设备页消费端 cast 行入口）：castWatch → 渲染窗。
@@ -162,7 +170,10 @@ class DevicePage extends StatelessWidget {
   Future<void> _watchScreen(BuildContext context, Grant g) async {
     try {
       await state.repo.castWatch(g.peer);
+      // 屏幕共享记录点（spec：起止可追溯，只记对端设备代码）
+      state.logger.user('cast.watch', fields: {'peer': g.peer});
     } catch (e) {
+      state.logger.warn('cast', '观看失败：$e', fields: {'peer': g.peer});
       if (context.mounted) showAppToast(context, '观看失败：$e');
       return;
     }
@@ -402,12 +413,16 @@ class DevicePage extends StatelessWidget {
 
   /// 回收（一级行 = 通配整组下线；基座 API）
   void _revokeShare(BuildContext context, Share s) {
-    _run(context, () => state.repo.allowRevoke('*', s.protoName, s.target), '已回收 ${s.proto}（整组下线 + 断开在建会话）');
+    _run(context, () => state.repo.allowRevoke('*', s.protoName, s.target),
+        '已回收 ${s.proto}（整组下线 + 断开在建会话）',
+        action: 'perm.revoke', fields: {'scope': '*', 'proto': s.protoName, 'target': s.target});
   }
 
   /// 回收（二级行 = 指定对端条目下线）
   void _revokeChild(BuildContext context, Share s, ShareChild c) {
-    _run(context, () => state.repo.allowRevoke(c.pid!, s.protoName, s.target), '已回收对 ${c.peer} 的使用授权');
+    _run(context, () => state.repo.allowRevoke(c.pid!, s.protoName, s.target),
+        '已回收对 ${c.peer} 的使用授权',
+        action: 'perm.revoke', fields: {'peer': c.peer, 'proto': s.protoName, 'target': s.target});
   }
 
   /// 开放权限对话框（移植原型 dlg）：授权对象 / 协议 / target / 双有效期
@@ -479,6 +494,9 @@ class DevicePage extends StatelessWidget {
       context,
       () => state.repo.allowAdd(peerId, protoCode, target, _uttlSecs[u]!, _sttlSecs[s]!),
       '已开放 $protoName → $target（Gate 白名单已登记）',
+      action: 'perm.add',
+      fields: {'peer': peerId, 'proto': protoCode, 'target': target,
+          'uttlSecs': _uttlSecs[u], 'sttlSecs': _sttlSecs[s]},
     );
   }
 }

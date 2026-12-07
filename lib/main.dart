@@ -8,6 +8,7 @@ import 'package:window_manager/window_manager.dart';
 
 import 'data.dart';
 import 'icons.dart';
+import 'logger.dart';
 import 'pages/device_page.dart';
 import 'pages/groups_page.dart';
 import 'pages/home_page.dart';
@@ -99,6 +100,11 @@ class AppState extends ChangeNotifier {
   bool castSharing = false;
   // 批次⑥ TwinDesk 口径：被控会话运行态（常驻条 + 锁定开关；controlledStart/Stop 生命周期）
   RcControlledView? rcCtl;
+  // 应用日志器（双层接口：分级记录 → 存储落盘；记录开关/目录由启动装配读持久化值校正，
+  // 目录未持久化时用平台默认：macOS ~/Library/Logs/Swallowdesk，Windows %APPDATA%\Swallowdesk\logs）
+  final AppLogger logger = AppLogger(storage: SizeRotatingStorage(dir: defaultLogDir()));
+  /// 当前日志目录（设置页「日志」分区显示与切换用；与 logger.storage 保持同步）
+  String logDirPath = defaultLogDir();
   void commit() => notifyListeners();
 
   /// 分组域刷新（批次⑤）：我的分组 + 连接分组清单；demoMode 跳过（页面走「基座未加载」空态）
@@ -111,7 +117,7 @@ class AppState extends ChangeNotifier {
       commit();
     } catch (e) {
       // 组域刷新失败不阻断其余页（G 离线时 joinedViews 已按 null 降级）
-      debugPrint('[backend] 分组域刷新失败：$e');
+      logger.warn('backend', '分组域刷新失败：$e');
     }
   }
 
@@ -124,7 +130,7 @@ class AppState extends ChangeNotifier {
       statsUse = await r.useStats();
       commit();
     } catch (e) {
-      debugPrint('[backend] 统计刷新失败：$e');
+      logger.warn('backend', '统计刷新失败：$e');
     }
   }
 
@@ -159,7 +165,7 @@ class AppState extends ChangeNotifier {
       // 本机别名独立存键：init 时本机 shortId 未知，重启广播必须独立读取
       ownAlias = sp.getString(_ownAliasKey);
     } catch (e) {
-      debugPrint('[alias] 装载失败，按空处理：$e');
+      logger.warn('alias', '别名装载失败，按空处理：$e');
     }
   }
 
@@ -172,6 +178,8 @@ class AppState extends ChangeNotifier {
       localAlias[shortId] = a;
     }
     commit();
+    // 设置变更记录点（spec user story 12；别名文本属用户输入内容不入日志，只记设备代码）
+    logger.user('alias.set', fields: {'peer': shortId});
     // 本机别名 → 同步写独立键（下次重启 init 广播生效；基座构造期固定）
     if (shortId == this.shortId) ownAlias = a.isNotEmpty ? a : null;
     try {
@@ -185,7 +193,7 @@ class AppState extends ChangeNotifier {
         }
       }
     } catch (e) {
-      debugPrint('[alias] 持久化失败：$e');
+      logger.warn('alias', '别名持久化失败：$e');
     }
   }
 
@@ -226,7 +234,7 @@ class AppState extends ChangeNotifier {
       }
       recents = list;
     } catch (e) {
-      debugPrint('[recents] 装载失败，按空处理：$e');
+      logger.warn('recents', '最近连接装载失败，按空处理：$e');
       recents = const [];
     }
   }
@@ -240,7 +248,7 @@ class AppState extends ChangeNotifier {
       final sp = await SharedPreferences.getInstance();
       await sp.setStringList(_recentsKey, [for (final r in recents) jsonEncode(r.toJson())]);
     } catch (err) {
-      debugPrint('[recents] 持久化失败：$err');
+      logger.warn('recents', '最近连接持久化失败：$err');
     }
   }
 
@@ -270,7 +278,7 @@ class AppState extends ChangeNotifier {
       liveMsgs[key] = [...hist, ...?cur];
       if (cur != null && cur.isNotEmpty) commit();
     } catch (e) {
-      debugPrint('[chat] 历史装载失败 $key：$e');
+      logger.warn('chat', '历史装载失败 $key：$e');
     }
   }
 
@@ -292,7 +300,7 @@ class AppState extends ChangeNotifier {
       await sp.setStringList(
           '$_chatHistPrefix$key', [for (final m in trimmed) jsonEncode(m.toJson())]);
     } catch (e) {
-      debugPrint('[chat] 历史落盘失败 $key：$e');
+      logger.warn('chat', '历史落盘失败 $key：$e');
     }
   }
 
@@ -300,13 +308,15 @@ class AppState extends ChangeNotifier {
   Future<void> changeRecvDir(String dir) async {
     recvDirPath = dir;
     commit();
+    // 设置变更记录点（spec user story 12：知道配置何时被改动；只记路径元数据）
+    logger.user('recvDir.set', fields: {'dir': dir});
     if (demoMode) return;
     try {
       await repo.setRecvDir(dir);
       final sp = await SharedPreferences.getInstance();
       await sp.setString(_recvDirKey, dir);
     } catch (e) {
-      debugPrint('[recvDir] 更改失败：$e');
+      logger.warn('recvDir', '接收目录更改失败：$e');
     }
   }
 
@@ -317,7 +327,7 @@ class AppState extends ChangeNotifier {
       shares = await repo.shares();
       grants = await repo.grants();
     } catch (e) {
-      debugPrint('[backend] 设备树拉取失败：$e');
+      logger.warn('backend', '设备树拉取失败：$e');
     }
     commit();
   }
@@ -371,6 +381,24 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
     super.initState();
     // 监听系统深浅色切换：主题为"跟随系统"时重建取色
     WidgetsBinding.instance.addObserver(this);
+    // 日志系统先于基座装配（初始化链本身即日志记录点：基座加载成败/回退原因）
+    _initLogger();
+  }
+
+  /// 日志系统配置装载（shared_preferences：记录开关 + 日志目录）。
+  /// 装载失败按默认装配继续不阻断初始化链；完成后才探测基座数据源。
+  Future<void> _initLogger() async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      state.logger.enabled = sp.getBool(logEnabledPrefKey) ?? true;
+      final dir = sp.getString(logDirPrefKey);
+      if (dir != null && dir != state.logDirPath) {
+        state.logger.storage = SizeRotatingStorage(dir: dir);
+        state.logDirPath = dir;
+      }
+    } catch (e) {
+      debugPrint('[logger] 配置装载失败，按默认装配：$e');
+    }
     // 批次①：启动即探测基座数据源（优先 Fabric，失败回退空数据源）
     _initBackend();
   }
@@ -378,7 +406,7 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
   /// 基座数据源探测 + 身份拉取（首页设备代码 / rail 状态显示）
   Future<void> _initBackend() async {
     try {
-      final repo = await AppRepository.detect();
+      final repo = await AppRepository.detect(log: state.logger); // 回退原因落应用日志
       // 2026-12-03：别名先于 init 装载（init 传入 NodeConfig.alias 广播给其他设备）
       await state.loadAlias();
       final id = await repo.init(alias: state.ownAlias);
@@ -389,16 +417,18 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
       // 在 _bridgeEvents → _refreshPeers 内执行，赋值后置会让首拉读到
       // 默认 true 被短路，设备树永不装载（GUI 取证确认的初始化时序缺陷）
       state.demoMode = repo is DemoRepository;
-      debugPrint(state.demoMode
-          ? '[backend] 空数据源就绪（基座动态库未就绪，页面显示「基座未加载」空态）'
-          : '[backend] 基座数据源就绪 shortId=${id.shortId}');
+      // 初始化链记录点（spec user story 11）：数据源就绪模式 + 本机设备代码
+      state.logger.user('backend.init',
+          fields: {'mode': state.demoMode ? 'demo' : 'fabric', 'shortId': id.shortId});
       // 批次③：签发本机临时口令（明文仅本次可见，重启重签；失败不阻断身份面）
       try {
         final tk = await repo.tempTokenRotate('swallowdesk', 3600);
         state.tokenPlain = tk.plaintext;
         state.tokenId = tk.token.id;
+        // 口令记录点：只记元数据（不记明文/口令 id——键名含 token 会被脱敏）
+        state.logger.user('tempPwd.rotate', fields: {'ok': true});
       } catch (e) {
-        debugPrint('[backend] 临时口令签发失败：$e');
+        state.logger.warn('backend', '临时口令签发失败：$e');
       }
       // 2026-12-03 双实例实测修复：固定口令设置态回读——tokenFixedSet 仅在
       // 内存标记 fixedPwd，重启后首页恒显"未设置"；从基座 tokenList 回读
@@ -408,7 +438,7 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
           final tokens = await repo.tokenList();
           if (tokens.any((t) => t.fixed)) state.fixedPwd = 'set';
         } catch (e) {
-          debugPrint('[backend] 固定口令状态回读失败：$e');
+          state.logger.warn('backend', '固定口令状态回读失败：$e');
         }
       }
       // 批次③：装载最近连接（shared_preferences 持久化）
@@ -424,7 +454,7 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
         }
         state.recvDirPath = dir;
       } catch (e) {
-        debugPrint('[backend] 接收目录恢复失败：$e');
+        state.logger.warn('backend', '接收目录恢复失败：$e');
       }
       // 批次②：会话域事件桥（聊天/传输，演示源空流禁止订阅）
       _bridgeChat(repo);
@@ -437,7 +467,7 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
       await _bridgeEvents(repo);
     } catch (e) {
       // 基座拉起异常 → 显式回退空数据源（禁止静默混用），原因落日志可观测
-      debugPrint('[backend] 基座未就绪，回退空数据源：$e');
+      state.logger.error('backend', '基座未就绪，回退空数据源：$e');
       final repo = DemoRepository();
       final id = await repo.init();
       state.repo = repo;
@@ -458,10 +488,13 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
     repo.events().listen(
       (_) => _refreshPeers(repo),
       onDone: () {
-        debugPrint('[backend] 事件流断开，5s 后重订阅');
-        Future.delayed(const Duration(seconds: 5), () => _bridgeEvents(repo));
+        state.logger.warn('backend', '事件流断开，5s 后重订阅');
+        Future.delayed(const Duration(seconds: 5), () {
+          state.logger.info('backend', '事件流重订阅');
+          _bridgeEvents(repo);
+        });
       },
-      onError: (Object e) => debugPrint('[backend] 事件流错误：$e'),
+      onError: (Object e) => state.logger.warn('backend', '事件流错误：$e'),
     );
   }
 
@@ -469,12 +502,12 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
   Future<void> _refreshPeers(AppRepository repo) async {
     try {
       state.peers = await repo.peers();
-      // 联调可观测：快照摘要落日志（AC-6 在线态翻转证据链）
-      debugPrint('[backend] peers 快照刷新 ${state.peers.length}: '
+      // 联调可观测：快照摘要落日志（AC-6 在线态翻转证据链；事件频度低适合落盘）
+      state.logger.info('backend', 'peers 快照刷新 ${state.peers.length}: '
           '${state.peers.map((p) => '${p.shortId}/${p.direction}').join(" ")}');
       state.commit();
     } catch (e) {
-      debugPrint('[backend] peers 快照拉取失败：$e');
+      state.logger.warn('backend', 'peers 快照拉取失败：$e');
     }
     // 批次④：设备页双树随事件联动重拉（used 计数等运行态面）
     await state.refreshDeviceTree();
@@ -490,16 +523,18 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
     if (state.demoMode) return;
     repo.chatEvents().listen(_onChatEv,
         onDone: () {
-          debugPrint('[chat] 流断开，5s 后重订阅');
+          state.logger.warn('chat', '聊天流断开，5s 后重订阅');
           Future.delayed(const Duration(seconds: 5), () => _bridgeChat(repo));
         },
-        onError: (Object e) => debugPrint('[chat] 流错误：$e'));
+        onError: (Object e) => state.logger.warn('chat', '聊天流错误：$e'));
   }
 
   void _onChatEv(ChatEvView e) {
     final n = DateTime.fromMillisecondsSinceEpoch(e.ts);
     final t =
         '${n.hour.toString().padLeft(2, '0')}:${n.minute.toString().padLeft(2, '0')}';
+    // 会话收发记录点只记元数据（spec：消息正文严禁入日志，不记 e.text）
+    state.logger.user('msg.recv', fields: {'peer': e.from});
     state.addLiveMsg(e.from, ChatMsg(k: 'text', dir: 'in', tx: e.text, t: t));
   }
 
@@ -509,10 +544,10 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
     if (state.demoMode) return;
     repo.transferEvents().listen(_onTransferEv,
         onDone: () {
-          debugPrint('[fs] 流断开，5s 后重订阅');
+          state.logger.warn('fs', '传输流断开，5s 后重订阅');
           Future.delayed(const Duration(seconds: 5), () => _bridgeTransfer(repo));
         },
-        onError: (Object e) => debugPrint('[fs] 流错误：$e'));
+        onError: (Object e) => state.logger.warn('fs', '传输流错误：$e'));
   }
 
   void _onTransferEv(TransferEvView e) {
@@ -594,10 +629,10 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
       }
     },
         onDone: () {
-          debugPrint('[cast] 流断开，5s 后重订阅');
+          state.logger.warn('cast', '实时流断开，5s 后重订阅');
           Future.delayed(const Duration(seconds: 5), () => _bridgeCast(repo));
         },
-        onError: (Object e) => debugPrint('[cast] 流错误：$e'));
+        onError: (Object e) => state.logger.warn('cast', '实时流错误：$e'));
   }
 
   /// 被控弹窗开启态（防重复弹 + ControlledStop 自动 pop）
@@ -615,10 +650,13 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
       if (overlay == null) return;
       switch (e.kind) {
         case 'controlledStart':
+          // 被控会话记录点（spec user story 8：知道谁在什么时候接入过）
+          state.logger.user('rc.controlledStart', fields: {'peer': e.peer});
           state.rcCtl = RcControlledView(peer: e.peer, since: DateTime.now());
           state.commit();
           _showRcControlled(repo, e.peer);
         case 'controlledStop':
+          state.logger.user('rc.controlledStop', fields: {'peer': e.peer, 'reason': e.reason});
           if (_rcDialogOpen) _navKey.currentState?.pop();
           if (state.rcCtl?.locked == true) {
             repo.rcBlockLocalInput(false).catchError((Object e) {});
@@ -627,14 +665,15 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
           state.commit();
           showAppToastVia(overlay, '${formatSid(e.peer)} 已停止控制：${e.reason}');
         case 'injectError':
+          state.logger.warn('rc', '输入注入失败：${e.reason}');
           showAppToastVia(overlay, e.reason);
       }
     },
         onDone: () {
-          debugPrint('[rc] 流断开，5s 后重订阅');
+          state.logger.warn('rc', '远控流断开，5s 后重订阅');
           Future.delayed(const Duration(seconds: 5), () => _bridgeRc(repo));
         },
-        onError: (Object e) => debugPrint('[rc] 流错误：$e'));
+        onError: (Object e) => state.logger.warn('rc', '远控流错误：$e'));
     // 批次⑥：输入锁定错误桥（钩子装配失败如 macOS 权限缺失 → 中文引导 toast）
     repo.blockInputEvents().listen((msg) {
       final overlay = _navKey.currentState?.overlay;
@@ -643,7 +682,7 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
         onDone: () {
           Future.delayed(const Duration(seconds: 5), () => _bridgeBlockInput(repo));
         },
-        onError: (Object e) => debugPrint('[lockin] 流错误：$e'));
+        onError: (Object e) => state.logger.warn('lockin', '输入锁定流错误：$e'));
   }
 
   /// 输入锁定错误流重订阅入口（onDone 重订阅链）
@@ -947,8 +986,11 @@ class _RcControlledPanelState extends State<RcControlledPanel> {
   Future<void> _toggleLock(bool on) async {
     try {
       await widget.repo.rcBlockLocalInput(on);
+      // 锁定记录点（spec user story 8：锁定相关操作可追溯，只记开关态）
+      widget.state.logger.user('lock.set', fields: {'on': on});
       if (mounted) setState(() => widget.state.rcCtl?.locked = on);
     } catch (e) {
+      widget.state.logger.warn('lock', '输入锁定失败：$e');
       if (mounted) showAppToast(context, '输入锁定失败：$e');
     }
   }
@@ -1005,8 +1047,9 @@ class _RcControlledPanelState extends State<RcControlledPanel> {
               widget.onMinimize();
               try {
                 await widget.repo.rcDisconnect();
+                widget.state.logger.user('rc.disconnect');
               } catch (e) {
-                debugPrint('[rc] rcDisconnect 失败：$e');
+                widget.state.logger.warn('rc', '一键断开失败：$e');
               }
             }),
           ]),
@@ -1064,8 +1107,10 @@ class _RcControlledBarState extends State<RcControlledBar> {
             final on = !rc.locked;
             try {
               await widget.state.repo.rcBlockLocalInput(on);
+              widget.state.logger.user('lock.set', fields: {'on': on});
               setState(() => rc.locked = on);
             } catch (e) {
+              widget.state.logger.warn('lock', '输入锁定失败：$e');
               if (mounted) showAppToast(this.context, '输入锁定失败：$e');
             }
           },
@@ -1090,8 +1135,9 @@ class _RcControlledBarState extends State<RcControlledBar> {
           onTap: () async {
             try {
               await widget.state.repo.rcDisconnect();
+              widget.state.logger.user('rc.disconnect');
             } catch (e) {
-              debugPrint('[rc] rcDisconnect 失败：$e');
+              widget.state.logger.warn('rc', '一键断开失败：$e');
             }
           },
           active: false,

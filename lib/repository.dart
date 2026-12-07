@@ -8,8 +8,9 @@ import 'dart:io' show File, Platform; // 三端 dylib 加载链（平台判定 +
 import 'dart:typed_data' show Uint8List; // CastFrameView 帧载荷类型
 
 import 'package:fabric_flutter/fabric_flutter.dart' as fab;
-import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated_io.dart' as frb;
+
+import 'logger.dart';
 
 /// 本机身份快照
 class Identity {
@@ -535,16 +536,17 @@ abstract class AppRepository {
   /// 远控事件流（被控端：接入/结束/注入失败引导；控制端 v1 无事件）
   Stream<RcEventView> rcEvents();
 
-  /// 数据源探测：优先基座（绑定包动态库就绪），失败回退空数据源
-  static Future<AppRepository> detect() async {
+  /// 数据源探测：优先基座（绑定包动态库就绪），失败回退空数据源。
+  /// [log] 可选注入日志器：回退原因落应用日志可观测（禁止静默混用）
+  static Future<AppRepository> detect({AppLogger? log}) async {
     final repo = FabricRepository();
     try {
       await repo.ensureLibrary();
       return repo;
     } catch (e) {
       // 动态库未就绪（未构建 / 符号不匹配需重建 dylib / 非 macOS 平台批次⑧才覆盖）
-      // → 空数据源（demoMode：页面显示「基座未加载」空态）；回退原因落日志可观测（禁止静默混用）
-      debugPrint('[backend] 基座动态库加载失败，回退空数据源：$e');
+      // → 空数据源（demoMode：页面显示「基座未加载」空态）
+      log?.warn('backend', '基座动态库加载失败，回退空数据源：$e');
       return DemoRepository();
     }
   }

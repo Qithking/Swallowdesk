@@ -558,14 +558,19 @@ class _TransferPageState extends State<TransferPage> {
     final path = file.path;
     final name = path.split('/').last;
     try {
-      final size = fmtBytes(await File(path).length());
+      // 文件记录点只记元数据（文件名 + 字节数），文件内容严禁入日志
+      final bytes = await File(path).length();
       await st.addLiveMsg(
           target,
           ChatMsg(
-              k: 'file', dir: 'out', name: name, size: size, pct: 0, done: false, t: _now()));
+              k: 'file', dir: 'out', name: name, size: fmtBytes(bytes), pct: 0, done: false, t: _now()));
+      st.logger.user('file.send', fields: {'peer': target, 'name': name, 'bytes': bytes});
       await st.repo.sendFile(target, path);
+      // sendFile 返回 = 传输收敛（进度/失败经事件流回填气泡）
+      st.logger.user('file.send.done', fields: {'peer': target, 'name': name});
     } catch (e) {
       // 拨号失败 / 对端软限拒绝等无事件路径：气泡标记中断 + 原因提示
+      st.logger.warn('fs', '发送失败：$e', fields: {'peer': target, 'name': name});
       if (!mounted) return;
       showAppToast(context, '发送失败：$e');
       final msgs = st.msgsOf(target);
@@ -593,9 +598,12 @@ class _TransferPageState extends State<TransferPage> {
     if (st.castSharing) {
       try {
         await st.repo.castStop();
+        // 屏幕共享记录点（spec：起止可追溯）
+        st.logger.user('cast.stop');
         st.castSharing = false;
         st.commit();
       } catch (e) {
+        st.logger.warn('cast', '停止共享失败：$e');
         if (mounted) showAppToast(context, '停止共享失败：$e');
       }
       return;
@@ -606,11 +614,13 @@ class _TransferPageState extends State<TransferPage> {
     final (tier, screenId) = picked;
     try {
       await st.repo.castProvide(tier, screenId: screenId);
+      st.logger.user('cast.start', fields: {'tier': tier, 'screen': screenId});
       if (!mounted) return; // 跨 async gap：采集开启后页面可能已卸载
       st.castSharing = true;
       st.commit();
       showAppToast(context, '屏幕共享已开启 · 观众接入将弹窗提示');
     } catch (e) {
+      st.logger.warn('cast', '共享失败：$e', fields: {'tier': tier});
       if (mounted) showAppToast(context, '共享失败：$e');
     }
   }
@@ -621,7 +631,10 @@ class _TransferPageState extends State<TransferPage> {
     final st = widget.state;
     try {
       await st.repo.castWatch(target);
+      // 屏幕共享观看记录点：只记对端设备代码
+      st.logger.user('cast.watch', fields: {'peer': target});
     } catch (e) {
+      st.logger.warn('cast', '观看失败：$e', fields: {'peer': target});
       if (mounted) showAppToast(context, '观看失败：$e');
       return;
     }
@@ -637,9 +650,12 @@ class _TransferPageState extends State<TransferPage> {
     setState(() => st.emoOpen = false);
     try {
       await st.repo.sendChat(target, v);
+      // 会话收发记录点（spec：只记元数据，消息正文严禁入日志）
+      st.logger.user('msg.send', fields: {'peer': target});
       // 本地直落 out 气泡（chat_send 不回显，发送端不经事件流）
       await st.addLiveMsg(target, ChatMsg(k: 'text', dir: 'out', tx: v, t: _now()));
     } catch (e) {
+      st.logger.warn('chat', '消息发送失败：$e', fields: {'peer': target});
       if (context.mounted) showAppToast(context, '发送失败：$e');
     }
   }

@@ -128,6 +128,9 @@ class _CastWatchWindowState extends State<CastWatchWindow> with SingleTickerProv
         return;
       }
       if (e.kind == 'watchEnded' && mounted) {
+        // 对端断流记录点（错误路径 warn；reason 为基座断开摘要）
+        widget.state.logger.warn('cast', '观看被对端结束：${e.reason}',
+            fields: {'peer': widget.shortId});
         Navigator.of(context).pop();
         showAppToast(context, '观看已结束${e.reason.isEmpty ? '' : '：${e.reason}'}');
       }
@@ -171,8 +174,10 @@ class _CastWatchWindowState extends State<CastWatchWindow> with SingleTickerProv
     try {
       await widget.state.repo.rcConnect(widget.shortId);
       _rcOk = true;
+      // 远控记录点（spec user story 8：连接/断开可追溯，只记设备代码）
+      widget.state.logger.user('rc.connect', fields: {'peer': widget.shortId});
     } catch (e) {
-      debugPrint('[rc] rcConnect 失败：$e');
+      widget.state.logger.warn('rc', '远控连接失败：$e', fields: {'peer': widget.shortId});
       if (mounted) showAppToast(context, '远控不可用：$e');
     }
   }
@@ -185,11 +190,13 @@ class _CastWatchWindowState extends State<CastWatchWindow> with SingleTickerProv
       if (_rcOk) {
         await widget.state.repo.rcStopControl(widget.shortId);
         _rcOk = false;
+        widget.state.logger.user('rc.stop', fields: {'peer': widget.shortId});
       }
       await widget.state.repo.castStopWatch(widget.shortId);
+      widget.state.logger.user('cast.watchStop', fields: {'peer': widget.shortId});
     } catch (e) {
       // 对端已不可达等场景：基座底层已断流，窗口仍需关闭
-      debugPrint('[cast] castStopWatch 失败：$e');
+      widget.state.logger.warn('cast', '停止观看失败：$e', fields: {'peer': widget.shortId});
     }
     if (mounted) Navigator.of(context).pop();
   }
@@ -225,9 +232,11 @@ class _CastWatchWindowState extends State<CastWatchWindow> with SingleTickerProv
   }
 
   /// 剪贴板同步开关：开启 → 1s 轮询本机剪贴板（内容比对去重）上行 +
-  /// 订阅对端下行写回；关闭 → 双向全部摘除
+  /// 订阅对端下行写回；关闭 → 双向全部摘除。
+  /// 剪贴板文本内容严禁入日志（spec 硬约束），只记开关态与失败
   void _toggleClip(bool on) {
     setState(() => _clipOn = on);
+    widget.state.logger.user('clip.toggle', fields: {'on': on});
     if (on) {
       _lastClip = '';
       _clipSub = widget.state.repo.clipEvents().listen((e) {
@@ -242,7 +251,8 @@ class _CastWatchWindowState extends State<CastWatchWindow> with SingleTickerProv
         try {
           await widget.state.repo.clipSend(widget.shortId, text);
         } catch (e) {
-          debugPrint('[clip] 上行失败：$e');
+          // 剪贴板内容严禁入日志（spec 硬约束），只记失败摘要
+          widget.state.logger.warn('clip', '剪贴板上行失败：$e');
         }
       });
     } else {
@@ -266,7 +276,8 @@ class _CastWatchWindowState extends State<CastWatchWindow> with SingleTickerProv
       await widget.state.repo.rcSendEvent(widget.shortId, jsonEncode(json));
     } catch (e) {
       _rcOk = false;
-      debugPrint('[rc] 发送失败：$e');
+      // 输入事件含键值/坐标属交互内容，不入日志（spec 硬约束），只记失败摘要
+      widget.state.logger.warn('rc', '控制事件发送失败：$e', fields: {'peer': widget.shortId});
       if (mounted) showAppToast(context, '控制会话已断开');
     }
   }

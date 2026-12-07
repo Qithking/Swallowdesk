@@ -228,9 +228,12 @@ class GroupsPage extends StatelessWidget {
     try {
       final r = await state.repo.groupCreate();
       state.groupTokenPlain = r.plaintext;
+      // 分组记录点（spec user story 9）：组口令明文严禁入日志，只记动作
+      state.logger.user('group.create');
       await state.refreshGroups();
       if (context.mounted) _inviteDialog(context);
     } catch (e) {
+      state.logger.warn('group', '创建分组失败：$e');
       if (context.mounted) _fail(context, '创建分组', e);
     }
   }
@@ -308,9 +311,12 @@ class GroupsPage extends StatelessWidget {
     final (gid, token) = res;
     try {
       await state.repo.groupJoin(gid, '', token, 15);
+      // 分组记录点：只记组 id（= 管理员设备代码），组口令明文不入日志
+      state.logger.user('group.join', fields: {'group': gid});
       await state.refreshGroups();
       if (context.mounted) showAppToast(context, '已入组 ${formatSid(gid)}');
     } catch (e) {
+      state.logger.warn('group', '入组失败：$e', fields: {'group': gid});
       if (context.mounted) _fail(context, '入组', e);
     }
   }
@@ -335,9 +341,12 @@ class GroupsPage extends StatelessWidget {
     if (ok != true || !context.mounted) return;
     try {
       await state.repo.groupLeave(gid);
+      // 分组记录点：退出动作 + 组 id 元数据
+      state.logger.user('group.leave', fields: {'group': gid});
       await state.refreshGroups();
       if (context.mounted) showAppToast(context, '已退出分组 ${formatSid(gid)}');
     } catch (e) {
+      state.logger.warn('group', '退出分组失败：$e', fields: {'group': gid});
       if (context.mounted) _fail(context, '退出分组', e);
     }
   }
