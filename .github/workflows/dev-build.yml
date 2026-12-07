@@ -5,8 +5,8 @@
 # 输入：
 #   macos_arch  arm64（默认，Apple Silicon）/ x86_64（Intel）/ skip（跳过 macOS）
 #   windows     是否构建 Windows x64（默认 true）
-#   ffi_tag     基座 fabric-ffi 资产 tag（留空 = 与 release.yml 同 pin；基座发新版后
-#               可显式填新 tag 提前测试——基座正式发版不阻塞绑定包联调）
+#   ffi_tag     基座 fabric-ffi 资产 tag（留空 = 基座最新正式 release，与 release.yml 同口径；
+#               可显式填指定 tag 联调基座尚未发正式版的改动）
 # 产物（artifact，非 Release 资产）：
 #   swallowdesk-dev-macos       → app zip（解压即跑，未签名：首次打开右键或 xattr -cr）
 #   swallowdesk-dev-windows     → Release 目录 zip（exe + dll 自足，解压即跑）
@@ -28,16 +28,12 @@ on:
         type: boolean
         default: true
       ffi_tag:
-        description: '基座 fabric-ffi 资产 tag（留空 = release.yml pinned 版本）'
+        description: '基座 fabric-ffi 资产 tag（留空 = 基座最新正式 release）'
         type: string
         default: ''
 
 permissions:
   contents: read
-
-env:
-  # 基座资产默认 pin（与 release.yml 一致；可被 inputs.ffi_tag 覆盖）
-  FABRIC_FFI_TAG: v0.1.3-beta.2
 
 jobs:
   build-macos:
@@ -50,8 +46,12 @@ jobs:
       - name: 下载基座 fabric-ffi 资产
         env:
           GH_TOKEN: ${{ secrets.BASE_REPO_TOKEN || secrets.GITHUB_TOKEN }}
-          FFI_TAG: ${{ inputs.ffi_tag || env.FABRIC_FFI_TAG }}
         run: |
+          # ffi_tag 留空 = 动态取基座最新正式 release（releases/latest，不含 Pre-release）
+          FFI_TAG="${{ inputs.ffi_tag }}"
+          if [ -z "$FFI_TAG" ]; then
+            FFI_TAG=$(gh api repos/Qithking/SwallowP2p/releases/latest --jq .tag_name)
+          fi
           echo "FFI tag: $FFI_TAG"
           mkdir -p vendor_dl native/fabric_flutter/vendor
           gh release download "$FFI_TAG" \
@@ -122,11 +122,15 @@ jobs:
       - name: 下载基座 fabric-ffi 资产（Windows gnu 口径）
         env:
           GH_TOKEN: ${{ secrets.BASE_REPO_TOKEN || secrets.GITHUB_TOKEN }}
-          FFI_TAG: ${{ inputs.ffi_tag || env.FABRIC_FFI_TAG }}
         run: |
-          Write-Host "FFI tag: $env:FFI_TAG"
+          # ffi_tag 留空 = 动态取基座最新正式 release；显式输入可指定 tag 联调
+          $ffiTag = '${{ inputs.ffi_tag }}'
+          if (-not $ffiTag) {
+            $ffiTag = gh api repos/Qithking/SwallowP2p/releases/latest --jq .tag_name
+          }
+          Write-Host "FFI tag: $ffiTag"
           New-Item -ItemType Directory -Force vendor_dl, native\fabric_flutter\vendor
-          gh release download "$env:FFI_TAG" `
+          gh release download "$ffiTag" `
             --repo Qithking/SwallowP2p `
             --pattern 'fabric-ffi-*-x86_64-pc-windows-gnu.zip' `
             --dir vendor_dl

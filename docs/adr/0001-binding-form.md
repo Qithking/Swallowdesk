@@ -38,3 +38,18 @@ Swallowdesk（Flutter 五端应用）需从纯演示 UI 转为真实对接 Swall
 - 正：绑定包与基座解耦为二进制契约（版本漂移即构建/启动双保险失败，FR-BIND-08）；本仓单仓自足构建，不依赖兄弟仓 checkout/symlink；协议知识零复制（帧编解码/Gate/组协议权威留基座二进制内）。
 - 负：基座升级需同步 FABRIC_FFI_TAG 与本地 DTO 契约对拍；FFI 签名演进受查询双轨约束（高频显式函数 + ffi_call_json 统一分发）。
 - 原决策中"随基座发布、独立 semver"口径废止，由本增补取代；FRB 事件 Stream 桥、GateProxy 异步裁决语义不变（承载通道改 FFI 回调，见 PFA v1.7 第 6 章）。
+
+## 增补决议（2026-12-07，"CI 基座资产 tag 动态跟随"）
+
+### Context（演进事实）
+
+显式 pin 口径出现漂移事故：TTL 显示面 FFI（ffi_allow_usage_starts）引入于基座 v0.1.5/v0.1.6，而 CI pin 仍为 v0.1.3-beta.2 → release 构建链接期 undefined symbol；ABI 对拍（契约号 abi=1 未变）拦不住"新增 extern 在旧 .a 缺失"。用户裁决：CI 不写死 tag，自动获取基座最新发布。
+
+### Decision（增补）
+
+CI 不再 env pin：release.yml / dev-build.yml 下载步骤动态解析基座最新**正式** release（`gh api repos/Qithking/SwallowP2p/releases/latest`，GitHub latest 语义不含 draft/Pre-release → beta 分支资产不会被发布链自动跟随）；dev-build.yml 的 ffi_tag 输入保留为手动覆盖（联调基座尚未发正式版的改动）。本地构建口径不变（scripts/build_fabric_ffi.sh → vendor/）。
+
+### Consequences（增补）
+
+- 正：基座发正式版后 CI 自动跟随，无需改 workflow；pin 漂移类事故（v0.1.3-beta.2 事件）根除。
+- 负：构建可复现性从"tag 锚定"降为"时点快照"（基座发新版后重跑同一 tag 会产出不同产物）；macOS/Windows 两 job 各自独立解析，基座恰在发布窗口期更新可致同轮双 job 口径不一致（概率极低，未做 job 间传递）。ABI 契约号断言（assert_abi）仍为版本错位兜底闸门。
