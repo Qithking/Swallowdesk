@@ -48,7 +48,10 @@ dependencies:
   file_selector: ^1.1.0
 
   # ticket 06 会话语音消息：麦克风录音（wav，macOS/Windows 桌面）+ 本地播放
-  record: ^5.2.0
+  # record 6.0：官方全家族对齐版本——5.x 约束过宽导致 pub 解析出
+  # platform_interface 1.6.0 + record_linux 0.7.2 错配组合，Dart kernel
+  # 编译跨平台 plugin 代码时报接口缺失（startStream/hasPermission 新签名）
+  record: ^6.0.0
   audioplayers: ^6.1.0
 
   # ticket 07 全局快捷键：系统级热键注册（macOS Carbon / Windows RegisterHotKey，

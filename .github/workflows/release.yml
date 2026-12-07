@@ -101,6 +101,8 @@ jobs:
             STAGE="release_dist/.stage-$arch"
             mkdir -p "$STAGE"
             cp -R "$APP" "$STAGE/"
+            # Applications 快捷目录：挂载窗口内提供拖拽安装目标（app 拖入即完成安装）
+            ln -s /Applications "$STAGE/Applications"
             hdiutil create -volname "Swallowdesk ($arch)" -srcfolder "$STAGE" \
               -ov -format UDZO "release_dist/swallowdesk-${TAG}-${triple}.dmg"
             rm -rf "$STAGE"
