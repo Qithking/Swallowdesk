@@ -820,13 +820,9 @@ merge_beta_to_main() {
     return 1
 }
 
-# 本地编译运行：按 CI release.yml 同构流程构建 release 产物并直接启动，
-# 用于发布前验证（dylib → 归位 → Flutter 构建 → 打开 app；本机架构单轮构建）
-build_and_run_local() {
-    echo ""
-    echo "=== 本地编译运行（release 产物） ==="
-    echo ""
-
+# 本机 release 构建（公共主体）：dylib → 归位 → xcconfig ARCHS 覆盖 → Flutter 构建。
+# 供菜单 8（构建并启动）与菜单 10（构建并打包 zip）复用；产物路径写入全局 LOCAL_APP_PATH
+build_local_release() {
     # 前置检查：构建工具链可用
     if ! command -v cargo &> /dev/null; then
         echo_error "未安装 cargo（Rust 工具链），无法构建绑定包"
@@ -886,15 +882,148 @@ build_and_run_local() {
         return 1
     fi
 
-    # 第 4 步：启动产物（独立运行，非 flutter run 开发会话）
-    local APP="build/macos/Build/Products/Release/swallowdesk.app"
-    if [ ! -d "$APP" ]; then
-        echo_error "未找到构建产物: $APP"
+    # 产物校验
+    LOCAL_APP_PATH="build/macos/Build/Products/Release/swallowdesk.app"
+    if [ ! -d "$LOCAL_APP_PATH" ]; then
+        echo_error "未找到构建产物: $LOCAL_APP_PATH"
         return 1
     fi
-    echo_info "启动 $APP ..."
-    open "$APP"
+}
+
+# 本地编译运行：本机 release 构建后直接启动（开发迭代快路径）
+build_and_run_local() {
+    echo ""
+    echo "=== 本地编译运行（release 产物） ==="
+    echo ""
+
+    if ! build_local_release; then
+        return 1
+    fi
+
+    # 启动产物（独立运行，非 flutter run 开发会话）
+    echo_info "启动 $LOCAL_APP_PATH ..."
+    open "$LOCAL_APP_PATH"
     echo_success "本地编译运行完成！产物位于 build/macos/Build/Products/Release/"
+}
+
+# 本地打包产物：本机 release 构建 → app 压缩 zip（不启动），
+# 产物拷到其他 mac 真机测试用（无需走 tag 发布链）
+build_local_package() {
+    echo ""
+    echo "=== 本地打包产物（app zip，不启动） ==="
+    echo ""
+
+    if ! build_local_release; then
+        return 1
+    fi
+
+    local out
+    out="$HOME/Downloads/swallowdesk-local-$(uname -m).zip"
+    echo_info "打包 $LOCAL_APP_PATH → $out ..."
+    (cd "$(dirname "$LOCAL_APP_PATH")" && zip -qry "$(basename "$out")" "$(basename "$LOCAL_APP_PATH")" \
+        && mv "$(basename "$out")" "$out")
+    echo_success "本地产物已就绪: $out（解压即跑；未签名，首次打开右键打开或 xattr -cr 解除 Gatekeeper）"
+}
+
+# 一键触发 CI 快产线并下载：gh workflow run dev-build.yml（不打 tag / 不建 Release）
+# → 等待构建完成 → artifact 自动下载到 ~/Downloads/swallowdesk-dev-<run_id>/
+# 平台选择：1 macOS arm64 / 2 macOS x86_64 / 3 Windows / 4 macOS arm64 + Windows
+trigger_dev_build() {
+    echo ""
+    echo "=== 触发 CI 快产线并下载（不打 tag） ==="
+    echo ""
+
+    if ! command -v gh &> /dev/null; then
+        echo_error "需要安装 GitHub CLI"
+        echo "安装命令: brew install gh"
+        return 1
+    fi
+    if ! gh auth status &> /dev/null; then
+        echo_error "未登录 GitHub"
+        echo "请运行: gh auth login"
+        return 1
+    fi
+
+    remote_name=$(git remote 2>/dev/null | head -1)
+    if [ -z "$remote_name" ]; then
+        echo_error "未找到远程仓库"
+        return 1
+    fi
+
+    # 触发分支 = 当前分支（CI 构建该分支代码），必须已推送到远程
+    current_branch=$(git branch --show-current)
+    echo_info "触发分支: $current_branch（CI 构建远程该分支代码）"
+    if ! git ls-remote --heads "$remote_name" "$current_branch" | grep -q "refs/heads/$current_branch"; then
+        echo_error "当前分支 $current_branch 未推送到远程，无法触发构建（先执行菜单 1 推送）"
+        return 1
+    fi
+
+    echo ""
+    echo "选择测试平台:"
+    echo "  1. macOS Apple Silicon (arm64)"
+    echo "  2. macOS Intel (x86_64)"
+    echo "  3. Windows x64"
+    echo "  4. macOS arm64 + Windows x64（双平台）"
+    read -p "请选择 (1-4): " platform_choice
+
+    local macos_arch windows_flag
+    case $platform_choice in
+        1) macos_arch="arm64";   windows_flag="false" ;;
+        2) macos_arch="x86_64";  windows_flag="false" ;;
+        3) macos_arch="skip";    windows_flag="true" ;;
+        4) macos_arch="arm64";   windows_flag="true" ;;
+        *)
+            echo_error "无效选择"
+            return 1
+            ;;
+    esac
+
+    # 基座 FFI tag（留空 = workflow 内 pinned 默认；基座发新版后可填新 tag 联调）
+    read -p "基座 FFI tag (留空使用默认 pinned 版本): " ffi_tag_input
+
+    echo ""
+    echo_info "触发 dev-build（macOS=$macos_arch, Windows=$windows_flag）..."
+    local wf_args=(-f "macos_arch=$macos_arch" -f "windows=$windows_flag")
+    if [ -n "$ffi_tag_input" ]; then
+        wf_args+=(-f "ffi_tag=$ffi_tag_input")
+    fi
+    if ! gh workflow run dev-build.yml --repo "$REPO_NAME" --ref "$current_branch" "${wf_args[@]}"; then
+        echo_error "触发失败（确认远程 $current_branch 分支已含 dev-build.yml）"
+        return 1
+    fi
+
+    # 触发后有注册延迟，轮询拿本次 run id
+    echo_info "等待 run 注册..."
+    local run_id=""
+    for _ in 1 2 3 4 5 6; do
+        sleep 3
+        run_id=$(gh run list --repo "$REPO_NAME" --workflow=dev-build.yml \
+            --branch "$current_branch" --event workflow_dispatch --limit 1 \
+            --json databaseId --jq '.[0].databaseId' 2>/dev/null || echo "")
+        [ -n "$run_id" ] && break
+    done
+    if [ -z "$run_id" ]; then
+        echo_error "未获取到 run id，请到 https://github.com/$REPO_NAME/actions 查看"
+        return 1
+    fi
+    echo_info "run id: $run_id"
+
+    # 实时跟随构建进度（任一 job 失败则整体失败）
+    echo_info "等待构建完成（实时进度）..."
+    if ! gh run watch "$run_id" --repo "$REPO_NAME" --exit-status --interval 10; then
+        echo_error "构建失败，查看日志: https://github.com/$REPO_NAME/actions/run/$run_id"
+        return 1
+    fi
+
+    # 下载全部 artifact 到本地目录
+    local dest="$HOME/Downloads/swallowdesk-dev-$run_id"
+    echo_info "下载产物 → $dest ..."
+    gh run download "$run_id" --repo "$REPO_NAME" -D "$dest"
+
+    echo ""
+    echo_success "快产线产物已下载:"
+    find "$dest" -type f -exec ls -lh {} \;
+    echo_info "macOS zip 解压即跑（未签名，首次打开右键打开或 xattr -cr）；Windows zip 解压后运行 swallowdesk.exe"
 }
 
 # 发布测试版：基于指定分支（默认 beta）打 v{版本}-beta.N tag 触发构建
@@ -1021,6 +1150,8 @@ show_menu() {
     echo "║  7. 推送 beta 内容到远程 main 分支               ║"
     echo "║  8. 本地编译运行（release 产物）                 ║"
     echo "║  9. 发布测试版 (指定分支, 默认 beta)             ║"
+    echo "║ 10. 本地打包产物 zip (真机测试, 不启动)          ║"
+    echo "║ 11. 一键触发 CI 快产线并下载 (不打 tag)          ║"
     echo "║  0. 退出                                         ║"
     echo "╚══════════════════════════════════════════════════╝"
     echo ""
@@ -1032,7 +1163,7 @@ main() {
 
     while true; do
         show_menu
-        read -p "请选择操作 (0-9): " choice
+        read -p "请选择操作 (0-11): " choice
 
         case $choice in
             1)
@@ -1062,12 +1193,18 @@ main() {
             9)
                 create_beta_release
                 ;;
+            10)
+                build_local_package
+                ;;
+            11)
+                trigger_dev_build
+                ;;
             0)
                 echo_info "再见!"
                 exit 0
                 ;;
             *)
-                echo_error "无效选择，请输入 0-9"
+                echo_error "无效选择，请输入 0-11"
                 ;;
         esac
 
