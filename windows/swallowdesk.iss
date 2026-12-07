@@ -31,7 +31,11 @@ ArchitecturesInstallIn64BitMode=x64
 UninstallDisplayIcon={app}\swallowdesk.exe
 
 [Languages]
-Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+; 简体中文语言文件收进仓库：Inno 官方安装包（含 choco innosetup）默认语言集不含
+; 简体中文，CI runner 的安装目录内无此文件（2026-12-07 CI 失败根因）。
+; 来源：jrsoftware issrc main Files/Languages/ChineseSimplified.isl（6.5.0+ 口径）。
+; MessagesFile 相对路径基于脚本目录（windows/）
+Name: "chinesesimplified"; MessagesFile: "languages\ChineseSimplified.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
