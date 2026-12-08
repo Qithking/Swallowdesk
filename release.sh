@@ -203,9 +203,11 @@ create_release() {
     echo_info "远程 main 当前版本: $current_version"
 
     # 生成推荐版本号：远程最新正式 tag 递增 patch（ls-remote 只读远程，与本地 tag 无关）；
+    # glob 末尾 * 会连带匹配 -beta.N 预发布后缀，须显式过滤仅留纯正式 tag（sort -V
+    # 会把 v1.0.3-beta.1 排在 v1.0.3 之后导致正式 tag 取值被预发布版顶掉）；
     # 无正式 tag 时回退远程 main 的 pubspec 版本（版本权威来源，v0.1.0 起）
     latest_tag=$(git ls-remote --tags "$remote_name" 'refs/tags/v[0-9]*.[0-9]*.[0-9]*' 2>/dev/null | \
-        grep -v '\^{}' | sed 's|.*refs/tags/||' | sort -V | tail -1)
+        grep -v '\^{}' | sed 's|.*refs/tags/||' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
     echo_info "远程最新正式 tag: ${latest_tag:-（无）}"
     if [[ "$latest_tag" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
         major="${BASH_REMATCH[1]}"
@@ -1045,9 +1047,11 @@ create_beta_release() {
 
     # 版本号来源：远程最新正式 tag（v*.*.*）。纯远程口径下 ls-remote 无分支拓扑信息，
     # 取远程全部正式 tag 最大值——服务端 merge 模型下（正式 tag 打在 main、beta 领先 main）
-    # 该值即分支可达的最大正式 tag；无正式 tag 时回退远程分支的 pubspec 版本
+    # 该值即分支可达的最大正式 tag；glob 末尾 * 会连带匹配 -beta.N 预发布后缀
+    # （sort -V 又把它排在正式 tag 之后，曾致推荐 v1.0.3-beta.1-beta.1 被格式校验拒绝），
+    # 须显式过滤仅留纯正式 tag；无正式 tag 时回退远程分支的 pubspec 版本
     base_tag=$(git ls-remote --tags "$remote_name" 'refs/tags/v[0-9]*.[0-9]*.[0-9]*' 2>/dev/null | \
-        grep -v '\^{}' | sed 's|.*refs/tags/||' | sort -V | tail -1)
+        grep -v '\^{}' | sed 's|.*refs/tags/||' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
     if [ -n "$base_tag" ]; then
         base_version="${base_tag#v}"
     else
