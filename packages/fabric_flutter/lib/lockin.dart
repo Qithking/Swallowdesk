@@ -11,7 +11,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `fmt`
 // These functions are ignored (category: IgnoreBecauseExplicitAttribute): `subscribe_block_input_bus`
 
-/// Dart 侧锁定异常事件流（OS 线程阻塞转发，api.rs subscribe_events 同款模式）
+/// Dart 侧锁定异常事件流（转发桥形状聚合至 util::spawn_forward；sink 关闭即退出）
 Stream<BlockInputError> subscribeBlockInputEvents() =>
     RustLib.instance.api.crateLockinSubscribeBlockInputEvents();
 

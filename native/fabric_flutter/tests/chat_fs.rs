@@ -534,7 +534,7 @@ fn chat_envelope(text: &str) -> Vec<u8> {
 async fn chat_fs_e2e_suite() {
     let a_dir = temp_dir("a");
     let pa = next_port();
-    let info = api::init_with_ports(Some(a_dir.display().to_string()), pa, pa, None)
+    let info = api::init_with_ports(Some(a_dir.display().to_string()), pa, pa, None, true)
         .await
         .unwrap();
     let _ = A_PORT.set(info.quic_port);
@@ -578,6 +578,14 @@ async fn body_chat_round() {
     );
     // A 侧会话表持有 B
     assert!(chat::chat_has_session(b.short.clone()).unwrap());
+    // 本地主动关闭（chat_close 治理面）：CLOSE + 停泵 + 清表；再关返回 false 静默
+    assert!(chat::chat_close(b.short.clone()).await.unwrap());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while chat::chat_has_session(b.short.clone()).unwrap() {
+        assert!(tokio::time::Instant::now() < deadline, "chat_close 后会话表应清空");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!chat::chat_close(b.short.clone()).await.unwrap(), "重复关闭应静默 false");
 }
 
 /// ② Gate deny：B 预置仅放行 tcp → chat 拨号被 B Gate 拒（错误含「拒绝」，

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart' hide Badge;
 
 import '../icons.dart';
 import '../main.dart' show AppState, RecentEntry;
+import '../repository.dart' show FabricOpError;
 import '../theme.dart';
 import '../widgets.dart';
 
@@ -104,7 +105,7 @@ class _HomePageState extends State<HomePage> {
                 maxLines: 1, overflow: TextOverflow.ellipsis),
           ),
           _iconBtn(Icons.edit_outlined, '设置别名', onTap: () => _editAlias(context)),
-          _iconBtn(Icons.copy_outlined, '复制设备代码', onTap: () => copyText(context, state.shortId, '设备代码已复制')),
+          _iconBtn(Icons.copy_outlined, '复制设备代码', onTap: () => copyText(context, formatSid(state.shortId), '设备代码已复制')),
         ]),
         const SizedBox(height: 14),
         // 设备代码行：27px 等宽 4-4 分段（3、4 段主蓝强调）；
@@ -277,7 +278,8 @@ class _HomePageState extends State<HomePage> {
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         _paneHead('link', '连接其他设备'),
         const SizedBox(height: 14),
-        _cnInput(idCtl, hint: '对方设备代码 xxxx-xxxx-xxxx-xxxx', obscure: false, enabled: !demo),
+        _cnInput(idCtl, hint: '对方设备代码 xxxx-xxxx-xxxx-xxxx', obscure: false, enabled: !demo,
+            onChanged: (_) => formatSidCtl(idCtl)),
         const SizedBox(height: 12),
         Text('对端口令（明文仅签发时可见）', style: TextStyle(fontSize: 11, color: AppColors.faint)),
         const SizedBox(height: 6),
@@ -315,7 +317,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   Widget _cnInput(TextEditingController ctl,
-      {required String hint, required bool obscure, bool enabled = true}) {
+      {required String hint, required bool obscure, bool enabled = true, ValueChanged<String>? onChanged}) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 14),
       decoration: BoxDecoration(
@@ -327,6 +329,7 @@ class _HomePageState extends State<HomePage> {
         controller: ctl,
         enabled: enabled,
         obscureText: obscure,
+        onChanged: onChanged,
         style: mono(16, color: AppColors.fg).copyWith(letterSpacing: 1.5),
         decoration: InputDecoration(
           border: InputBorder.none,
@@ -358,16 +361,24 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  /// 设备代码输入校验（直连面板与连接弹窗共用）：空/格式/自连；
+  /// 返回归一化 id（基座 16 位小写 hex），非法时 toast 并返回 null。
+  /// 2026-12-08 统一：显示、复制、输入一律带连字符分段，提交前仅剥离不其余改写。
+  String? _sidInput(BuildContext context, String raw) {
+    final id = normalizeSid(raw);
+    if (id.isEmpty) { showAppToast(context, '请输入对方设备代码'); return null; }
+    if (!isValidSid(id)) { showAppToast(context, '设备代码为 16 位十六进制（xxxx-xxxx-xxxx-xxxx）'); return null; }
+    if (id == state.shortId) { showAppToast(context, '不能连接自己'); return null; }
+    return id;
+  }
+
   /// 直连校验（批次③ AC-2 接真；设备代码 id 为唯一对接凭证，地址由基座 mDNS 自动发现）：
-  /// 格式/必填/自连；demoMode 拦截提示（连接按钮已先行提示，此处兜底）。
-  /// 设备代码兼容带/不带连字符（显示为 formatSid 分段，复制为原始 16 位，须一致接受）
+  /// demoMode 拦截提示（连接按钮已先行提示，此处兜底）；格式/必填/自连校验与弹窗共用 [_sidInput]
   void _directConnect(BuildContext context, String rawId, String pwd) {
     if (state.demoMode) return showAppToast(context, '基座未加载，无法连接基座服务');
-    final id = rawId.trim().replaceAll('-', '');
-    if (id.isEmpty) return showAppToast(context, '请输入对方设备代码');
-    if (id.length != 16) return showAppToast(context, '设备代码为 16 位（xxxx-xxxx-xxxx-xxxx 或连续 16 位）');
+    final id = _sidInput(context, rawId);
+    if (id == null) return;
     if (pwd.isEmpty) return showAppToast(context, '请输入对端口令');
-    if (id == state.shortId) return showAppToast(context, '不能连接自己');
     _runConnect(context, id, pwd);
   }
 
@@ -388,10 +399,11 @@ class _HomePageState extends State<HomePage> {
       showAppToast(context, 'AUTH 通过 · ${formatSid(shortId)} 已准入');
       // ticket 01：AUTH 成功后自动跳转会话窗并定位该设备
       state.openChatSession(shortId);
-    } catch (e) {
-      state.logger.warn('auth', '连接失败：$e', fields: {'peer': shortId});
+    } on FabricOpError catch (e) {
+      // 段位 → Exception 映射（repository.dart）：段位入日志，toast 展示中文原文
+      state.logger.warn('auth', '连接失败[${e.segment}] ${e.message}', fields: {'peer': shortId});
       if (!context.mounted) return;
-      showAppToast(context, '连接失败：$e');
+      showAppToast(context, '连接失败：${e.message}');
     } finally {
       state.connectBusy = false;
       state.commit();
@@ -499,7 +511,7 @@ class _HomePageState extends State<HomePage> {
         builder: (ctx, setD) => Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
           const DlgHead('发起连接',
               desc: '口令认证（AUTH）→ Gate 白名单准入 → 建立加密子流。未登记的一切资源请求默认拒绝。'),
-          DlgField('目标设备', DlgInput(idCtl, hint: '对方设备代码 xxxx-xxxx-xxxx-xxxx')),
+          DlgField('目标设备', DlgInput(idCtl, hint: '对方设备代码 xxxx-xxxx-xxxx-xxxx', onChanged: (_) => formatSidCtl(idCtl))),
           DlgField('对端口令', DlgInput(pwdCtl, hint: '对方签发的口令（明文仅签发时可见）', obscure: true)),
           Text('会话类型', style: TextStyle(fontSize: 11, color: AppColors.faint)),
           const SizedBox(height: 6),
@@ -515,8 +527,9 @@ class _HomePageState extends State<HomePage> {
             onCancel: () => Navigator.pop(ctx),
             okLabel: '连接',
             onOk: () {
-              final id = idCtl.text.replaceAll('-', '').trim();
-              if (id.isEmpty) return showAppToast(ctx, '请输入对方设备代码');
+              // 与直连面板同口径校验（空/16 位 hex/自连），避免弹窗绕过
+              final id = _sidInput(ctx, idCtl.text);
+              if (id == null) return;
               if (pwdCtl.text.isEmpty) return showAppToast(ctx, '请输入对端口令');
               Navigator.pop(ctx, (id, pwdCtl.text));
             },

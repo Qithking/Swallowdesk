@@ -9,13 +9,13 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'rc.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `acquire`, `apply`, `btn`, `ch_of`, `controlled_session_task`, `drain_out`, `encode_payload`, `f01`, `hid_of`, `init_state`, `new`, `new`, `parse_event`, `pump_controlled`, `rc_bus`, `rc_in_close`, `rc_in_data`, `rc_in_open`, `rc_out_close`, `rc_out_data`, `rc_state`, `report_violation`, `to_abs`
+// These functions are ignored because they are not marked as `pub`: `acquire`, `apply`, `btn`, `ch_of`, `controlled_session_task`, `drain_out`, `f01`, `hid_of`, `init_state`, `move_abs`, `new`, `new`, `parse_event`, `pump_controlled`, `rc_bus`, `rc_in_close`, `rc_in_data`, `rc_in_open`, `rc_out_close`, `rc_out_data`, `rc_state`, `report_violation`, `to_abs`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `ControlledSession`, `RateWindow`, `RcEvent`, `RcState`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `eq`, `fmt`, `fmt`
 // These functions are ignored (category: IgnoreBecauseExplicitAttribute): `subscribe_rc_bus`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `controlled_count`, `has_session`
 
-/// Dart 侧 rc 事件流（OS 线程阻塞转发，api.rs subscribe_events 同款模式）
+/// Dart 侧 rc 事件流（转发桥形状聚合至 util::spawn_forward；sink 关闭即退出）
 Stream<RcEventDto> subscribeRcEvents() =>
     RustLib.instance.api.crateRcSubscribeRcEvents();
 

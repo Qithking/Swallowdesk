@@ -176,7 +176,7 @@ async fn allow_binding_flow_add_entries_renew_revoke() {
     let dir = std::env::temp_dir().join(format!("fabric-ac3-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     // 并行下节点已被其它测试占有时复用（重复 init 报错即走复用分支）
-    let _ = init_with_ports(Some(dir.to_string_lossy().into_owned()), 0, 0, None).await;
+    let _ = init_with_ports(Some(dir.to_string_lossy().into_owned()), 0, 0, None, false).await;
 
     let proto = "/peercap/tcp/1.0.0";
     let target = format!("127.0.0.1:9{}", std::process::id() % 1000);

@@ -125,7 +125,7 @@ class _DevicePageState extends State<DevicePage> {
                 ),
             ],
           ),
-          'code ${g.shortId} · ${g.grant ?? '未登记授权'} · ${g.children.length} 项可用权限（本地记账）',
+          'code ${formatSid(g.shortId)} · ${g.grant ?? '未登记授权'} · ${g.children.length} 项可用权限（本地记账）',
         ),
     ];
 
@@ -530,13 +530,14 @@ class _DevicePageState extends State<DevicePage> {
           Row(children: [
             Expanded(child: DlgField('使用有效期（限该对端）', AppSelect<String>(
               value: uttl,
-              items: const [('未设置（不过期）', '未设置（不过期）'), ('30 分钟', '30 分钟'), ('2 小时', '2 小时'), ('8 小时', '8 小时'), ('24 小时', '24 小时')],
+              // 选项与 _uttlSecs 键同源派生，避免两处文案漂移导致反查空崩溃
+              items: [for (final k in _uttlSecs.keys) (k, k)],
               onChanged: (v) => setD(() => uttl = v!),
             ))),
             const SizedBox(width: 10),
             Expanded(child: DlgField('共享有效期（条目级）', AppSelect<String>(
               value: sttl,
-              items: const [('未设置（不过期）', '未设置（不过期）'), ('24 小时', '24 小时'), ('7 天', '7 天'), ('30 天', '30 天')],
+              items: [for (final k in _sttlSecs.keys) (k, k)],
               onChanged: (v) => setD(() => sttl = v!),
             ))),
           ]),

@@ -9,7 +9,7 @@ use fabric_flutter::ffi;
 
 /// 确保全局节点就绪（并行下被占则复用；端口 0 由系统分配无冲突）
 async fn ensure_node(dir: &std::path::Path) {
-    if let Err(e) = api::init_with_ports(Some(dir.to_string_lossy().into()), 0, 0, None).await {
+    if let Err(e) = api::init_with_ports(Some(dir.to_string_lossy().into()), 0, 0, None, false).await {
         assert!(e.to_string().contains("已初始化"), "init 失败: {e}");
     }
 }

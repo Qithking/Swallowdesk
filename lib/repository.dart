@@ -8,6 +8,7 @@ import 'dart:io' show File, Platform; // 三端 dylib 加载链（平台判定 +
 import 'dart:typed_data' show Uint8List; // CastFrameView 帧载荷类型
 
 import 'package:fabric_flutter/fabric_flutter.dart' as fab;
+import 'package:flutter_rust_bridge/flutter_rust_bridge.dart' show AnyhowException;
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated_io.dart' as frb;
 
 import 'logger.dart';
@@ -414,9 +415,35 @@ class RcEventView {
 }
 
 /// 仓库抽象：Swallowdesk 全部真实数据经此层取用，页面不直接触碰绑定包
+/// 基座错误段位 → Dart 异常（2026-12-08 审查修复④）：FRB 将 Rust anyhow 错误串
+/// 直传为 AnyhowException（"SEG-NNN 中文原文"），本层解析段位抛 FabricOpError，
+/// 调用方可按段位分支做 UI 引导，避免 UI 层对错误原文做字符串匹配。
+class FabricOpError implements Exception {
+  /// 错误段位（AUTH-001 / NET-001 / AUTH-002 / GROUP-001 ...；未识别 = ''）
+  final String segment;
+
+  /// 段位后中文原文
+  final String message;
+  const FabricOpError(this.segment, this.message);
+  @override
+  String toString() => message;
+}
+
+/// 段位前缀（如 "AUTH-001 口令验证未通过…"）
+final RegExp _fabricSegRe = RegExp(r'^([A-Z]+-\d{3})\s+');
+
+/// FRB 异常 → FabricOpError：识别段位前缀则拆分；未识别段位 = ''、原文透出
+FabricOpError mapFabricError(Object e) {
+  final msg = e is AnyhowException ? e.message : e.toString();
+  final m = _fabricSegRe.firstMatch(msg);
+  if (m == null) return FabricOpError('', msg);
+  return FabricOpError(m.group(1)!, msg.substring(m.end));
+}
+
 abstract class AppRepository {
-  /// 拉起数据源，返回本机身份；alias = 本机设备别名（identify 广播，构造期固定重启生效）
-  Future<Identity> init({String? alias});
+  /// 拉起数据源，返回本机身份；alias = 本机设备别名（identify 广播，构造期固定重启生效）；
+  /// mdns = 局域网自动发现（[discovery].mdns，构造期固定重启生效）
+  Future<Identity> init({String? alias, bool mdns = false});
 
   /// 实时对端快照（事件只触发重拉此面，不携带状态——触发器原则）
   Future<List<PeerSnapshot>> peers();
@@ -506,6 +533,10 @@ abstract class AppRepository {
   /// 发送一条语音消息（ticket 06）：本地 wav 文件 + 时长 + 波形 → 元帧与分片
   /// 经 chat 协议发送 → 消息 id；失败（文件缺失/超限/校验不过）上抛
   Future<String> sendChatVoice(String shortId, String wavPath, int durSecs, List<int> wave);
+
+  /// 本地主动断开会话（Esc 快捷键）：拆除本端 chat 隧道（发 CLOSE + 停泵）；
+  /// 无会话（未拨号/已结束）返回 false；会话视图保留，下次发送自动重拨
+  Future<bool> chatClose(String shortId);
 
   /// 聊天事件流（from = 发送方设备代码）
   Stream<ChatEvView> chatEvents();
@@ -618,7 +649,7 @@ abstract class AppRepository {
 /// StateError('基座未加载') 兜底——UI 层在 demoMode 下应先行拦截不发起调用。
 class DemoRepository implements AppRepository {
   @override
-  Future<Identity> init({String? alias}) async =>
+  Future<Identity> init({String? alias, bool mdns = false}) async =>
       // 基座未加载：无真实身份，shortId/peerId 留空（页面显示「基座未加载」占位）
       const Identity(shortId: '', peerId: '');
 
@@ -719,6 +750,10 @@ class DemoRepository implements AppRepository {
   @override
   Future<String> sendChatVoice(String shortId, String wavPath, int durSecs, List<int> wave) async =>
       throw StateError('基座未加载');
+
+  // 会话断开：demo 无隧道，UI 层 demoMode 先行拦截
+  @override
+  Future<bool> chatClose(String shortId) async => throw StateError('基座未加载');
 
   @override
   Stream<ChatEvView> chatEvents() => const Stream.empty();
@@ -867,11 +902,12 @@ class FabricRepository implements AppRepository {
   }
 
   @override
-  Future<Identity> init({String? alias}) async {
+  Future<Identity> init({String? alias, bool mdns = false}) async {
     await ensureLibrary();
     // dataDir=null → 缺省 ~/.fabric；与 CLI 对拍同一路径（AC-1）
     // alias → NodeConfig.alias（identify agent_version 广播；构造期固定重启生效）
-    final info = await fab.init(dataDir: null, alias: alias);
+    // mdns → NodeConfig.mdns（[discovery].mdns 局域网自动发现；构造期固定重启生效）
+    final info = await fab.init(dataDir: null, alias: alias, mdns: mdns);
     return Identity(shortId: info.shortId, peerId: info.peerId);
   }
 
@@ -938,8 +974,14 @@ class FabricRepository implements AppRepository {
   }
 
   @override
-  Future<String> connect(String shortId, String token, int timeoutSecs) =>
-      fab.connect(shortId: shortId, token: token, timeoutSecs: timeoutSecs);
+  Future<String> connect(String shortId, String token, int timeoutSecs) async {
+    try {
+      return await fab.connect(shortId: shortId, token: token, timeoutSecs: timeoutSecs);
+    } catch (e) {
+      // 段位 → Exception 映射（AUTH-001/NET-001 调用方可分支，toast 展示中文原文）
+      throw mapFabricError(e);
+    }
+  }
 
   @override
   Future<List<ShareEntry>> shares() async => [
@@ -1116,6 +1158,10 @@ class FabricRepository implements AppRepository {
   @override
   Future<String> sendChatVoice(String shortId, String wavPath, int durSecs, List<int> wave) =>
       fab.chatSendVoice(shortId: shortId, wavPath: wavPath, durSecs: durSecs, wave: wave);
+
+  // 会话断开（Esc 快捷键）：绑定层发 CLOSE + 停泵 + 清会话表
+  @override
+  Future<bool> chatClose(String shortId) => fab.chatClose(shortId: shortId);
 
   @override
   Stream<ChatEvView> chatEvents() =>

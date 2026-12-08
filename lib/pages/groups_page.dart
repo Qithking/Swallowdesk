@@ -292,17 +292,23 @@ class GroupsPage extends StatelessWidget {
         const DlgHead('凭 id 入组',
             desc: '输入组管理员提供的组 id（设备代码）+ 组口令；G 节点须与本机同网段且在线',
             deny: 'AUTH 通过即自动入组（4.7.3）；组内流量点对点直达不经 G 中转'),
-        DlgField('组 id（管理员设备代码）', DlgInput(gidCtl, hint: '16 位设备代码')),
+        DlgField('组 id（管理员设备代码）', DlgInput(gidCtl, hint: 'xxxx-xxxx-xxxx-xxxx', onChanged: (_) => formatSidCtl(gidCtl))),
         DlgField('组口令', DlgInput(tokCtl, hint: '管理员提供的组口令明文', obscure: true)),
         DlgActs(
           onCancel: () => Navigator.pop(ctx),
           okLabel: '入组',
           onOk: () {
-            if (gidCtl.text.trim().isEmpty || tokCtl.text.trim().isEmpty) {
+            // 组 id 即管理员设备代码：与连接入口同口径（归一化剥离连字符 + 16 位 hex 校验）
+            final gid = normalizeSid(gidCtl.text);
+            if (gid.isEmpty || tokCtl.text.trim().isEmpty) {
               showAppToast(ctx, '请填写组 id 与组口令');
               return;
             }
-            Navigator.pop(ctx, (gidCtl.text.trim(), tokCtl.text.trim()));
+            if (!isValidSid(gid)) {
+              showAppToast(ctx, '组 id 为 16 位十六进制设备代码（xxxx-xxxx-xxxx-xxxx）');
+              return;
+            }
+            Navigator.pop(ctx, (gid, tokCtl.text.trim()));
           },
         ),
       ]),

@@ -7,19 +7,25 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `chat_bus`, `chat_in_close`, `chat_in_data`, `chat_in_open`, `chat_out_close`, `chat_out_data`, `chat_state`, `encode_payload`, `encode_voice_envelope`, `ensure_session`, `init_state`, `mark_closed`, `new`, `next_id`, `now_millis`, `parse_msg`, `parse_voice`, `pop`, `pump_loop`, `push`, `queue_of_session`, `save_voice`, `send_via`, `session_raw`, `shutdown`, `write`
+// These functions are ignored because they are not marked as `pub`: `chat_bus`, `chat_in_close`, `chat_in_data`, `chat_in_open`, `chat_out_close`, `chat_out_data`, `chat_state`, `encode_payload`, `encode_voice_envelope`, `ensure_session`, `init_state`, `mark_closed`, `new`, `parse_msg`, `parse_voice`, `pop`, `pump_loop`, `push`, `queue_of_session`, `save_voice`, `send_via`, `session_raw`, `shutdown`, `write`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `ChatState`, `SessionQueue`, `VoiceMeta`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `fmt`, `fmt`
 // These functions are ignored (category: IgnoreBecauseExplicitAttribute): `subscribe_chat_bus`
 // These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `has_session`
 
-/// Dart 侧消息流（OS 线程阻塞转发，api.rs subscribe_events 同款模式）
+/// Dart 侧消息流（转发桥形状聚合至 util::spawn_forward；sink 关闭即退出）
 Stream<ChatMsgEvent> subscribeChatEvents() =>
     RustLib.instance.api.crateChatSubscribeChatEvents();
 
 /// 会话表查询（未 init 报错）
 Future<bool> chatHasSession({required String shortId}) =>
     RustLib.instance.api.crateChatChatHasSession(shortId: shortId);
+
+/// 本地主动关闭会话（Dart Esc 断开当前会话；与 rc_stop_control 同形治理面）：
+/// 发 CLOSE + 停泵 + 清会话表（pump_loop 感知 closed 后退出）；无会话
+/// （未拨号 / 已结束）返回 false 静默——下次发送走 ensure_session 重拨
+Future<bool> chatClose({required String shortId}) =>
+    RustLib.instance.api.crateChatChatClose(shortId: shortId);
 
 /// 发送一条聊天文本（复用既有会话，含对端拨入的；否则反查地址拨号建会话）
 Future<String> chatSend({required String shortId, required String text}) =>

@@ -619,14 +619,14 @@ void copyText(BuildContext context, String text, String tip) {
 }
 
 /// 设备代码复制小图标（2026-12-03 二轮）：设备代码展示位统一后缀，
-/// 点击复制设备代码（原始 shortId，非别名）
+/// 点击复制设备代码（复制内容与显示一致：带连字符分段，2026-12-08 统一；非别名）
 class CopySidBtn extends StatelessWidget {
   final String shortId;
   const CopySidBtn(this.shortId, {super.key});
   @override
   Widget build(BuildContext context) {
     return IconButton(
-      onPressed: () => copyText(context, shortId, '设备代码已复制'),
+      onPressed: () => copyText(context, formatSid(shortId), '设备代码已复制'),
       tooltip: '复制设备代码',
       visualDensity: VisualDensity.compact,
       padding: EdgeInsets.zero,

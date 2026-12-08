@@ -319,28 +319,46 @@ pub fn node() -> anyhow::Result<u64> {
         .ok_or_else(|| anyhow::anyhow!("基座节点未初始化，请先调用 init"))
 }
 
-/// 按 short_id 反查对端拨号地址（connect phase1 同款轮询；对端拨入登记后可达）
-pub(crate) async fn peer_addr_of(node: u64, short_id: &str, timeout: Duration) -> anyhow::Result<String> {
-    let deadline = tokio::time::Instant::now() + timeout;
+/// known_peers 轮询反查（connect 阶段1 / group_join / peer_addr_of 共用发现驱动；
+/// 100ms 轮询至 deadline）：按 short_id 反查 (完整 PeerId, 首个拨号地址)，
+/// 未命中返回 None（错误文案与段位由调用方各自负责）
+async fn known_peer_wait(
+    node: u64,
+    short_id: &str,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<Option<(String, String)>> {
     loop {
         let known: fdto::KnownPeers =
             json_call("ffi_known_peers", |o, c| unsafe { ffi::ffi_known_peers(node, o, c) })?;
         for (pid, addrs) in known {
             if short_id_of(&pid).as_deref() == Some(short_id) {
                 if let Some(a) = addrs.first() {
-                    return Ok(if a.contains("/p2p/") {
-                        a.clone()
-                    } else {
-                        format!("{a}/p2p/{pid}")
-                    });
+                    return Ok(Some((pid, a.clone())));
                 }
             }
         }
         if tokio::time::Instant::now() >= deadline {
-            anyhow::bail!("未发现设备 {short_id}（known_peers 无匹配）");
+            return Ok(None);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// 按 short_id 反查对端拨号地址（rc_control / 模块拨号共用；对端拨入登记后可达）
+pub(crate) async fn peer_addr_of(
+    node: u64,
+    short_id: &str,
+    timeout: Duration,
+) -> anyhow::Result<String> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let (pid, a) = known_peer_wait(node, short_id, deadline)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("未发现设备 {short_id}（known_peers 无匹配）"))?;
+    Ok(if a.contains("/p2p/") {
+        a
+    } else {
+        format!("{a}/p2p/{pid}")
+    })
 }
 
 /// 事件泵回调（基座 runtime 线程执行，须快速返回）：JSON 解析 + 总线发布（均同步操作）。
@@ -355,8 +373,8 @@ unsafe extern "C" fn event_trampoline(ud: *mut c_void, event_json: *const c_char
 /// 初始化基座节点（进程内自起，桌面端标准形态 R3）：data_dir 缺省 `~/.fabric`。
 /// alias = 本机设备别名（2026-12-03：identify agent_version 广播给其他设备；
 /// 构造期固定，修改后重启生效；空白串按未设置处理）。
-pub async fn init(data_dir: Option<String>, alias: Option<String>) -> anyhow::Result<InitInfo> {
-    init_with_ports(data_dir, 4001, 4001, alias).await
+pub async fn init(data_dir: Option<String>, alias: Option<String>, mdns: bool) -> anyhow::Result<InitInfo> {
+    init_with_ports(data_dir, 4001, 4001, alias, mdns).await
 }
 
 /// Rust 内部装配入口（冒烟测试用独立端口避开常驻 serve；FRB 忽略不生成）
@@ -366,10 +384,14 @@ pub async fn init_with_ports(
     quic_port: u16,
     tcp_port: u16,
     alias: Option<String>,
+    mdns: bool,
 ) -> anyhow::Result<InitInfo> {
     if NODE.get().is_some() {
         anyhow::bail!("基座节点已初始化，禁止重复 init");
     }
+    // ABI 断言前置（FR-BIND-08 双保险之二）：声明与静态库漂移在装配前即报错，
+    // 而非等首个 FFI 调用行为异常才暴露
+    ffi::assert_abi()?;
     let dir: PathBuf = data_dir
         .map(PathBuf::from)
         .unwrap_or_else(|| dirs_fabric_dir());
@@ -395,7 +417,9 @@ pub async fn init_with_ports(
             .into_iter()
             .map(|r| serde_json::json!({"id": r.id, "addr": r.addr, "token": r.token, "name": r.name}))
             .collect::<Vec<_>>(),
-        "mdns": true,
+        // mDNS 开关（2026-12-08 审查修复接真）：设置页「局域网自动发现」持久化值，
+        // Dart init 链透传；默认关闭，显式开启生效，重启后按持久化值装配
+        "mdns": mdns,
         "alias": alias,
         // 跨网段登记点（ticket 05）：rendezvous.toml 单条地址注入（重启生效；
         // 文件缺失/未设置 = 空集，仅 mDNS 发现——与批次③前行为一致）
@@ -466,25 +490,15 @@ fn new_registry() -> anyhow::Result<u64> {
 
 /// 事件流（批次②步骤1，AC-6）：订阅全局事件总线，经 FRB 流推给 Dart。
 /// 每次调用独立订阅；lag 时跳过错失消息（Dart 侧订阅后立即拉全量快照兜底，
-/// 触发器原则）；总线关闭（进程退出）才结束转发线程。
+/// 触发器原则）；转发桥形状聚合至 util::spawn_forward（sink 关闭即退出）。
 pub fn subscribe_events(
     sink: crate::frb_generated::StreamSink<NodeEventDto>,
 ) -> anyhow::Result<()> {
     let bus = EVENT_BUS
         .get()
         .ok_or_else(|| anyhow::anyhow!("基座节点未初始化，请先调用 init"))?;
-    let mut rx = bus.subscribe();
-    // 独立 OS 线程阻塞接收：不占 tokio runtime；sink.add 同步送 Dart port，
-    // Dart 流关闭后 add 返回 Err，忽略即可（线程随总线关闭自然退出）
-    std::thread::spawn(move || loop {
-        match rx.blocking_recv() {
-            Ok(ev) => {
-                let _ = sink.add(NodeEventDto::from(ev));
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-        }
-    });
+    let rx = bus.subscribe();
+    crate::util::spawn_forward(rx, move |ev| sink.add(NodeEventDto::from(ev)).is_ok());
     Ok(())
 }
 
@@ -580,26 +594,10 @@ pub async fn connect(short_id: String, token: String, timeout_secs: u32) -> anyh
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs as u64);
 
     // 阶段 1：mDNS 发现等待——known_peers（发现即登记 PeerId→地址）按 short_id 反查。
-    // short_id 是 PeerId 单向哈希无法反推，依赖发现事件回填映射；100ms 轮询至 deadline。
-    let found = tokio::time::timeout_at(deadline, async {
-        loop {
-            let known: fdto::KnownPeers = json_call("ffi_known_peers", |o, c| unsafe {
-                ffi::ffi_known_peers(node, o, c)
-            })?;
-            if let Some(pair) = known.into_iter().find_map(|(pid, addrs)| {
-                if short_id_of(&pid).as_deref() == Some(short_id.as_str()) {
-                    addrs.first().cloned().map(|a| (pid, a))
-                } else {
-                    None
-                }
-            }) {
-                return Ok::<_, anyhow::Error>(pair);
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("NET-001 同网段未发现设备 {short_id}（对端未运行或不在同一网络）"))??;
+    // short_id 是 PeerId 单向哈希无法反推，依赖发现事件回填映射；轮询聚合至 known_peer_wait。
+    let found = known_peer_wait(node, &short_id, deadline)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("NET-001 同网段未发现设备 {short_id}（对端未运行或不在同一网络）"))?;
     let (peer, addr) = found;
 
     // 阶段 2：登记凭据 + 拨号 + 等待 AUTH 验证（deadline 与阶段 1 共享，发现耗时计入总窗）
@@ -612,6 +610,10 @@ pub async fn connect(short_id: String, token: String, timeout_secs: u32) -> anyh
         "short_id": short_id, "addr": full_addr, "token": token, "name": "swallowdesk",
     }))?;
     ffi::check(unsafe { ffi::ffi_add_credential(node, cred.as_ptr()) }, "ffi_add_credential")?;
+    // 事件订阅先于 dial：对端验证失败快速断连事件可能先于 dial 返回触发，
+    // 滞后订阅会漏事件（错失 AUTH-001 快速失败，退化成等满超时）
+    let mut rx = bus.subscribe();
+    let mut saw_connected = false;
     // dial/wait_connected 内部 block_on → spawn_blocking（超时计入总 deadline 口径）
     let addr_c = cstr(&full_addr)?;
     let ms = timeout_secs as u64 * 1000;
@@ -622,8 +624,6 @@ pub async fn connect(short_id: String, token: String, timeout_secs: u32) -> anyh
     .map_err(|e| anyhow::anyhow!("NET-001 拨号任务失败: {e}"))?;
     ffi::check(rc, "ffi_dial").map_err(|e| anyhow::anyhow!("NET-001 拨号失败: {e}"))?;
 
-    let mut rx = bus.subscribe();
-    let mut saw_connected = false;
     loop {
         let peer_c = cstr(&peer)?;
         if unsafe { ffi::ffi_is_verified(node, peer_c.as_ptr()) } == 1 {
@@ -1231,20 +1231,28 @@ fn group_peers_load() -> Vec<GroupPeerRec> {
         .unwrap_or_default()
 }
 
+/// 绑定层自管配置落盘（group_peers.toml / rendezvous.toml 共用；unix 0600 收紧，
+/// 与 tokens.toml / fabric.toml 明文口径一致；Windows 无 mode 语义，由用户 profile
+/// 目录保护）
+fn write_self_cfg(path: &std::path::Path, content: &str) -> anyhow::Result<()> {
+    std::fs::write(path, content)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 /// 写回加入的组条目（unix 0600，与 tokens.toml / fabric.toml 明文口径一致）
 fn group_peers_save(recs: &[GroupPeerRec]) -> anyhow::Result<()> {
     let dir = FABRIC_DIR
         .get()
         .ok_or_else(|| anyhow::anyhow!("基座节点未初始化，请先调用 init"))?;
-    let path = dir.join("group_peers.toml");
-    std::fs::write(&path, toml::to_string_pretty(&GroupPeerFile { peer: recs.to_vec() })?)?;
-    // 0600 收紧仅 unix 可表达；Windows 无 mode 语义（ACL 体系不同，由用户 profile 目录保护）
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    write_self_cfg(
+        &dir.join("group_peers.toml"),
+        &toml::to_string_pretty(&GroupPeerFile { peer: recs.to_vec() })?,
+    )
 }
 
 // ---------- rendezvous 服务器地址（ticket 05：设置页编辑，重启生效口径） ----------
@@ -1312,18 +1320,10 @@ pub fn set_rendezvous_addr(addr: String) -> anyhow::Result<()> {
     if !a.is_empty() {
         rendezvous_addr_validate(&a)?;
     }
-    let path = dir.join("rendezvous.toml");
-    std::fs::write(
-        &path,
-        toml::to_string_pretty(&RendezvousFile { addr: (!a.is_empty()).then_some(a) })?,
-    )?;
-    // 0600 与 group_peers.toml 同口径（unix 收紧；Windows 由用户 profile 目录保护）
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    write_self_cfg(
+        &dir.join("rendezvous.toml"),
+        &toml::to_string_pretty(&RendezvousFile { addr: (!a.is_empty()).then_some(a) })?,
+    )
 }
 
 /// 应用数据目录（绑定层自管持久文件父目录；语音录音输出 voice-out/ 子目录）
@@ -1539,27 +1539,9 @@ pub async fn group_join(
     let node = node()?;
     let addr = if addr.is_empty() {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs as u64);
-        let found = tokio::time::timeout_at(deadline, async {
-            loop {
-                let known: fdto::KnownPeers = json_call("ffi_known_peers", |o, c| unsafe {
-                    ffi::ffi_known_peers(node, o, c)
-                })?;
-                if let Some(pair) = known.into_iter().find_map(|(pid, addrs)| {
-                    if short_id_of(&pid).as_deref() == Some(group_id.as_str()) {
-                        addrs.first().cloned().map(|a| (pid, a))
-                    } else {
-                        None
-                    }
-                }) {
-                    return Ok::<_, anyhow::Error>(pair);
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        })
-        .await
-        .map_err(|_| {
+        let found = known_peer_wait(node, &group_id, deadline).await?.ok_or_else(|| {
             anyhow::anyhow!("NET-001 同网段未发现组 {group_id}（G 节点未运行或不在同一网络）")
-        })??;
+        })?;
         let (peer, a) = found;
         if a.contains("/p2p/") { a } else { format!("{a}/p2p/{peer}") }
     } else {

@@ -457,7 +457,7 @@ async fn cast_e2e_suite() {
     // A = api 全局单节点（测试进程内 init 一次）
     let a_dir = temp_dir("a");
     let pa = next_port();
-    let info = api::init_with_ports(Some(a_dir.display().to_string()), pa, pa, None)
+    let info = api::init_with_ports(Some(a_dir.display().to_string()), pa, pa, None, true)
         .await
         .unwrap();
     let _ = A_PORT.set(info.quic_port);

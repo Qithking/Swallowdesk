@@ -43,7 +43,8 @@ Future<void> castWatch({required String shortId}) =>
 Future<void> castStopWatch({required String shortId}) =>
     RustLib.instance.api.crateCastCastStopWatch(shortId: shortId);
 
-/// 订阅 cast 事件流（共享方 Viewer* 弹窗 / 观看方 WatchEnded / ProviderError 引导）
+/// 订阅 cast 事件流（共享方 Viewer* 弹窗 / 观看方 WatchEnded / ProviderError 引导；
+/// 转发桥形状聚合至 util::spawn_forward，sink 关闭即退出）
 Stream<CastEventDto> subscribeCastEvents() =>
     RustLib.instance.api.crateCastSubscribeCastEvents();
 

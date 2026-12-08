@@ -15,9 +15,8 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
@@ -25,6 +24,7 @@ use crate::api::{cjson, cstr, node, peer_addr_of, short_id_of};
 use crate::bus::Bus;
 use crate::ffi::{self, ConverterCbs, handle::LightHandle};
 use crate::frb_generated::StreamSink;
+use crate::util::next_id;
 
 /// 协议名（上层 fs Converter 注册名；Gate target = 规范化相对路径）
 pub const FS_PROTO: &str = "/peercap/fs/1.0.0";
@@ -154,18 +154,10 @@ pub fn subscribe_transfer_bus(
     Ok(transfer_bus().subscribe())
 }
 
-/// Dart 侧传输事件流（OS 线程阻塞转发，api.rs subscribe_events 同款模式）
+/// Dart 侧传输事件流（转发桥形状聚合至 util::spawn_forward；sink 关闭即退出）
 pub fn subscribe_transfer_events(sink: StreamSink<TransferEvent>) -> anyhow::Result<()> {
-    let mut rx = subscribe_transfer_bus()?;
-    std::thread::spawn(move || loop {
-        match rx.blocking_recv() {
-            Ok(ev) => {
-                let _ = sink.add(ev);
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-        }
-    });
+    let rx = subscribe_transfer_bus()?;
+    crate::util::spawn_forward(rx, move |ev| sink.add(ev).is_ok());
     Ok(())
 }
 
@@ -513,18 +505,7 @@ fn send_loop(
     }
 }
 
-// ---------- id 工具 ----------
-
-static ID_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// uuid 形态 job id（时间纳秒 + 进程内序号；不引入 uuid 依赖）
-fn next_id(prefix: &str) -> String {
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    format!("{prefix}:{n:x}-{}", ID_SEQ.fetch_add(1, Ordering::Relaxed))
-}
+// ---------- id 工具（uuid 形态 job id 聚合至 util::next_id） ----------
 
 // ---------- 接收目录（ticket 04 默认值链路测试） ----------
 

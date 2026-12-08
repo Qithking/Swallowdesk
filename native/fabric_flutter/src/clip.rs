@@ -14,13 +14,15 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::api::{cstr, node, peer_addr_of, short_id_of};
 use crate::bus::Bus;
 use crate::chat::{SessionQueue, FLAG_EOM, KIND_CLOSE, KIND_DATA};
+use crate::envelope;
 use crate::ffi::{self, ConverterCbs, SessionDataCbs};
 use crate::frb_generated::StreamSink;
+use crate::util::now_millis;
 
 /// 协议名（上层 clip Converter 注册名；Gate target 表 clip='*'）
 pub const CLIP_PROTO: &str = "/peercap/clip/1.0.0";
@@ -219,18 +221,10 @@ pub fn subscribe_clip_bus() -> anyhow::Result<tokio::sync::broadcast::Receiver<C
     Ok(clip_bus().subscribe())
 }
 
-/// Dart 侧剪贴板事件流（OS 线程阻塞转发，api.rs subscribe_events 同款模式）
+/// Dart 侧剪贴板事件流（转发桥形状聚合至 util::spawn_forward；sink 关闭即退出）
 pub fn subscribe_clip_events(sink: StreamSink<ClipMsgEvent>) -> anyhow::Result<()> {
-    let mut rx = subscribe_clip_bus()?;
-    std::thread::spawn(move || loop {
-        match rx.blocking_recv() {
-            Ok(ev) => {
-                let _ = sink.add(ev);
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-        }
-    });
+    let rx = subscribe_clip_bus()?;
+    crate::util::spawn_forward(rx, move |ev| sink.add(ev).is_ok());
     Ok(())
 }
 
@@ -288,35 +282,17 @@ async fn send_via(q: &SessionQueue, text: &str) -> anyhow::Result<()> {
     q.write(KIND_DATA, 0, &payload).await
 }
 
-// ---------- 信封工具（PF v2.0 §8.7.6，两字段无 msgId） ----------
-
-/// 当前 Unix 毫秒（信封 ts 字段）
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
-}
+// ---------- 信封编解码（线上格式聚合至 envelope.rs；PF v2.0 §8.7.6 两字段无 msgId） ----------
 
 /// 编码 clip 信封 payload：`[len u32 LE][JSON {"ts","text"}]`（测试构造信封复用）
 pub fn encode_clip(ts: i64, text: &str) -> Vec<u8> {
     let body = serde_json::json!({"ts": ts, "text": text}).to_string();
-    let mut payload = Vec::with_capacity(4 + body.len());
-    payload.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    payload.extend_from_slice(body.as_bytes());
-    payload
+    envelope::encode(&body)
 }
 
-/// 解码 clip 信封；len 严格匹配（信封自校验），失败由调用方按违规处理
+/// 解码 clip 信封（头校验聚合至 envelope::parse_json，失败按违规处理）
 pub(crate) fn parse_clip(payload: &[u8]) -> Result<(String, i64), ()> {
-    if payload.len() < 4 {
-        return Err(());
-    }
-    let len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-    if len != payload.len() - 4 {
-        return Err(());
-    }
-    let v: serde_json::Value = serde_json::from_slice(&payload[4..]).map_err(|_| ())?;
+    let v = envelope::parse_json(payload).map_err(|_| ())?;
     let text = v.get("text").ok_or(())?.as_str().ok_or(())?.to_string();
     let ts = v.get("ts").ok_or(())?.as_i64().ok_or(())?;
     Ok((text, ts))

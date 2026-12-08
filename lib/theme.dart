@@ -156,13 +156,31 @@ ThemeData appTheme(bool dark) {
 }
 
 /// ShortId 分组显示：a1b2c3d4e5f60708 → a1b2-c3d4-e5f6-0708（原型 formatSid）。
+/// 入参已带连字符时先剥离再分段，保证幂等（显示/复制/输入统一走此函数，2026-12-08）。
 String formatSid(String id) {
+  final raw = id.replaceAll('-', '');
   final b = StringBuffer();
-  for (var i = 0; i < id.length; i++) {
-    b.write(id[i]);
-    if ((i + 1) % 4 == 0 && i + 1 < id.length) b.write('-');
+  for (var i = 0; i < raw.length; i++) {
+    b.write(raw[i]);
+    if ((i + 1) % 4 == 0 && i + 1 < raw.length) b.write('-');
   }
   return b.toString();
+}
+
+/// 设备代码归一化：剥离连字符/空白并转小写（基座 shortId 为小写 16 位 hex）。
+String normalizeSid(String raw) => raw.replaceAll('-', '').trim().toLowerCase();
+
+/// 设备代码合法性：归一化后须为 16 位十六进制。
+bool isValidSid(String id) => RegExp(r'^[0-9a-f]{16}$').hasMatch(id);
+
+/// 输入框即时统一设备代码格式：仅保留 hex、转小写、4-4-4-4 分段（最多 16 位）。
+/// 让“使用时带 -”成为输入常态；提交侧仍以 normalizeSid 剥离，兼容粘贴连续 16 位。
+void formatSidCtl(TextEditingController ctl) {
+  final raw = ctl.text.toLowerCase().replaceAll(RegExp(r'[^0-9a-f]'), '');
+  final fmt = formatSid(raw.length > 16 ? raw.substring(0, 16) : raw);
+  if (fmt != ctl.text) {
+    ctl.value = TextEditingValue(text: fmt, selection: TextSelection.collapsed(offset: fmt.length));
+  }
 }
 
 /// 口令掩码显示（2026-12-03 二轮）：前后 2 位明文 + 中间 4 星遮挡；

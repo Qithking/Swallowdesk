@@ -13,12 +13,14 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::api::{cstr, node, peer_addr_of, short_id_of};
 use crate::bus::Bus;
+use crate::envelope;
 use crate::ffi::{self, ConverterCbs, SessionDataCbs};
 use crate::frb_generated::StreamSink;
+use crate::util::{next_id, now_millis};
 
 /// 协议名（上层 chat Converter 注册名；Gate target 表 chat='*'）
 pub const CHAT_PROTO: &str = "/peercap/chat/1.0.0";
@@ -427,24 +429,28 @@ pub fn subscribe_chat_bus() -> anyhow::Result<tokio::sync::broadcast::Receiver<C
     Ok(chat_bus().subscribe())
 }
 
-/// Dart 侧消息流（OS 线程阻塞转发，api.rs subscribe_events 同款模式）
+/// Dart 侧消息流（转发桥形状聚合至 util::spawn_forward；sink 关闭即退出）
 pub fn subscribe_chat_events(sink: StreamSink<ChatMsgEvent>) -> anyhow::Result<()> {
-    let mut rx = subscribe_chat_bus()?;
-    std::thread::spawn(move || loop {
-        match rx.blocking_recv() {
-            Ok(ev) => {
-                let _ = sink.add(ev);
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-        }
-    });
+    let rx = subscribe_chat_bus()?;
+    crate::util::spawn_forward(rx, move |ev| sink.add(ev).is_ok());
     Ok(())
 }
 
 /// 会话表查询（未 init 报错）
 pub fn chat_has_session(short_id: String) -> anyhow::Result<bool> {
     Ok(chat_state()?.has_session(&short_id))
+}
+
+/// 本地主动关闭会话（Dart Esc 断开当前会话；与 rc_stop_control 同形治理面）：
+/// 发 CLOSE + 停泵 + 清会话表（pump_loop 感知 closed 后退出）；无会话
+/// （未拨号 / 已结束）返回 false 静默——下次发送走 ensure_session 重拨
+pub async fn chat_close(short_id: String) -> anyhow::Result<bool> {
+    let state = chat_state()?;
+    let Some(q) = state.sessions.lock().unwrap().remove(&short_id) else {
+        return Ok(false);
+    };
+    q.shutdown("本地关闭").await;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -625,34 +631,12 @@ async fn send_via(q: &SessionQueue, text: &str) -> anyhow::Result<String> {
     Ok(msg_id)
 }
 
-// ---------- 信封与 id 工具 ----------
-
-static ID_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// 当前 Unix 毫秒（信封 ts 字段）
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
-}
-
-/// uuid 形态 id（时间纳秒 + 进程内序号；不引入 uuid 依赖）
-fn next_id(prefix: &str) -> String {
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    format!("{prefix}:{n:x}-{}", ID_SEQ.fetch_add(1, Ordering::Relaxed))
-}
+// ---------- 信封编解码（线上格式聚合至 envelope.rs） ----------
 
 /// 编码 chat 信封 payload：`[len u32 LE][JSON {"msgId","ts","text"}]`（PF v1.6 §8.7.1）
 pub(crate) fn encode_payload(msg_id: &str, ts: i64, text: &str) -> Vec<u8> {
     let body = serde_json::json!({"msgId": msg_id, "ts": ts, "text": text}).to_string();
-    let mut payload = Vec::with_capacity(4 + body.len());
-    payload.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    payload.extend_from_slice(body.as_bytes());
-    payload
+    envelope::encode(&body)
 }
 
 /// 编码语音元帧 payload：信封 voice 字段携带时长/字节数/文件名/波形（ticket 06）。
@@ -663,10 +647,7 @@ pub(crate) fn encode_voice_envelope(msg_id: &str, ts: i64, meta: &VoiceMeta) -> 
         "voice": {"dur": meta.dur, "bytes": meta.bytes, "name": meta.name, "wave": meta.wave},
     })
     .to_string();
-    let mut payload = Vec::with_capacity(4 + body.len());
-    payload.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    payload.extend_from_slice(body.as_bytes());
-    payload
+    envelope::encode(&body)
 }
 
 /// 语音元数据解码（信封 voice 字段；缺失/形状不符 = None 走文本路径）
@@ -684,17 +665,10 @@ fn parse_voice(v: &serde_json::Value) -> Option<VoiceMeta> {
     })
 }
 
-/// 解码 chat 信封；len 严格匹配（信封自校验），失败由调用方按违规处理。
+/// 解码 chat 信封（头校验聚合至 envelope::parse_json，失败按违规处理）。
 /// 返回 (text, ts, voice)；voice = Some 即语音元帧（ticket 06）
 pub(crate) fn parse_msg(payload: &[u8]) -> Result<(String, i64, Option<VoiceMeta>), ()> {
-    if payload.len() < 4 {
-        return Err(());
-    }
-    let len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-    if len != payload.len() - 4 {
-        return Err(());
-    }
-    let v: serde_json::Value = serde_json::from_slice(&payload[4..]).map_err(|_| ())?;
+    let v = envelope::parse_json(payload).map_err(|_| ())?;
     let text = v.get("text").ok_or(())?.as_str().ok_or(())?.to_string();
     let ts = v.get("ts").ok_or(())?.as_i64().ok_or(())?;
     Ok((text, ts, parse_voice(&v)))

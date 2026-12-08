@@ -53,3 +53,18 @@ CI 不再 env pin：release.yml / dev-build.yml 下载步骤动态解析基座�
 
 - 正：基座发正式版后 CI 自动跟随，无需改 workflow；pin 漂移类事故（v0.1.3-beta.2 事件）根除。
 - 负：构建可复现性从"tag 锚定"降为"时点快照"（基座发新版后重跑同一 tag 会产出不同产物）；macOS/Windows 两 job 各自独立解析，基座恰在发布窗口期更新可致同轮双 job 口径不一致（概率极低，未做 job 间传递）。ABI 契约号断言（assert_abi）仍为版本错位兜底闸门。
+
+## 增补决议（2026-12-08，"连接确认轮询口径"）
+
+### Context（演进事实）
+
+代码审查发现绑定层 connect 与基座查询双轨口径偏差：基座 fabric-ffi 已暴露 ffi_wait_verified（阻塞等待出站方向 AUTH 验证完成），绑定层 connect 未消费该 API，而是 dial 后按间隔轮询 is_peer_verified + 超时判定（错误文案按 NET-001 / AUTH 段位区分）。用户裁决：保留轮询实现，文档口径随之更新。
+
+### Decision（增补）
+
+绑定层连接确认采用 is_peer_verified 轮询口径，超时等待统一收敛于 known_peer_wait helper（peer_addr_of / connect 阶段一 / group_join 三处消费）；ffi_wait_verified 保持基座 API 可用，绑定层不强求消费。后续绑定层新增等待类流程优先复用该 helper，保持口径一致。
+
+### Consequences（增补）
+
+- 正：无阻塞 FFI 调用占用回调/工作线程问题；超时文案与错误段位映射就近可控；三处轮询点行为统一可测。
+- 负：验证完成感知存在至多一个轮询间隔延迟（百毫秒级，连接场景 UI 无感）；基座 wait_verified 语义由 CLI 及其他消费方验证。

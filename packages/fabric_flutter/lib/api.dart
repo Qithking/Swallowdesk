@@ -9,7 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'api.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `brief_summary`, `cjson`, `cstr`, `dirs_fabric_dir`, `ensure_member_conn`, `event_trampoline`, `group_peers_load_from`, `group_peers_load`, `group_peers_save`, `json_call_act`, `json_call`, `member_snapshot`, `new_registry`, `peer_addr_of`, `quad_dto`, `rendezvous_addr_validate`, `rendezvous_load_from`, `session_dto`, `short_of`, `spawn_task`, `status_dto`, `usage_ttl_opt`, `usage_views_of`
+// These functions are ignored because they are not marked as `pub`: `brief_summary`, `cjson`, `cstr`, `dirs_fabric_dir`, `ensure_member_conn`, `event_trampoline`, `group_peers_load_from`, `group_peers_load`, `group_peers_save`, `json_call_act`, `json_call`, `known_peer_wait`, `member_snapshot`, `new_registry`, `peer_addr_of`, `quad_dto`, `rendezvous_addr_validate`, `rendezvous_load_from`, `session_dto`, `short_of`, `spawn_task`, `status_dto`, `usage_ttl_opt`, `usage_views_of`, `write_self_cfg`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `EventBus`, `GroupPeerFile`, `GroupPeerRec`, `RendezvousFile`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`
 // These functions are ignored (category: IgnoreBecauseExplicitAttribute): `grants_tree`, `group_entries_dto`, `group_members_dto`, `init_with_ports`, `node`, `out_stats_tree`, `peer_id_of_addr`, `shares_tree`, `short_id_of`, `use_stats_tree`
@@ -18,12 +18,16 @@ part 'api.freezed.dart';
 /// 初始化基座节点（进程内自起，桌面端标准形态 R3）：data_dir 缺省 `~/.fabric`。
 /// alias = 本机设备别名（2026-12-03：identify agent_version 广播给其他设备；
 /// 构造期固定，修改后重启生效；空白串按未设置处理）。
-Future<InitInfo> init({String? dataDir, String? alias}) =>
-    RustLib.instance.api.crateApiInit(dataDir: dataDir, alias: alias);
+Future<InitInfo> init({String? dataDir, String? alias, required bool mdns}) =>
+    RustLib.instance.api.crateApiInit(
+      dataDir: dataDir,
+      alias: alias,
+      mdns: mdns,
+    );
 
 /// 事件流（批次②步骤1，AC-6）：订阅全局事件总线，经 FRB 流推给 Dart。
 /// 每次调用独立订阅；lag 时跳过错失消息（Dart 侧订阅后立即拉全量快照兜底，
-/// 触发器原则）；总线关闭（进程退出）才结束转发线程。
+/// 触发器原则）；转发桥形状聚合至 util::spawn_forward（sink 关闭即退出）。
 Stream<NodeEventDto> subscribeEvents() =>
     RustLib.instance.api.crateApiSubscribeEvents();
 

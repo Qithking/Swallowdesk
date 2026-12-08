@@ -7,12 +7,12 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `clip_bus`, `clip_in_close`, `clip_in_data`, `clip_in_open`, `clip_out_close`, `clip_out_data`, `clip_state`, `init_state`, `now_millis`, `parse_clip`, `pump_loop`, `queue_of_session`, `send_via`
+// These functions are ignored because they are not marked as `pub`: `clip_bus`, `clip_in_close`, `clip_in_data`, `clip_in_open`, `clip_out_close`, `clip_out_data`, `clip_state`, `init_state`, `parse_clip`, `pump_loop`, `queue_of_session`, `send_via`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `ClipState`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `fmt`
 // These functions are ignored (category: IgnoreBecauseExplicitAttribute): `subscribe_clip_bus`
 
-/// Dart 侧剪贴板事件流（OS 线程阻塞转发，api.rs subscribe_events 同款模式）
+/// Dart 侧剪贴板事件流（转发桥形状聚合至 util::spawn_forward；sink 关闭即退出）
 Stream<ClipMsgEvent> subscribeClipEvents() =>
     RustLib.instance.api.crateClipSubscribeClipEvents();
 

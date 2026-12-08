@@ -318,6 +318,24 @@ class AppState extends ChangeNotifier {
     }
   }
 
+  /// Esc 断开当前会话（设置页快捷键口径）：拆除本端 chat 隧道（Rust 发 CLOSE +
+  /// 停泵 + 清会话表）；会话视图保留（历史可看），下次发送自动重拨。
+  /// demoMode / 分组会话（g: 前缀无 chat 隧道）静默忽略。
+  /// 返回 true = 实际拆除了一个会话隧道（调用方据此弹 toast）
+  Future<bool> disconnectChat() async {
+    final t = chatTarget;
+    if (demoMode || t == null || t.isEmpty || t.startsWith('g:')) return false;
+    try {
+      final closed = await repo.chatClose(t);
+      // 断开记录点（spec user story 12；只记设备代码与会话是否存在）
+      logger.user('chat.close', fields: {'peer': t, 'closed': closed});
+      return closed;
+    } catch (e) {
+      logger.warn('chat', '会话断开失败：$e');
+      return false;
+    }
+  }
+
   /// 更改接收目录（设置页；基座运行期生效 + shared_preferences 持久化，启动时恢复）
   Future<void> changeRecvDir(String dir) async {
     recvDirPath = dir;
@@ -343,6 +361,33 @@ class AppState extends ChangeNotifier {
     rdzAddr = addr;
     commit();
     logger.user('rendezvous.set', fields: {'addr': addr.isEmpty ? '(cleared)' : addr});
+  }
+
+  // ── 局域网自动发现（mdns 接真：基座构造期固定，重启生效）──
+  static const _mdnsKey = 'swallowdesk.mdns';
+
+  /// 启动装载发现开关（init 传入基座；装载失败按默认关闭不阻塞启动）
+  Future<void> loadDiscover() async {
+    try {
+      final sp = await SharedPreferences.getInstance();
+      discover = sp.getBool(_mdnsKey) ?? false;
+    } catch (e) {
+      logger.warn('mdns', '发现开关装载失败，按默认关闭：$e');
+    }
+  }
+
+  /// 设置局域网自动发现开关（仅持久化，下次 init 生效——运行期不切换）
+  Future<void> setDiscover(bool v) async {
+    discover = v;
+    commit();
+    // 设置变更记录点（spec user story 12：知道配置何时被改动）
+    logger.user('mdns.set', fields: {'on': v});
+    try {
+      final sp = await SharedPreferences.getInstance();
+      await sp.setBool(_mdnsKey, v);
+    } catch (e) {
+      logger.warn('mdns', '发现开关持久化失败：$e');
+    }
   }
 
   /// 批次④：设备页双树重拉（基座源；事件桥与页面动作完成后调用）
@@ -443,7 +488,9 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
       final repo = await AppRepository.detect(log: state.logger); // 回退原因落应用日志
       // 2026-12-03：别名先于 init 装载（init 传入 NodeConfig.alias 广播给其他设备）
       await state.loadAlias();
-      final id = await repo.init(alias: state.ownAlias);
+      // 局域网发现开关装载（重启生效项：init 传入基座，运行期不切换）
+      await state.loadDiscover();
+      final id = await repo.init(alias: state.ownAlias, mdns: state.discover);
       state.repo = repo;
       state.shortId = id.shortId;
       state.peerId = id.peerId;
@@ -503,6 +550,8 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
       _bridgeCast(repo);
       // 批次③：远控事件桥（被控弹窗提示 + 一键断开、结束/注入引导 toast）
       _bridgeRc(repo);
+      // 批次⑥：输入锁定错误桥（钩子装配失败 → 中文引导 toast）
+      _bridgeBlockInput(repo);
       // 批次②：事件桥只接基座源（演示源空流会立即 onDone，禁止订阅）
       await _bridgeEvents(repo);
     } catch (e) {
@@ -694,6 +743,7 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
   /// 路径不在此桥（rcSendEvent 无事件回抛，控制端 v1 断开靠发送失败感知）。
   /// 批次⑥ TwinDesk 口径：接入/结束同步 rcCtl 运行态（常驻条 + 锁定开关）；
   /// 结束时自动解除输入锁定（防控制方异常断开后本机被锁死）。
+  /// 注意：只订阅 rcEvents 一条流——两条流合订会在任一 onDone 重订阅时叠加另一条。
   void _bridgeRc(AppRepository repo) {
     if (state.demoMode) return;
     repo.rcEvents().listen((e) {
@@ -725,7 +775,12 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
           Future.delayed(const Duration(seconds: 5), () => _bridgeRc(repo));
         },
         onError: (Object e) => state.logger.warn('rc', '远控流错误：$e'));
-    // 批次⑥：输入锁定错误桥（钩子装配失败如 macOS 权限缺失 → 中文引导 toast）
+  }
+
+  /// 输入锁定错误流桥（钩子装配失败如 macOS 权限缺失 → 中文引导 toast）；
+  /// onDone 只重订阅本条流，不叠加 rcEvents。
+  void _bridgeBlockInput(AppRepository repo) {
+    if (state.demoMode) return;
     repo.blockInputEvents().listen((msg) {
       final overlay = _navKey.currentState?.overlay;
       if (overlay != null) showAppToastVia(overlay, msg);
@@ -735,9 +790,6 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
         },
         onError: (Object e) => state.logger.warn('lockin', '输入锁定流错误：$e'));
   }
-
-  /// 输入锁定错误流重订阅入口（onDone 重订阅链）
-  void _bridgeBlockInput(AppRepository repo) => _bridgeRc(repo);
 
   /// 被控端管控弹窗（批次⑥ TwinDesk 口径强化）：控制者设备名 + 连接时长常驻 +
   /// 本机输入锁定开关 + 最小化（顶栏常驻条形态）+ 一键断开。
@@ -838,6 +890,15 @@ class _AppShellState extends State<AppShell> {
       if (state.emoOpen) {
         state.emoOpen = false;
         state.commit();
+        return KeyEventResult.handled;
+      }
+      // Esc 断开当前会话（设置页快捷键口径）：拆除本端 chat 隧道；
+      // 分组会话（g: 前缀无隧道）与 demoMode 由 disconnectChat 内部忽略
+      final t = state.chatTarget;
+      if (state.page == 1 && !state.demoMode && t != null && t.isNotEmpty && !t.startsWith('g:')) {
+        unawaited(state.disconnectChat().then((closed) {
+          if (closed && mounted) showAppToast(context, '已断开当前会话');
+        }));
         return KeyEventResult.handled;
       }
       return KeyEventResult.ignored;

@@ -45,18 +45,10 @@ pub fn subscribe_block_input_bus()
     Ok(block_bus().subscribe())
 }
 
-/// Dart 侧锁定异常事件流（OS 线程阻塞转发，api.rs subscribe_events 同款模式）
+/// Dart 侧锁定异常事件流（转发桥形状聚合至 util::spawn_forward；sink 关闭即退出）
 pub fn subscribe_block_input_events(sink: StreamSink<BlockInputError>) -> anyhow::Result<()> {
-    let mut rx = subscribe_block_input_bus()?;
-    std::thread::spawn(move || loop {
-        match rx.blocking_recv() {
-            Ok(ev) => {
-                let _ = sink.add(ev);
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-        }
-    });
+    let rx = subscribe_block_input_bus()?;
+    crate::util::spawn_forward(rx, move |ev| sink.add(ev).is_ok());
     Ok(())
 }
 

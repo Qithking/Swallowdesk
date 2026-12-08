@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 use crate::api::{cstr, node, peer_addr_of, short_id_of};
 use crate::bus::Bus;
 use crate::chat::{SessionQueue, FLAG_EOM, KIND_CLOSE, KIND_DATA};
+use crate::envelope;
 use crate::ffi::{self, ConverterCbs, SessionDataCbs};
 use crate::frb_generated::StreamSink;
 use crate::rinj::{EnigoInjector, FailInjector, InputInjector, RcAction};
@@ -106,18 +107,10 @@ pub fn subscribe_rc_bus() -> anyhow::Result<tokio::sync::broadcast::Receiver<RcE
     Ok(rc_bus().subscribe())
 }
 
-/// Dart 侧 rc 事件流（OS 线程阻塞转发，api.rs subscribe_events 同款模式）
+/// Dart 侧 rc 事件流（转发桥形状聚合至 util::spawn_forward；sink 关闭即退出）
 pub fn subscribe_rc_events(sink: StreamSink<RcEventDto>) -> anyhow::Result<()> {
-    let mut rx = subscribe_rc_bus()?;
-    std::thread::spawn(move || loop {
-        match rx.blocking_recv() {
-            Ok(ev) => {
-                let _ = sink.add(ev);
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-        }
-    });
+    let rx = subscribe_rc_bus()?;
+    crate::util::spawn_forward(rx, move |ev| sink.add(ev).is_ok());
     Ok(())
 }
 
@@ -150,25 +143,10 @@ pub(crate) enum RcEvent {
     MediaKey { code: u8 },
 }
 
-/// 编码 DATA 信封 payload：`[len u32 LE][JSON UTF-8]`
-pub(crate) fn encode_payload(payload_json: &str) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(4 + payload_json.len());
-    payload.extend_from_slice(&(payload_json.len() as u32).to_le_bytes());
-    payload.extend_from_slice(payload_json.as_bytes());
-    payload
-}
-
-/// 解析信封 payload → 事件；Err 文案用于违规计数（RC-005）
+/// 解析信封 payload → 事件（头校验聚合至 envelope::parse_json）；
+/// Err 文案用于违规计数（RC-005）
 pub(crate) fn parse_event(payload: &[u8]) -> Result<RcEvent, String> {
-    if payload.len() < 4 {
-        return Err("payload 短于 4 字节头".into());
-    }
-    let len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-    if len != payload.len() - 4 {
-        return Err(format!("长度字段 {len} 与实际不符（实际 {}）", payload.len() - 4));
-    }
-    let v: serde_json::Value = serde_json::from_slice(&payload[4..])
-        .map_err(|e| format!("JSON 解析失败: {e}"))?;
+    let v = envelope::parse_json(payload)?;
     let t = v
         .get("t")
         .and_then(|t| t.as_str())
@@ -365,30 +343,26 @@ impl RcState {
         self.controlled.lock().unwrap().len()
     }
 
+    /// 归一化坐标 → 绝对坐标移动（mm/tm 与 md/mu/td/tu 前置移动共用；
+    /// 六分支同形收拢，语义不变）
+    fn move_abs(&self, x: f64, y: f64) -> anyhow::Result<()> {
+        let (w, h) = self.injector.display_size()?;
+        self.injector.perform(&RcAction::MouseMoveAbs {
+            x: to_abs(x, w),
+            y: to_abs(y, h),
+        })
+    }
+
     /// 执行一条线上事件：坐标换算 + 注入（md/mu 先移动后按下/释放，rustdesk 口径）
     async fn apply(&self, ev: &RcEvent) -> anyhow::Result<()> {
         match ev {
-            RcEvent::MouseMove { x, y } => {
-                let (w, h) = self.injector.display_size()?;
-                self.injector.perform(&RcAction::MouseMoveAbs {
-                    x: to_abs(*x, w),
-                    y: to_abs(*y, h),
-                })
-            }
+            RcEvent::MouseMove { x, y } => self.move_abs(*x, *y),
             RcEvent::MouseDown { x, y, b } => {
-                let (w, h) = self.injector.display_size()?;
-                self.injector.perform(&RcAction::MouseMoveAbs {
-                    x: to_abs(*x, w),
-                    y: to_abs(*y, h),
-                })?;
+                self.move_abs(*x, *y)?;
                 self.injector.perform(&RcAction::ButtonDown { b: *b })
             }
             RcEvent::MouseUp { x, y, b } => {
-                let (w, h) = self.injector.display_size()?;
-                self.injector.perform(&RcAction::MouseMoveAbs {
-                    x: to_abs(*x, w),
-                    y: to_abs(*y, h),
-                })?;
+                self.move_abs(*x, *y)?;
                 self.injector.perform(&RcAction::ButtonUp { b: *b })
             }
             RcEvent::Wheel { dy } => self.injector.perform(&RcAction::Scroll { dy: *dy }),
@@ -400,26 +374,12 @@ impl RcState {
             }
             // 触摸三件套 = 左键三件套（td 按下 / tm 移动 / tu 释放，ToDesk 口径）
             RcEvent::TouchDown { x, y } => {
-                let (w, h) = self.injector.display_size()?;
-                self.injector.perform(&RcAction::MouseMoveAbs {
-                    x: to_abs(*x, w),
-                    y: to_abs(*y, h),
-                })?;
+                self.move_abs(*x, *y)?;
                 self.injector.perform(&RcAction::ButtonDown { b: 0 })
             }
-            RcEvent::TouchMove { x, y } => {
-                let (w, h) = self.injector.display_size()?;
-                self.injector.perform(&RcAction::MouseMoveAbs {
-                    x: to_abs(*x, w),
-                    y: to_abs(*y, h),
-                })
-            }
+            RcEvent::TouchMove { x, y } => self.move_abs(*x, *y),
             RcEvent::TouchUp { x, y } => {
-                let (w, h) = self.injector.display_size()?;
-                self.injector.perform(&RcAction::MouseMoveAbs {
-                    x: to_abs(*x, w),
-                    y: to_abs(*y, h),
-                })?;
+                self.move_abs(*x, *y)?;
                 self.injector.perform(&RcAction::ButtonUp { b: 0 })
             }
             // 捏合缩放：Ctrl 按住 + 滚轮 ±1 + Ctrl 释放，逐档循环；
@@ -713,7 +673,7 @@ pub async fn rc_send_event(short_id: String, payload: String) -> anyhow::Result<
         .get(&short_id)
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("RC-002 与 {short_id} 无控制会话"))?;
-    let frame = encode_payload(&payload);
+    let frame = envelope::encode(&payload);
     q.write(KIND_DATA, 0, &frame)
         .await
         .map_err(|e| anyhow::anyhow!("RC-003 事件发送失败: {e}"))?;

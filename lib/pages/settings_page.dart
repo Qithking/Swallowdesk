@@ -110,8 +110,8 @@ class _SettingsPageState extends State<SettingsPage> {
           _setRow('接受传入连接', Text('首页"本机代码"卡的开关与此同步（同一开关）', style: _dStyle),
               AppSwitch(on: state.allowConn, onChanged: (v) { state.allowConn = v; state.commit(); })),
           _setRow('局域网自动发现',
-              _dCode('[discovery].mdns', ' —— 默认关闭，显式开启生效；应答仅含 PeerId + 地址（连接一律凭口令）'),
-              AppSwitch(on: state.discover, onChanged: (v) { state.discover = v; state.commit(); })),
+              _dCode('[discovery].mdns', ' —— 默认关闭，显式开启并重启后生效；应答仅含 PeerId + 地址（连接一律凭口令）'),
+              AppSwitch(on: state.discover, onChanged: (v) => state.setDiscover(v))),
           _setRow('登记点 rendezvous',
               // ticket 05：展示绑定层 rendezvous.toml 当前值（空 = 未设置，仅 mDNS）
               _dCode(state.rdzAddr.isEmpty ? '未设置' : state.rdzAddr,
@@ -280,11 +280,8 @@ class _SettingsPageState extends State<SettingsPage> {
             controller: ctl,
             autofocus: true,
             style: mono(12, color: AppColors.fg),
-            decoration: const InputDecoration(
-              hintText: 'relay.example.com:4001',
-              isDense: true,
-              border: OutlineInputBorder(),
-            ),
+            // 统一输入框装饰（widgets.dart appInputDeco），避免散装样式漂移
+            decoration: appInputDeco(hint: 'relay.example.com:4001'),
           ),
           const SizedBox(height: 16),
           Row(mainAxisAlignment: MainAxisAlignment.end, children: [

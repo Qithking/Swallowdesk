@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::api::{cstr, node, peer_addr_of, short_id_of};
 use crate::bus::Bus;
@@ -476,33 +476,18 @@ pub async fn cast_stop_watch(short_id: String) -> anyhow::Result<()> {
 
 // ---------- 订阅（Dart 侧） ----------
 
-/// 订阅 cast 事件流（共享方 Viewer* 弹窗 / 观看方 WatchEnded / ProviderError 引导）
+/// 订阅 cast 事件流（共享方 Viewer* 弹窗 / 观看方 WatchEnded / ProviderError 引导；
+/// 转发桥形状聚合至 util::spawn_forward，sink 关闭即退出）
 pub fn subscribe_cast_events(sink: StreamSink<CastEventDto>) -> anyhow::Result<()> {
-    let mut rx = cast_bus().subscribe();
-    std::thread::spawn(move || loop {
-        match rx.blocking_recv() {
-            Ok(ev) => {
-                let _ = sink.add(ev);
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-        }
-    });
+    let rx = cast_bus().subscribe();
+    crate::util::spawn_forward(rx, move |ev| sink.add(ev).is_ok());
     Ok(())
 }
 
 /// 订阅观看帧流（JPEG 字节流 → Image.memory；zero-copy 传递）
 pub fn subscribe_cast_frames(sink: StreamSink<CastFrameDto>) -> anyhow::Result<()> {
-    let mut rx = frame_bus().subscribe();
-    std::thread::spawn(move || loop {
-        match rx.blocking_recv() {
-            Ok(f) => {
-                let _ = sink.add(f);
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-        }
-    });
+    let rx = frame_bus().subscribe();
+    crate::util::spawn_forward(rx, move |f| sink.add(f).is_ok());
     Ok(())
 }
 
@@ -676,9 +661,10 @@ fn encode_frame(rgba: &image::RgbaImage, target_h: u32) -> anyhow::Result<Vec<u8
     Ok(out)
 }
 
-/// Unix 毫秒时间戳（stats RTT 探测发起 ts；时钟同源换算见 watch_in_data）
+/// Unix 毫秒时间戳（stats RTT 探测发起 ts；时钟同源换算见 watch_in_data；
+/// 实现聚合至 util::now_millis）
 fn now_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+    crate::util::now_millis()
 }
 
 /// 测试辅助（批次② params 共享态断言；frb(ignore) 不进 codegen）：

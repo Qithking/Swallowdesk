@@ -9,7 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 import 'package:freezed_annotation/freezed_annotation.dart' hide protected;
 part 'files.freezed.dart';
 
-// These functions are ignored because they are not marked as `pub`: `fs_open`, `init_state`, `json_call_begin`, `next_id`, `recv_dir_now`, `run_recv`, `send_loop`, `transfer_bus`, `wait_job`
+// These functions are ignored because they are not marked as `pub`: `fs_open`, `init_state`, `json_call_begin`, `recv_dir_now`, `run_recv`, `send_loop`, `transfer_bus`, `wait_job`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `fmt`
 // These functions are ignored (category: IgnoreBecauseExplicitAttribute): `default_recv_dir`, `init_recv_dir`, `subscribe_transfer_bus`
 
@@ -20,7 +20,7 @@ Future<void> setRecvDir({required String dir}) =>
 /// 查询接收目录（设置页展示用）
 Future<String> getRecvDir() => RustLib.instance.api.crateFilesGetRecvDir();
 
-/// Dart 侧传输事件流（OS 线程阻塞转发，api.rs subscribe_events 同款模式）
+/// Dart 侧传输事件流（转发桥形状聚合至 util::spawn_forward；sink 关闭即退出）
 Stream<TransferEvent> subscribeTransferEvents() =>
     RustLib.instance.api.crateFilesSubscribeTransferEvents();
 
