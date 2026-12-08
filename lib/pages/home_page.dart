@@ -359,12 +359,13 @@ class _HomePageState extends State<HomePage> {
   }
 
   /// 直连校验（批次③ AC-2 接真；设备代码 id 为唯一对接凭证，地址由基座 mDNS 自动发现）：
-  /// 格式/必填/自连；demoMode 拦截提示（连接按钮已先行提示，此处兜底）
+  /// 格式/必填/自连；demoMode 拦截提示（连接按钮已先行提示，此处兜底）。
+  /// 设备代码兼容带/不带连字符（显示为 formatSid 分段，复制为原始 16 位，须一致接受）
   void _directConnect(BuildContext context, String rawId, String pwd) {
     if (state.demoMode) return showAppToast(context, '基座未加载，无法连接基座服务');
     final id = rawId.trim().replaceAll('-', '');
-    if (rawId.trim().isEmpty) return showAppToast(context, '请输入对方设备代码');
-    if (!rawId.contains('-')) return showAppToast(context, '设备代码格式为 xxxx-xxxx-xxxx-xxxx');
+    if (id.isEmpty) return showAppToast(context, '请输入对方设备代码');
+    if (id.length != 16) return showAppToast(context, '设备代码为 16 位（xxxx-xxxx-xxxx-xxxx 或连续 16 位）');
     if (pwd.isEmpty) return showAppToast(context, '请输入对端口令');
     if (id == state.shortId) return showAppToast(context, '不能连接自己');
     _runConnect(context, id, pwd);
