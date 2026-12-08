@@ -182,54 +182,40 @@ create_release() {
     fi
     echo_info "检测到远程仓库: $remote_name"
 
-    # 正式版只能来自 main 分支（beta 等分支发布测试版请用菜单 9）
-    current_branch=$(git branch --show-current)
-    if [ "$current_branch" != "main" ]; then
-        echo_warning "当前不在 main 分支 (当前: $current_branch)，main 分支发布的产物才是正式版"
-        read -p "是否切换到 main 分支? (y/n): " confirm
-        if [ "$confirm" = "y" ] || [ "$confirm" = "Y" ]; then
-            if ! git show-ref --verify --quiet refs/heads/main; then
-                echo_error "本地不存在 main 分支，无法切换"
-                return 1
-            fi
-            if ! git checkout main; then
-                echo_error "切换到 main 分支失败"
-                return 1
-            fi
-            # 远程 main 由服务端合并更新，本地 main 通常落后 → 先同步再打 tag
-            echo_info "同步本地 main 到远程 main..."
-            if ! git pull --ff-only "$remote_name" main; then
-                echo_error "本地 main 与远程 main 已分叉，无法 fast-forward 同步，请手动处理"
-                return 1
-            fi
-        else
-            echo_error "已取消发布（非 main 分支不允许发布正式版）"
-            return 1
-        fi
+    # 正式版基准 = 远程 main 最新提交（纯远程操作：2026-12-08 用户要求不切本地分支、
+    # 不改本地任何内容；beta 等分支发布测试版请用菜单 9）
+    main_sha=$(git ls-remote "$remote_name" refs/heads/main 2>/dev/null | awk '{print $1}')
+    if [ -z "$main_sha" ]; then
+        echo_error "远程 $remote_name 不存在 main 分支，无法发布正式版"
+        return 1
     fi
+    echo_info "发布基准: $remote_name/main@$main_sha"
 
-    # 获取当前版本
-    current_version=$(get_current_version)
-    echo_info "当前版本: $current_version"
+    # 获取当前版本（版本号从远程 main 的 pubspec.yaml 读取；gh 不可用时回退本地文件，仅作推荐展示）
+    current_version=$(gh api "repos/$REPO_NAME/contents/pubspec.yaml?ref=main" \
+        -H "Accept: application/vnd.github.raw" 2>/dev/null | \
+        grep -m1 '^version' | \
+        sed -E 's/.*version:[[:space:]]*"?([^"+[:space:]]+).*/\1/' || echo "")
+    if [ -z "$current_version" ]; then
+        current_version=$(get_pubspec_version)
+        echo_warning "远程版本读取失败，回退本地 pubspec.yaml（推荐展示用）"
+    fi
+    echo_info "远程 main 当前版本: $current_version"
 
-    # 获取提交次数（本地 HEAD 为准；GitHub API 仅作参考展示）
-    commit_count=$(git rev-list --count HEAD 2>/dev/null || echo "0")
-    echo_info "提交次数: $commit_count"
-
-    # 生成推荐版本号：有 tag 时基于最新 tag 递增 patch；
-    # 无 tag 时取 pubspec.yaml 版本（版本权威来源，v0.1.0 起）
-    if [[ "$current_version" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+    # 生成推荐版本号：远程最新正式 tag 递增 patch（ls-remote 只读远程，与本地 tag 无关）；
+    # 无正式 tag 时回退远程 main 的 pubspec 版本（版本权威来源，v0.1.0 起）
+    latest_tag=$(git ls-remote --tags "$remote_name" 'refs/tags/v[0-9]*.[0-9]*.[0-9]*' 2>/dev/null | \
+        grep -v '\^{}' | sed 's|.*refs/tags/||' | sort -V | tail -1)
+    echo_info "远程最新正式 tag: ${latest_tag:-（无）}"
+    if [[ "$latest_tag" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
         major="${BASH_REMATCH[1]}"
         minor="${BASH_REMATCH[2]}"
         patch="${BASH_REMATCH[3]}"
         recommended_version="v${major}.${minor}.$((patch + 1))"
+    elif [[ "$current_version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+        recommended_version="v${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
     else
-        pubspec_version=$(get_pubspec_version)
-        if [[ "$pubspec_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            recommended_version="v${pubspec_version}"
-        else
-            recommended_version="v0.1.0"
-        fi
+        recommended_version="v0.1.0"
     fi
 
     echo ""
@@ -252,13 +238,12 @@ create_release() {
 
     echo_info "创建版本: $new_version"
 
-    # 检查版本是否已存在
-    if git tag | grep -q "^${new_version}$"; then
-        echo_warning "版本 $new_version 已存在"
-        read -p "是否删除旧 tag 并重新发布? (y/n): " confirm
+    # 检查远程是否已存在该版本（纯远程判断，不动本地 tag）
+    if [ -n "$(git ls-remote --tags "$remote_name" "refs/tags/$new_version" 2>/dev/null)" ]; then
+        echo_warning "远程已存在版本 $new_version"
+        read -p "是否删除远程 tag 并重新发布? (y/n): " confirm
         if [ "$confirm" = "y" ] || [ "$confirm" = "Y" ]; then
-            git tag -d "$new_version" 2>/dev/null && echo_info "已删除本地 tag: $new_version"
-            git push "$remote_name" --delete "$new_version" 2>/dev/null && echo_info "已删除远程 tag: $new_version" || echo_warning "远程 tag 可能不存在"
+            git push "$remote_name" --delete "$new_version" 2>/dev/null && echo_info "已删除远程 tag: $new_version" || echo_warning "远程 tag 可能不存在或删除失败"
         else
             echo_info "已取消发布"
             return
@@ -266,12 +251,14 @@ create_release() {
     fi
 
     echo ""
-    echo_info "创建 tag: $new_version"
-    git tag "$new_version"
-
-    echo ""
-    echo_info "推送 tag 到 GitHub..."
-    git push "$remote_name" "$new_version"
+    # 纯远程打 tag：本地对象库可能不含远程 main 最新提交（服务端 merge 场景），
+    # 不能走本地 git tag + push refspec；直接 GitHub API 在服务端创建指向远程 main 的 lightweight tag
+    echo_info "在远程 $remote_name/main@$main_sha 上创建 tag: $new_version（本地无任何改动）"
+    if ! gh api -X POST "repos/$REPO_NAME/git/refs" \
+        -f "ref=refs/tags/$new_version" -f "sha=$main_sha"; then
+        echo_error "远程 tag 创建失败（gh 认证或权限问题?）"
+        return 1
+    fi
 
     echo_success "已创建版本 $new_version 并推送!"
     echo ""
@@ -1046,40 +1033,39 @@ create_beta_release() {
     if [ -z "$branch" ]; then
         branch="beta"
     fi
-    if ! git show-ref --verify --quiet "refs/heads/$branch"; then
-        echo_error "本地未找到分支: $branch"
+
+    # 纯远程操作（2026-12-08 用户要求与菜单 2 同口径：不切本地分支、不 fetch、不改本地任何内容），
+    # 发布基准 = 远程分支最新提交
+    branch_sha=$(git ls-remote "$remote_name" "refs/heads/$branch" 2>/dev/null | awk '{print $1}')
+    if [ -z "$branch_sha" ]; then
+        echo_error "远程 $remote_name 不存在分支: $branch"
         return 1
     fi
+    echo_info "发布基准: $remote_name/$branch@$branch_sha"
 
-    # 拉取远程最新引用；本地与远程分支不一致则拒绝发布（tag 必须基于已推送内容）
-    echo_info "拉取远程最新代码..."
-    if ! git fetch "$remote_name" --prune; then
-        echo_error "git fetch 失败，请检查网络连接"
-        return 1
-    fi
-    if git rev-parse --verify -q "refs/remotes/$remote_name/$branch" >/dev/null; then
-        local_head=$(git rev-parse "$branch")
-        remote_head=$(git rev-parse "refs/remotes/$remote_name/$branch")
-        if [ "$local_head" != "$remote_head" ]; then
-            echo_error "本地 $branch ($local_head) 与远程 ($remote_head) 不一致，请先同步 (git pull / git push) 后再发布"
-            return 1
-        fi
-    else
-        echo_warning "远程不存在分支 $branch，将基于本地 $branch 发布"
-    fi
-
-    # 版本号来源：该分支可到达的最新正式 tag（v*.*.*，过滤 -beta 预发布 tag）；
-    # 无正式 tag 时回退 pubspec.yaml 版本（版本权威来源，与正式发布口径一致）
-    base_tag=$(git tag --merged "$branch" --sort=-version:refname 2>/dev/null | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1)
+    # 版本号来源：远程最新正式 tag（v*.*.*）。纯远程口径下 ls-remote 无分支拓扑信息，
+    # 取远程全部正式 tag 最大值——服务端 merge 模型下（正式 tag 打在 main、beta 领先 main）
+    # 该值即分支可达的最大正式 tag；无正式 tag 时回退远程分支的 pubspec 版本
+    base_tag=$(git ls-remote --tags "$remote_name" 'refs/tags/v[0-9]*.[0-9]*.[0-9]*' 2>/dev/null | \
+        grep -v '\^{}' | sed 's|.*refs/tags/||' | sort -V | tail -1)
     if [ -n "$base_tag" ]; then
         base_version="${base_tag#v}"
     else
-        base_version=$(get_pubspec_version)
-        echo_warning "分支 $branch 无正式版本 tag，回退 pubspec 版本: $base_version"
+        base_version=$(gh api "repos/$REPO_NAME/contents/pubspec.yaml?ref=$branch" \
+            -H "Accept: application/vnd.github.raw" 2>/dev/null | \
+            grep -m1 '^version' | \
+            sed -E 's/.*version:[[:space:]]*"?([^"+[:space:]]+).*/\1/' || echo "")
+        if [ -z "$base_version" ]; then
+            echo_error "远程 $branch 无正式 tag 且 pubspec 版本读取失败"
+            return 1
+        fi
+        echo_warning "分支 $branch 无正式版本 tag，回退远程 pubspec 版本: $base_version"
     fi
 
-    # 推荐 tag：同版本前缀下已存在的最大 beta 序号 + 1
-    max_n=$(git tag --list "v${base_version}-beta.*" 2>/dev/null | sed -E 's/.*-beta\.([0-9]+)$/\1/' | sort -n | tail -1)
+    # 推荐 tag：远程已存在的最大 beta 序号 + 1（ls-remote 只读远程，不动本地 tag）
+    max_n=$(git ls-remote --tags "$remote_name" "refs/tags/v${base_version}-beta.*" 2>/dev/null | \
+        grep -v '\^{}' | sed 's|.*refs/tags/||' | sed -E 's/.*-beta\.([0-9]+)$/\1/' | \
+        grep -E '^[0-9]+$' | sort -n | tail -1)
     if [ -z "$max_n" ]; then
         max_n=0
     fi
@@ -1099,19 +1085,14 @@ create_beta_release() {
         return 1
     fi
 
-    # 本地/远程已存在检查（测试版不做删除重发，换新序号即可）
-    if git tag | grep -q "^${new_tag}$"; then
-        echo_error "本地已存在 tag: $new_tag，请换一个序号"
-        return 1
-    fi
+    # 远程已存在检查（测试版不做删除重发，换新序号即可）
     if git ls-remote --tags "$remote_name" "refs/tags/${new_tag}" | grep -q "refs/tags/${new_tag}$"; then
         echo_error "远程已存在 tag: $new_tag，请换一个序号"
         return 1
     fi
 
-    tag_commit=$(git rev-parse --short "$branch")
     echo ""
-    echo_info "将基于 $branch 的提交 $tag_commit 创建测试版 tag: $new_tag"
+    echo_info "将基于远程 $remote_name/$branch@${branch_sha:0:7} 创建测试版 tag: $new_tag（本地无任何改动）"
     read -p "确认发布? (y/n): " confirm
     if [ "$confirm" != "y" ] && [ "$confirm" != "Y" ]; then
         echo_info "已取消发布"
@@ -1119,13 +1100,11 @@ create_beta_release() {
     fi
 
     echo ""
-    echo_info "创建 tag: $new_tag"
-    git tag "$new_tag" "$branch"
-
-    echo ""
-    echo_info "推送测试版 tag 到 GitHub..."
-    if ! git push "$remote_name" "$new_tag"; then
-        echo_error "推送失败，本地 tag 已创建，可手动执行: git push $remote_name $new_tag"
+    # 纯远程打 tag（同菜单 2）：GitHub API 服务端创建指向远程分支最新提交的 lightweight tag
+    echo_info "创建远程 tag: $new_tag → $branch_sha"
+    if ! gh api -X POST "repos/$REPO_NAME/git/refs" \
+        -f "ref=refs/tags/$new_tag" -f "sha=$branch_sha"; then
+        echo_error "远程 tag 创建失败（gh 认证或权限问题?）"
         return 1
     fi
 
