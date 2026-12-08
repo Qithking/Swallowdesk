@@ -5,9 +5,10 @@
 //! `OnceLock` 后全 API 共享；节点事件由基座事件泵常驻推送（回调 → broadcast 分发）。
 //! DTO 手写在本文件；FFI JSON 形状权威 = 基座 ffi/dto.rs（本地镜像 crate::ffi::dto）。
 
+use std::collections::HashSet;
 use std::ffi::{c_char, c_void, CString};
-use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -319,16 +320,20 @@ pub fn node() -> anyhow::Result<u64> {
         .ok_or_else(|| anyhow::anyhow!("基座节点未初始化，请先调用 init"))
 }
 
+/// DHT 查询重发间隔（2026-12-08 NET-001 修复①）：公网 DHT 首查收敛实测可达分钟级，
+/// 只发一次会在收敛前空等到窗 —— 周期重发保持查询在网，命中即回流 known_peers
+const DHT_REQUERY_EVERY: Duration = Duration::from_millis(2500);
+
 /// 发现驱动（降级链阶段1，2026-12-08；connect / group_join / peer_addr_of 共用）：
-/// mDNS 等既有发现源（known_peers）100ms 轮询，**首轮未命中即触发一次 DHT 按需查询**
-/// （key = 设备代码 short_id；基座 GetRecord 命中回流 known_peers），两源并行等至 deadline。
+/// mDNS 等既有发现源（known_peers）100ms 轮询 + DHT 按需查询周期重发（每 2.5s 一次，
+/// key = 设备代码 short_id；基座 GetRecord 命中回流 known_peers），两源并行等至 deadline。
 /// 命中返回 (完整 PeerId, 首个拨号地址)；全程未命中返回 None（错误文案与段位由调用方负责）。
 async fn discover_peer(
     node: u64,
     short_id: &str,
     deadline: tokio::time::Instant,
 ) -> anyhow::Result<Option<(String, String)>> {
-    let mut dht_fired = false;
+    let mut last_dht: Option<tokio::time::Instant> = None;
     loop {
         let known: fdto::KnownPeers =
             json_call("ffi_known_peers", |o, c| unsafe { ffi::ffi_known_peers(node, o, c) })?;
@@ -342,10 +347,11 @@ async fn discover_peer(
         if tokio::time::Instant::now() >= deadline {
             return Ok(None);
         }
-        if !dht_fired {
-            dht_fired = true;
-            // DHT 查询发起失败不中断发现（mDNS 仍可能命中；返回码忽略，
-            // 原因排查走基座 tracing 日志，绑定层无日志依赖）
+        // 到期即重发（首轮 last_dht = None 立即触发；之后每 2.5s 一次直至命中/到期）
+        let due = last_dht.map_or(true, |t| t.elapsed() >= DHT_REQUERY_EVERY);
+        if due {
+            last_dht = Some(tokio::time::Instant::now());
+            // DHT 查询发起失败不中断发现（mDNS 仍可能命中；返回码忽略，原因排查走基座日志）
             let c = cstr(short_id)?;
             unsafe { ffi::ffi_dht_lookup(node, c.as_ptr()) };
         }
@@ -354,7 +360,7 @@ async fn discover_peer(
 }
 
 /// 按 short_id 反查对端拨号地址（rc_control / 模块拨号共用；对端拨入登记后可达）。
-/// 降级链（2026-12-08）：mDNS 轮询 + 首轮未命中触发 DHT 按需查询，全窗口等至 deadline
+/// 降级链（2026-12-08）：mDNS 轮询 + DHT 按需查询周期重发（NET-001 修复①），全窗口等至 deadline
 pub(crate) async fn peer_addr_of(
     node: u64,
     short_id: &str,
@@ -380,6 +386,49 @@ unsafe extern "C" fn event_trampoline(ud: *mut c_void, event_json: *const c_char
     let Ok(ev) = serde_json::from_str::<fdto::NodeEvent>(s) else { return };
     let bus = unsafe { &*(ud as *const EventBus) };
     bus.publish(ev);
+}
+
+/// 基座 tracing 日志落盘装配（2026-12-08 NET-001 修复③，消除 FFI 嵌入模式排障盲区）：
+/// 基座 serve 模式自带 subscriber，GUI 经 FFI 嵌入时无任何 subscriber → 发现链路日志
+/// 全丢（NET-001 复发排障即受制于此）。此处装配全局 fmt 订阅器，按日滚动写应用日志
+/// 目录（对齐 Dart logger.dart 口径：macOS ~/Library/Logs/Swallowdesk、Windows
+/// %APPDATA%\Swallowdesk\logs、其余平台 data_dir），文件名 fabric-node.log（滚动后缀
+/// .YYYY-MM-DD）。默认级别 info + 基座 crate debug（DHT 查询未命中等发现链路关键
+/// debug 日志），RUST_LOG 可覆盖；OnceLock 进程级一次，失败静默（日志缺失不阻断主流程）。
+/// 测试构建不装配（cargo test 不产生日志文件副作用）。
+#[cfg(not(test))]
+fn init_base_tracing(data_dir: &Path) {
+    static LOG_INIT: OnceLock<()> = OnceLock::new();
+    if LOG_INIT.set(()).is_err() {
+        return;
+    }
+    // 目录推导对齐 Dart defaultLogDir()（logger.dart）；HOME/APPDATA 缺失回退 data_dir
+    #[cfg(target_os = "macos")]
+    let dir = std::env::var("HOME")
+        .map(|h| PathBuf::from(h).join("Library").join("Logs").join("Swallowdesk"))
+        .unwrap_or_else(|_| data_dir.to_path_buf());
+    #[cfg(target_os = "windows")]
+    let dir = std::env::var("APPDATA")
+        .map(|a| PathBuf::from(a).join("Swallowdesk").join("logs"))
+        .unwrap_or_else(|_| data_dir.to_path_buf());
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let dir = data_dir.to_path_buf();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let appender = tracing_appender::rolling::daily(&dir, "fabric-node.log");
+    // 非阻塞写（专用线程）避免基座高频事件拖慢 FFI 回调；guard drop 会停写线程，
+    // 须进程级存活 → forget 泄漏（与节点生命周期同长）
+    let (writer, guard) = tracing_appender::non_blocking(appender);
+    std::mem::forget(guard);
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,fabric_node=debug")),
+        )
+        .with_writer(writer)
+        .with_ansi(false)
+        .try_init();
 }
 
 /// 初始化基座节点（进程内自起，桌面端标准形态 R3）：data_dir 缺省 `~/.fabric`。
@@ -408,6 +457,9 @@ pub async fn init_with_ports(
         .map(PathBuf::from)
         .unwrap_or_else(|| dirs_fabric_dir());
     std::fs::create_dir_all(&dir)?;
+    // 基座日志落盘（NET-001 修复③）：FFI 嵌入模式默认无 subscriber，发现链路排障盲区
+    #[cfg(not(test))]
+    init_base_tracing(&dir);
 
     // 凭据/授权/IPC 全部收口 data_dir（与 serve 常驻进程隔离，R3）
     // 设备别名（2026-12-03）：trim 后空白按未设置处理（广播空 agent_version = 无别名）
@@ -600,28 +652,36 @@ pub fn token_fixed_set(name: String, plaintext: String) -> anyhow::Result<TokenD
 /// 断连事实走事件总线订阅（口令错时对端验证失败快速断连，Connected 可能一闪而过，
 /// 轮询 peer_state 会错过瞬态——auth_flow TC-F-AUTH-02 同口径）。
 /// 错误段位：AUTH-001 = 口令被拒（对端验证失败断连）；NET-001 = 未发现（mDNS+DHT 发现
-/// 全程未命中）或口令验证超时；NET-002 = 已发现但建连失败（2026-12-08 降级链口径）。
+/// 全程未命中；报错后后台发现保活最长 5 分钟，命中自动补连，NET-001 修复②）或口令
+/// 验证超时；NET-002 = 已发现但建连失败（2026-12-08 降级链口径）。
 /// 对端不可达 / 超时。成功返回对端完整 PeerId（recents 记录与联调断言用）。
 pub async fn connect(short_id: String, token: String, timeout_secs: u32) -> anyhow::Result<String> {
     let node = node()?;
     let bus = EVENT_BUS
         .get()
         .ok_or_else(|| anyhow::anyhow!("基座节点未初始化，请先调用 init"))?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs as u64);
 
-    // 阶段 1：发现窗口 = min(30s, 总窗×60%)（2026-12-08 降级链）——mDNS 等既有发现源轮询 +
-    // 首轮未命中即触发一次 DHT 按需查询（key = 设备代码 short_id），两源命中都回流 known_peers。
+    // 阶段 1：发现窗口固定 30s（2026-12-08 NET-001 修复①）——原 min(30s, 总窗×60%) 在
+    // 15s 总窗下仅 9s，公网 DHT 首查收敛（实测分钟级）必然早退；周期重发见 discover_peer。
     // short_id 是 PeerId 单向哈希无法反推，DHT record 以 short_id 直接索引（发布侧同口径）
-    let discover_deadline = tokio::time::Instant::now()
-        + (Duration::from_secs(timeout_secs as u64) * 60 / 100).min(Duration::from_secs(30));
-    let found = discover_peer(node, &short_id, discover_deadline).await?.ok_or_else(|| {
-        anyhow::anyhow!(
-            "NET-001 未发现设备 {short_id}：对端可能未运行，或两端均无法接入发现网络（局域网广播 / 公共 DHT）。请确认对端在线、网络可访问公网"
-        )
-    })?;
+    const DISCOVER_WINDOW: Duration = Duration::from_secs(30);
+    let discover_deadline = tokio::time::Instant::now() + DISCOVER_WINDOW;
+    let found = match discover_peer(node, &short_id, discover_deadline).await? {
+        Some(f) => f,
+        None => {
+            // NET-001 修复②：前台报错但发现不停——拉起后台任务（最长 5 分钟，per 设备去重），
+            // 命中后自动补凭据拨号并完成验证；PeerConnected 事件经既有事件桥驱动 UI 恢复
+            // 「已连接」，无需用户重新点连接
+            spawn_bg_discovery(node, short_id.clone(), token.clone());
+            anyhow::bail!(
+                "NET-001 未发现设备 {short_id}：对端可能未运行，或两端均无法接入发现网络（局域网广播 / 公共 DHT）。应用将在后台持续发现（最长 5 分钟），命中后自动连接。请确认对端在线、网络可访问公网"
+            );
+        }
+    };
     let (peer, addr) = found;
 
-    // 阶段 2：登记凭据 + 拨号 + 等待 AUTH 验证（deadline 与阶段 1 共享，发现耗时计入总窗）
+    // 阶段 2：登记凭据 + 拨号 + 等待 AUTH 验证（验证窗 = timeout_secs，发现窗之外独立计）
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs as u64);
     let full_addr = if addr.contains("/p2p/") {
         addr
     } else {
@@ -671,6 +731,87 @@ pub async fn connect(short_id: String, token: String, timeout_secs: u32) -> anyh
                 }
             }
         }
+    }
+}
+
+/// NET-001 后台发现去重集（2026-12-08 修复②）：同一设备同时只保活一个后台任务，
+/// 前台重复报错不叠加任务
+static BG_DISCOVERY: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+/// 后台发现窗（修复②）：5 分钟覆盖公网 DHT 首查收敛实测（分钟级），期间 discover_peer
+/// 持续周期重发 DHT 查询
+const BG_DISCOVERY_WINDOW: Duration = Duration::from_secs(300);
+
+/// NET-001 修复②（2026-12-08）：前台报「未发现」后保活后台发现——沿用 discover_peer
+/// （mDNS 轮询 + DHT 周期重发）直到命中或窗口耗尽；命中后补凭据拨号 + 验证
+/// （connect 阶段 2 同构）。spawn 即返回不阻塞错误上报；成败均清去重集（窗口耗尽后
+/// 用户再次 connect 可重新拉起）。UI 无需感知本任务：PeerConnected 事件经既有事件桥
+/// 触发 UI 重拉快照（触发器原则），自动恢复「已连接」。
+fn spawn_bg_discovery(node: u64, short_id: String, token: String) {
+    let set = BG_DISCOVERY.get_or_init(|| Mutex::new(HashSet::new()));
+    // insert 返回 false = 该设备已有后台任务在跑 → 不叠加
+    if !set.lock().map(|mut s| s.insert(short_id.clone())).unwrap_or(false) {
+        return;
+    }
+    tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + BG_DISCOVERY_WINDOW;
+        let r = match discover_peer(node, &short_id, deadline).await {
+            Ok(Some((peer, addr))) => {
+                bg_dial_and_verify(node, &peer, &addr, &short_id, &token).await
+            }
+            // 窗口耗尽未命中：静默结束（绑定层无日志面；用户重试 connect 会再次拉起）
+            Ok(None) => Ok(()),
+            Err(e) => Err(e),
+        };
+        // 失败静默：自动重连失败循环打扰不可取，留待用户下次 connect 重拉
+        if let Err(e) = r {
+            let _ = e;
+        }
+        // 成败均清去重集
+        if let Some(s) = BG_DISCOVERY.get() {
+            if let Ok(mut s) = s.lock() {
+                s.remove(&short_id);
+            }
+        }
+    });
+}
+
+/// 后台命中后的补连（connect 阶段 2 同构）：登记凭据 → dial（15s）→ is_verified 轮询（15s）
+async fn bg_dial_and_verify(
+    node: u64,
+    peer: &str,
+    addr: &str,
+    short_id: &str,
+    token: &str,
+) -> anyhow::Result<()> {
+    let full_addr = if addr.contains("/p2p/") {
+        addr.to_string()
+    } else {
+        format!("{addr}/p2p/{peer}")
+    };
+    let cred = cjson(&serde_json::json!({
+        "short_id": short_id, "addr": full_addr, "token": token, "name": "swallowdesk",
+    }))?;
+    ffi::check(unsafe { ffi::ffi_add_credential(node, cred.as_ptr()) }, "ffi_add_credential")?;
+    // dial/wait 内部 block_on → spawn_blocking（15s 拨号窗，与 UI connect 口径一致）
+    let addr_c = cstr(&full_addr)?;
+    let rc = tokio::task::spawn_blocking(move || unsafe {
+        ffi::ffi_dial(node, addr_c.as_ptr(), 15_000)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("后台拨号任务失败: {e}"))?;
+    ffi::check(rc, "ffi_dial").map_err(|e| anyhow::anyhow!("后台拨号失败: {e}"))?;
+    // 验证等待：is_verified 200ms 轮询（无需事件订阅——失败仅静默，无需快速失败语义）
+    let peer_c = cstr(peer)?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if unsafe { ffi::ffi_is_verified(node, peer_c.as_ptr()) } == 1 {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            anyhow::bail!("后台拨号后口令验证等待超时");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 

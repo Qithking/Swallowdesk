@@ -26,6 +26,11 @@ serde_json = "1"
 bs58 = "0.5"
 sha2 = "0.10"
 
+# 基座日志落盘（2026-12-08 NET-001 修复③）：FFI 嵌入模式下基座 tracing 无 subscriber，
+# 发现链路日志全丢排障无据 → init 时装配 fmt 订阅器按日滚动写应用日志目录
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+tracing-appender = "0.2"
+
 # 批次③ cast 采集（决议 6 桌面三平台统一口径）
 # xcap 0.9（screenshots 继任者，2026-12-02 选型变更经用户确认）：纯 Rust 依赖零本地 C 库
 # （scrap 的 build.rs 硬依赖 libyuv/libvpx/aom 三件套，本机与 CI 三平台均需额外安装，弃用）；
