@@ -89,6 +89,15 @@ jobs:
             sed -i '' '/^ARCHS =/d' macos/Runner/Configs/Release.xcconfig
             echo "ARCHS = $arch" >> macos/Runner/Configs/Release.xcconfig
             cargo build --release -p fabric_flutter --target "$triple"
+            # 回归门：macOS ld 每目录内 dylib 优先（新 ld 已无搜索序开关），vendor 里
+            # .a/.dylib 并存时静态链接被遮蔽，产物携带基座 dylib 运行时依赖而 bundle
+            # 不嵌它 → 运行时"基座未加载"（v1.0.3 直证）。断言产物不得引用
+            # libfabric_ffi.dylib（遮蔽源由 build.rs 移除，见 macOS 块注释）。
+            if otool -L "target/${triple}/release/libfabric_flutter.dylib" | grep -q 'libfabric_ffi\.dylib'; then
+              echo "::error::libfabric_flutter.dylib 仍动态依赖 libfabric_ffi.dylib（静态链接被遮蔽，见 build.rs macOS 块）"
+              otool -L "target/${triple}/release/libfabric_flutter.dylib"
+              exit 1
+            fi
             cp "target/${triple}/release/libfabric_flutter.dylib" \
                "target/release/libfabric_flutter.dylib"
             flutter build macos --release

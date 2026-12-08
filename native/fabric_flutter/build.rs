@@ -23,11 +23,19 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rustc-link-lib=framework=SystemConfiguration");
         println!("cargo:rustc-link-lib=framework=CoreFoundation");
-        // 基座 dylib install_name 为 @rpath 口径（基座执行文档 163 条）：Rust 静态链接
-        // .a 时依赖闭包仍会把 dylib 的 install_name 写进产物 LC_LOAD_DYLIB，
-        // 运行时 dyld 按 @rpath 解析——此处注册 FFI 目录为 rpath 路径之一；
-        // app 打包时 dylib 随 bundle 进 Frameworks/，由打包配置补 @executable_path/../Frameworks。
-        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", dir.display());
+        // macOS ld 在每个 -L 目录内 dylib 优先于静态库，且新版 ld（Xcode 15+）已移除
+        // -search_dylibs_static 等搜索序开关：基座资产 zip 解出的 .a/.dylib 同目录并存时，
+        // `-lfabric_ffi` 被同名 dylib 遮蔽，产物携带 dylib install_name 运行时依赖
+        // （v1.0.3 产物直证：@rpath/libfabric_ffi.dylib 而 app bundle 不嵌它 → dyld
+        // 解析失败 → "基座未加载"）。desk 为静态链接口径（ADR 0001），此处直接移除
+        // 遮蔽源，仅保留 .a 参与搜索；目录级 rerun 兜底 dylib 被脚本重新拷回的场景。
+        let dylib = dir.join("libfabric_ffi.dylib");
+        if dylib.exists() {
+            std::fs::remove_file(&dylib).unwrap_or_else(|e| {
+                panic!("移除遮蔽静态链接的 {} 失败：{e}", dylib.display())
+            });
+        }
+        println!("cargo:rerun-if-changed={}", dir.display());
     }
     // Windows(gnu) 静态链接基座 .a：内嵌的 getrandom/serialport .o 引用系统库符号
     // （BCryptGenRandom/SystemFunction036 → bcrypt/advapi32；SetupDi* → setupapi；
