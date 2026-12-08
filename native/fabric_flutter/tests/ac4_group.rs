@@ -205,6 +205,7 @@ async fn ac4_group_admin_then_member_face() {
         "quic_port": base + 4,
         "tcp_port": base + 5,
         "mdns": false,
+        "dht": false,
         "key_file": g_dir.join("ed25519.key").display().to_string(),
         "allow_file": g_dir.join("allow.toml").display().to_string(),
         "ipc_sock": g_dir.join("ipc.sock").display().to_string(),

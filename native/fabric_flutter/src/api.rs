@@ -319,14 +319,16 @@ pub fn node() -> anyhow::Result<u64> {
         .ok_or_else(|| anyhow::anyhow!("基座节点未初始化，请先调用 init"))
 }
 
-/// known_peers 轮询反查（connect 阶段1 / group_join / peer_addr_of 共用发现驱动；
-/// 100ms 轮询至 deadline）：按 short_id 反查 (完整 PeerId, 首个拨号地址)，
-/// 未命中返回 None（错误文案与段位由调用方各自负责）
-async fn known_peer_wait(
+/// 发现驱动（降级链阶段1，2026-12-08；connect / group_join / peer_addr_of 共用）：
+/// mDNS 等既有发现源（known_peers）100ms 轮询，**首轮未命中即触发一次 DHT 按需查询**
+/// （key = 设备代码 short_id；基座 GetRecord 命中回流 known_peers），两源并行等至 deadline。
+/// 命中返回 (完整 PeerId, 首个拨号地址)；全程未命中返回 None（错误文案与段位由调用方负责）。
+async fn discover_peer(
     node: u64,
     short_id: &str,
     deadline: tokio::time::Instant,
 ) -> anyhow::Result<Option<(String, String)>> {
+    let mut dht_fired = false;
     loop {
         let known: fdto::KnownPeers =
             json_call("ffi_known_peers", |o, c| unsafe { ffi::ffi_known_peers(node, o, c) })?;
@@ -340,20 +342,30 @@ async fn known_peer_wait(
         if tokio::time::Instant::now() >= deadline {
             return Ok(None);
         }
+        if !dht_fired {
+            dht_fired = true;
+            // DHT 查询发起失败不中断发现（mDNS 仍可能命中；返回码忽略，
+            // 原因排查走基座 tracing 日志，绑定层无日志依赖）
+            let c = cstr(short_id)?;
+            unsafe { ffi::ffi_dht_lookup(node, c.as_ptr()) };
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
-/// 按 short_id 反查对端拨号地址（rc_control / 模块拨号共用；对端拨入登记后可达）
+/// 按 short_id 反查对端拨号地址（rc_control / 模块拨号共用；对端拨入登记后可达）。
+/// 降级链（2026-12-08）：mDNS 轮询 + 首轮未命中触发 DHT 按需查询，全窗口等至 deadline
 pub(crate) async fn peer_addr_of(
     node: u64,
     short_id: &str,
     timeout: Duration,
 ) -> anyhow::Result<String> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let (pid, a) = known_peer_wait(node, short_id, deadline)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("未发现设备 {short_id}（known_peers 无匹配）"))?;
+    let (pid, a) = discover_peer(node, short_id, deadline).await?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "NET-001 未发现设备 {short_id}：对端可能未运行，或两端均无法接入发现网络（局域网广播 / 公共 DHT）。请确认对端在线、网络可访问公网"
+        )
+    })?;
     Ok(if a.contains("/p2p/") {
         a
     } else {
@@ -417,9 +429,12 @@ pub async fn init_with_ports(
             .into_iter()
             .map(|r| serde_json::json!({"id": r.id, "addr": r.addr, "token": r.token, "name": r.name}))
             .collect::<Vec<_>>(),
-        // mDNS 开关（2026-12-08 审查修复接真）：设置页「局域网自动发现」持久化值，
-        // Dart init 链透传；默认关闭，显式开启生效，重启后按持久化值装配
+        // mDNS 开关（2026-12-08 裁决：降级链入口）：设置页「局域网自动发现」持久化值，
+        // Dart init 链透传；缺省开（Dart 未设置时传 true），重启后按持久化值装配
         "mdns": mdns,
+        // DHT 显式开（2026-12-08 降级链：跨网段发现走公共 DHT 发布/查询；防基座默认漂移，
+        // bootstrap/relay 地址集走基座内置公共列表，settings 覆盖通道属后续批次）
+        "dht": true,
         "alias": alias,
         // 跨网段登记点（ticket 05）：rendezvous.toml 单条地址注入（重启生效；
         // 文件缺失/未设置 = 空集，仅 mDNS 发现——与批次③前行为一致）
@@ -584,7 +599,8 @@ pub fn token_fixed_set(name: String, plaintext: String) -> anyhow::Result<TokenD
 /// 基座自动发起（ConnectionEstablished → run_auth_client，凭据按对端短 id 命中才发起）。
 /// 断连事实走事件总线订阅（口令错时对端验证失败快速断连，Connected 可能一闪而过，
 /// 轮询 peer_state 会错过瞬态——auth_flow TC-F-AUTH-02 同口径）。
-/// 错误段位：AUTH-001 = 口令被拒（对端验证失败断连）；NET-001 = 同网段未发现 /
+/// 错误段位：AUTH-001 = 口令被拒（对端验证失败断连）；NET-001 = 未发现（mDNS+DHT 发现
+/// 全程未命中）或口令验证超时；NET-002 = 已发现但建连失败（2026-12-08 降级链口径）。
 /// 对端不可达 / 超时。成功返回对端完整 PeerId（recents 记录与联调断言用）。
 pub async fn connect(short_id: String, token: String, timeout_secs: u32) -> anyhow::Result<String> {
     let node = node()?;
@@ -593,11 +609,16 @@ pub async fn connect(short_id: String, token: String, timeout_secs: u32) -> anyh
         .ok_or_else(|| anyhow::anyhow!("基座节点未初始化，请先调用 init"))?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs as u64);
 
-    // 阶段 1：mDNS 发现等待——known_peers（发现即登记 PeerId→地址）按 short_id 反查。
-    // short_id 是 PeerId 单向哈希无法反推，依赖发现事件回填映射；轮询聚合至 known_peer_wait。
-    let found = known_peer_wait(node, &short_id, deadline)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("NET-001 同网段未发现设备 {short_id}（对端未运行或不在同一网络）"))?;
+    // 阶段 1：发现窗口 = min(30s, 总窗×60%)（2026-12-08 降级链）——mDNS 等既有发现源轮询 +
+    // 首轮未命中即触发一次 DHT 按需查询（key = 设备代码 short_id），两源命中都回流 known_peers。
+    // short_id 是 PeerId 单向哈希无法反推，DHT record 以 short_id 直接索引（发布侧同口径）
+    let discover_deadline = tokio::time::Instant::now()
+        + (Duration::from_secs(timeout_secs as u64) * 60 / 100).min(Duration::from_secs(30));
+    let found = discover_peer(node, &short_id, discover_deadline).await?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "NET-001 未发现设备 {short_id}：对端可能未运行，或两端均无法接入发现网络（局域网广播 / 公共 DHT）。请确认对端在线、网络可访问公网"
+        )
+    })?;
     let (peer, addr) = found;
 
     // 阶段 2：登记凭据 + 拨号 + 等待 AUTH 验证（deadline 与阶段 1 共享，发现耗时计入总窗）
@@ -643,7 +664,10 @@ pub async fn connect(short_id: String, token: String, timeout_secs: u32) -> anyh
                     if saw_connected {
                         anyhow::bail!("NET-001 口令验证等待超时（对端未完成准入）");
                     }
-                    anyhow::bail!("NET-001 等待对端建连超时（对端离线或地址不可达）");
+                    // 降级链阶段4 耗尽（2026-12-08）：发现已命中，dial/打洞/中继全败
+                    anyhow::bail!(
+                        "NET-002 已发现设备 {short_id} 但连接失败：直连与 NAT 打洞均未成功，中继不可用。请检查防火墙或网络限制"
+                    );
                 }
             }
         }
@@ -1538,9 +1562,13 @@ pub async fn group_join(
 ) -> anyhow::Result<GroupViewDto> {
     let node = node()?;
     let addr = if addr.is_empty() {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs as u64);
-        let found = known_peer_wait(node, &group_id, deadline).await?.ok_or_else(|| {
-            anyhow::anyhow!("NET-001 同网段未发现组 {group_id}（G 节点未运行或不在同一网络）")
+        // 发现窗口 = min(30s, 总窗×60%)（2026-12-08 降级链与 connect 同口径：mDNS + DHT 查询）
+        let discover_deadline = tokio::time::Instant::now()
+            + (Duration::from_secs(timeout_secs as u64) * 60 / 100).min(Duration::from_secs(30));
+        let found = discover_peer(node, &group_id, discover_deadline).await?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "NET-001 未发现组 {group_id}：G 节点可能未运行，或两端均无法接入发现网络（局域网广播 / 公共 DHT）"
+            )
         })?;
         let (peer, a) = found;
         if a.contains("/p2p/") { a } else { format!("{a}/p2p/{peer}") }

@@ -216,6 +216,7 @@ fn spawn_b(tag: &str, allow_proto: Option<&str>, a_token: &str) -> PeerB {
         "quic_port": port,
         "tcp_port": port,
         "mdns": false,
+        "dht": false,
         "key_file": dir.join("ed25519.key").display().to_string(),
         "ipc_sock": dir.join("ipc.sock").display().to_string(),
         "auth": { "tokens_file": dir.join("tokens.toml").display().to_string() },

@@ -14,7 +14,7 @@
 use std::ffi::{c_char, c_void};
 
 /// 本层声明锚定的 ABI 版本（与基座 `crate::ABI_VERSION` 对拍，漂移 = assert_abi 报错）
-pub const FFI_ABI_VERSION: u32 = 1;
+pub const FFI_ABI_VERSION: u32 = 2;
 
 /// 输出缓冲不足（基座 fabric.h FFI_ERR_BUF_TOO_SMALL 同值）。两段式协商遇此码
 /// 应按新 need 重探重取：查询 payload 可能在探容量与取数两次调用间增长
@@ -128,6 +128,9 @@ extern "C" {
 
     // ---- 异步动作（timeout_ms，0 = 缺省 30s） ----
     pub fn ffi_dial(node: u64, addr: *const c_char, timeout_ms: u64) -> i32;
+    /// DHT 按需查询（2026-12-08 降级链：key=/fabric/dev/<设备代码 short_id>；无同步返回值，
+    /// 命中地址经 GetRecord 回流 known_peers，上层轮询 ffi_known_peers 感知）
+    pub fn ffi_dht_lookup(node: u64, peer: *const c_char) -> i32;
     pub fn ffi_wait_connected(node: u64, peer: *const c_char, timeout_ms: u64) -> i32;
     pub fn ffi_wait_verified(node: u64, peer: *const c_char, timeout_ms: u64) -> i32;
 

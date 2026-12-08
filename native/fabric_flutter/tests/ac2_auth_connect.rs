@@ -37,12 +37,14 @@ fn jcall(what: &str, f: impl Fn(*mut c_char, usize) -> i32) -> serde_json::Value
 
 /// 独立装配一个对端节点（FFI 直建；builtin=1 内建转换器注册表 → AuthAllowGate 缺省：
 /// 口令 + allow 准入；mdns=true：v1 设备代码直连依赖 mDNS 双向应答，对端不开则
-/// app 发现不了）。返回节点句柄（停机经 ffi_node_shutdown 显式收口）。
+/// app 发现不了；dht=false：测试不触公共 DHT（bootstrap/发布属生产面，测试确定性收口）。
+/// 返回节点句柄（停机经 ffi_node_shutdown 显式收口）。
 fn spawn_peer(dir: &Path, quic: u16, tcp: u16) -> u64 {
     let cfg = serde_json::json!({
         "quic_port": quic,
         "tcp_port": tcp,
         "mdns": true,
+        "dht": false,
         "key_file": dir.join("ed25519.key").display().to_string(),
         "allow_file": dir.join("allow.toml").display().to_string(),
         "ipc_sock": dir.join("ipc.sock").display().to_string(),
@@ -91,6 +93,20 @@ fn peer_token_create(node: u64, name: &str) -> String {
 async fn node_shutdown(node: u64) {
     tokio::task::spawn_blocking(move || {
         ffi::check(unsafe { ffi::ffi_node_shutdown(node) }, "ffi_node_shutdown").unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// 发现预热（2026-12-08 测试确定性）：本机环境 mDNS 同机互发现不可用——新旧基座代码 ×
+/// 沙箱内外四组对照实验（cli 双实例）均 10s 未互见，非降级链改动引入。改为 app 主动
+/// dial 对端 loopback：连接建立 → identify 交换 → 对端 listen_addrs 登记 known_peers
+/// （与 discover_peer 消费路径同一数据源；mDNS 真实发现面属 spec §9 双实例联调验证）。
+/// 注意 ffi_dial 内部 block_on，宿主 async 上下文须经 spawn_blocking。
+async fn warm_dial(node: u64, quic_port: u16) {
+    let addr = CString::new(format!("/ip4/127.0.0.1/udp/{quic_port}/quic-v1")).expect("addr 无 NUL");
+    tokio::task::spawn_blocking(move || {
+        ffi::check(unsafe { ffi::ffi_dial(node, addr.as_ptr(), 5000) }, "ffi_dial 预热").unwrap();
     })
     .await
     .unwrap();
@@ -146,6 +162,11 @@ async fn ac2_token_face_and_connect_three_branches() {
     let p1_token = peer_token_create(p1, "p1-correct");
     let _p2_token = peer_token_create(p2, "p2-correct");
 
+    // 发现预热：P1/P2 经 dial→identify 登记 app 的 known_peers（mDNS 环境失效替代，见 warm_dial 注释）
+    let app = api::node().expect("app 节点句柄");
+    warm_dial(app, base + 2).await; // P1 quic
+    warm_dial(app, base + 4).await; // P2 quic
+
     // 分支 1：凭设备代码 + 对端口令连接（mDNS 发现驱动）→ 成功返回对端完整 PeerId
     let connected = api::connect(p1_short.clone(), p1_token.clone(), 15)
         .await
@@ -161,13 +182,15 @@ async fn ac2_token_face_and_connect_three_branches() {
         "口令错应报 AUTH-001 拒绝语义，实际: {wrong}"
     );
 
-    // 分支 3：对端离线 → NET-001 建连语义（P1 shutdown 后 dial/等待超时）
+    // 分支 3：对端离线 → NET-002 已发现但连接失败段位（P1 在 known_peers 登记在案 =
+    // 2026-12-08 降级链口径「已发现」；dial 不通经超时归入 NET-002，NET-001 仅保留给
+    // 「完全未发现」场景）
     node_shutdown(p1).await;
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let offline = api::connect(p1_short, p1_token, 4).await.expect_err("对端离线应失败");
     assert!(
-        offline.to_string().contains("NET-001"),
-        "对端离线应报 NET-001 建连语义，实际: {offline}"
+        offline.to_string().contains("NET-002"),
+        "对端离线应报 NET-002 已发现但连接失败语义，实际: {offline}"
     );
 
     // 收尾：P2 停机（防后台任务/端口残留；P1 分支 3 已停）

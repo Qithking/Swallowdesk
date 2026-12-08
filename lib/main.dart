@@ -65,7 +65,7 @@ class AppState extends ChangeNotifier {
   String? chatTarget; // 传输页当前会话（null → 取首个）
   bool emoOpen = false; // 表情面板
   // 设置开关（对应基座：接受传入连接 / 局域网发现默认关）
-  bool allowConn = true, autoStart = false, notify = true, discover = false;
+  bool allowConn = true, autoStart = false, notify = true, discover = true;
   int theme = 0; // 0 亮色 1 深色 2 跟随系统（驱动 MaterialApp themeMode + AppColors 双色板）
   String? fixedPwd; // 本机固定口令（2026-12-03 接通：用户自设，经 tokenFixedSet 覆盖写，明文不回显）
   String? fixedPlain; // 固定口令明文（2026-12-03 UI：仅本会话内存暂存，设置成功后可查看/复制；重启后基座不回显则不可见）
@@ -97,8 +97,6 @@ class AppState extends ChangeNotifier {
   // 批次②：会话域（气泡数据源 = 各会话键位下的消息列表；key = 设备 shortId）
   Map<String, List<ChatMsg>> liveMsgs = {};
   String recvDirPath = '~/Downloads/Swallowdesk';
-  /// 登记点 rendezvous 地址（ticket 05；绑定层 rendezvous.toml 真相源，空 = 未设置仅 mDNS）
-  String rdzAddr = '';
   final Set<String> _histLoaded = {}; // 会话历史懒装载标记
   // 批次④：设备页双树（源端权限 shares / 消费端授权 grants），事件桥联动重拉
   List<ShareEntry> shares = const [];
@@ -360,27 +358,17 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  /// 更改登记点地址（ticket 05）：绑定层 rendezvous.toml 持久化（0600），重启生效；
-  /// 空串 = 清除（回退仅 mDNS）。校验失败（格式非法）由此上抛给设置页 toast 展示
-  Future<void> changeRendezvous(String addr) async {
-    if (demoMode) throw StateError('基座未加载');
-    // 校验/写盘失败在改本地态之前抛出，避免 UI 显示与基座实际值脱节
-    await repo.setRendezvousAddr(addr);
-    rdzAddr = addr;
-    commit();
-    logger.user('rendezvous.set', fields: {'addr': addr.isEmpty ? '(cleared)' : addr});
-  }
-
   // ── 局域网自动发现（mdns 接真：基座构造期固定，重启生效）──
   static const _mdnsKey = 'swallowdesk.mdns';
 
-  /// 启动装载发现开关（init 传入基座；装载失败按默认关闭不阻塞启动）
+  /// 启动装载发现开关（init 传入基座；装载失败按默认开启不阻塞启动——2026-12-08
+  /// 降级链口径：发现缺省开，mDNS 不通自动落 DHT/打洞/中继）
   Future<void> loadDiscover() async {
     try {
       final sp = await SharedPreferences.getInstance();
-      discover = sp.getBool(_mdnsKey) ?? false;
+      discover = sp.getBool(_mdnsKey) ?? true;
     } catch (e) {
-      logger.warn('mdns', '发现开关装载失败，按默认关闭：$e');
+      logger.warn('mdns', '发现开关装载失败，按默认开启：$e');
     }
   }
 
@@ -544,12 +532,6 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
         state.recvDirPath = dir;
       } catch (e) {
         state.logger.warn('backend', '接收目录恢复失败：$e');
-      }
-      // ticket 05：登记点地址恢复（绑定层 rendezvous.toml 真相源，无需 sp 覆盖；失败不阻断）
-      try {
-        state.rdzAddr = await repo.rendezvousAddr();
-      } catch (e) {
-        state.logger.warn('backend', '登记点地址恢复失败：$e');
       }
       // 批次②：会话域事件桥（聊天/传输，演示源空流禁止订阅）
       _bridgeChat(repo);

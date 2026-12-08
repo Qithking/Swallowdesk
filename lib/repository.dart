@@ -442,8 +442,8 @@ FabricOpError mapFabricError(Object e) {
 
 abstract class AppRepository {
   /// 拉起数据源，返回本机身份；alias = 本机设备别名（identify 广播，构造期固定重启生效）；
-  /// mdns = 局域网自动发现（[discovery].mdns，构造期固定重启生效）
-  Future<Identity> init({String? alias, bool mdns = false});
+  /// mdns = 局域网自动发现（[discovery].mdns，构造期固定重启生效；缺省开——降级链口径）
+  Future<Identity> init({String? alias, bool mdns = true});
 
   /// 实时对端快照（事件只触发重拉此面，不携带状态——触发器原则）
   Future<List<PeerSnapshot>> peers();
@@ -465,9 +465,10 @@ abstract class AppRepository {
   /// 设备固定口令（临时口令/组口令不受影响），永久有效；明文不落盘不回显
   Future<TokenView> tokenFixedSet(String name, String plaintext);
 
-  /// 凭设备代码 + 对端口令发起 AUTH 连接（v1 发现驱动）：对端由基座 mDNS 自动
-  /// 发现（设备代码 id 为唯一对接凭证，无需地址）；AUTH-001 = 口令被拒，
-  /// NET-001 = 未发现/不可达；成功返回对端完整 PeerId
+  /// 凭设备代码 + 对端口令发起 AUTH 连接（2026-12-08 降级链发现驱动）：对端经
+  /// mDNS → 公共 DHT 回流 → 直连/打洞逐级发现（设备代码 id 为唯一对接凭证，无需地址）；
+  /// AUTH-001 = 口令被拒，NET-001 = 未发现（对端可能未运行或两端均无法接入发现网络），
+  /// NET-002 = 已发现但连接失败（直连与打洞未成功且中继不可用）；成功返回对端完整 PeerId
   Future<String> connect(String shortId, String token, int timeoutSecs);
 
   /// 源端权限树（批次④ AC-3：allow.toml 视图 + 快照对端聚合；通配条目已扩展为全部对端）
@@ -558,12 +559,6 @@ abstract class AppRepository {
 
   /// 基座绑定层版本串（ffi_version，形如 fabric-ffi vX.Y.Z abi=N；关于对话框展示）
   Future<String> bindVersion();
-
-  /// 登记点地址（设置页展示；空串 = 未设置，仅 mDNS 发现）
-  Future<String> rendezvousAddr();
-
-  /// 更改登记点地址（设置页「编辑」；持久化于绑定层，重启生效；空串 = 清除）
-  Future<void> setRendezvousAddr(String addr);
 
   // ---- 实时流域（批次③ AC-4：屏幕共享，PF v1.6 §6.12）----
 
@@ -780,14 +775,6 @@ class DemoRepository implements AppRepository {
   @override
   Future<String> bindVersion() async => throw StateError('基座未加载');
 
-  // 登记点地址（ticket 05）：demo 无基座，读写皆拦截
-  @override
-  Future<String> rendezvousAddr() async => throw StateError('基座未加载');
-
-  @override
-  Future<void> setRendezvousAddr(String addr) async =>
-      throw StateError('基座未加载');
-
   // 屏幕共享：屏幕清单查询返回空；共享/观看/调节为写操作，抛错兜底
   @override
   Future<void> castProvide(int tier, {int? screenId}) async =>
@@ -978,7 +965,7 @@ class FabricRepository implements AppRepository {
     try {
       return await fab.connect(shortId: shortId, token: token, timeoutSecs: timeoutSecs);
     } catch (e) {
-      // 段位 → Exception 映射（AUTH-001/NET-001 调用方可分支，toast 展示中文原文）
+      // 段位 → Exception 映射（AUTH-001/NET-001/NET-002 调用方可分支，toast 展示中文原文）
       throw mapFabricError(e);
     }
   }
@@ -1230,14 +1217,6 @@ class FabricRepository implements AppRepository {
   // 基座绑定层版本串（ticket 08）：ffi_version 直读，关于对话框展示
   @override
   Future<String> bindVersion() => fab.getBindVersion();
-
-  // 登记点地址（ticket 05）：绑定层 rendezvous.toml 持久化，重启生效
-  @override
-  Future<String> rendezvousAddr() => fab.getRendezvousAddr();
-
-  @override
-  Future<void> setRendezvousAddr(String addr) =>
-      fab.setRendezvousAddr(addr: addr);
 
   // ---- 实时流域（批次③ AC-4）----
 

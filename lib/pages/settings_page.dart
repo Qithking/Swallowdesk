@@ -123,13 +123,8 @@ class _SettingsPageState extends State<SettingsPage> {
           _setRow('接受传入连接', Text('首页"本机代码"卡的开关与此同步（同一开关）', style: _dStyle),
               AppSwitch(on: state.allowConn, onChanged: (v) { state.allowConn = v; state.logger.user('allowConn.set', fields: {'on': v, 'page': 'settings'}); state.commit(); })),
           _setRow('局域网自动发现',
-              _dCode('[discovery].mdns', ' —— 默认关闭，显式开启并重启后生效；应答仅含 PeerId + 地址（连接一律凭口令）'),
-              AppSwitch(on: state.discover, onChanged: (v) => state.setDiscover(v))),
-          _setRow('登记点 rendezvous',
-              // ticket 05：展示绑定层 rendezvous.toml 当前值（空 = 未设置，仅 mDNS）
-              _dCode(state.rdzAddr.isEmpty ? '未设置' : state.rdzAddr,
-                  ' —— 未设置时仅局域网 mDNS 发现；跨网段需登记点，保存后重启生效'),
-              ActButton('编辑', onTap: () => _editRendezvous(context, state)), last: true),
+              _dCode('[discovery].mdns', ' —— 默认开启（不通时自动落公共 DHT / 打洞 / 中继），显式关闭并重启后生效'),
+              AppSwitch(on: state.discover, onChanged: (v) => state.setDiscover(v)), last: true),
         ]),
       ]),
     );
@@ -288,47 +283,6 @@ class _SettingsPageState extends State<SettingsPage> {
     state.logger.user('log.clear'); // 清空动作记录在案（查看界面清空同 action）
     state.logger.storage.clear();
     if (context.mounted) showAppToast(context, '日志已清空');
-  }
-
-  /// 登记点地址编辑（ticket 05）：对话框预填当前值 → 校验/持久化在绑定层
-  /// （set_rendezvous_addr Err 即格式非法，toast 提示原文）；成功提示重启生效。
-  /// demoMode：基座未加载拦截提示（与接收目录更改同口径）
-  Future<void> _editRendezvous(BuildContext context, AppState state) async {
-    if (state.demoMode) return showAppToast(context, '基座未加载，无法连接基座服务');
-    final ctl = TextEditingController(text: state.rdzAddr);
-    final saved = await showAppDialog<bool>(
-      context,
-      builder: (dctx) => Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const DlgHead('编辑登记点', desc: 'host:port 或含 /p2p/<PeerId> 的 multiaddr；清空保存 = 恢复仅 mDNS 发现。'),
-          const SizedBox(height: 12),
-          TextField(
-            controller: ctl,
-            autofocus: true,
-            style: mono(12, color: AppColors.fg),
-            // 统一输入框装饰（widgets.dart appInputDeco），避免散装样式漂移
-            decoration: appInputDeco(hint: 'relay.example.com:4001'),
-          ),
-          const SizedBox(height: 16),
-          Row(mainAxisAlignment: MainAxisAlignment.end, children: [
-            ActButton('取消', onTap: () => Navigator.pop(dctx, false)),
-            const SizedBox(width: 8),
-            ActButton('保存', onTap: () => Navigator.pop(dctx, true)),
-          ]),
-        ],
-      ),
-    );
-    if (saved != true) return;
-    final addr = ctl.text.trim();
-    ctl.dispose();
-    try {
-      await state.changeRendezvous(addr);
-      if (context.mounted) showAppToast(context, '已保存，重启应用后生效');
-    } catch (e) {
-      if (context.mounted) showAppToast(context, '保存失败：$e');
-    }
   }
 
   /// 修改呼出主窗快捷键（ticket 07）：HotKeyRecorder 录制新组合 → 保存即
