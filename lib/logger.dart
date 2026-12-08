@@ -1,7 +1,9 @@
-/// 应用日志系统（双层接口：分级记录层 AppLogger → 存储落盘层 LogStorage）。
+/// 应用日志系统（双层接口：分级记录层 AppLogger → 存储落盘层 LogStorage；
+/// 读取面与写入分离：查看界面走独立 LogReader seam）。
 ///
 /// - 生产装配 = AppLogger + SizeRotatingStorage（单文件 5MB、保留 5 个，写满轮换删最旧）
-/// - 测试/断言 = AppLogger + MemoryStorage（内存收集，便于逐行解析断言）
+///   + SizeRotatingLogReader（同目录同前缀文件集倒序读取）
+/// - 测试/断言 = AppLogger + MemoryStorage（内存收集，便于逐行解析断言；双接口替身）
 /// - 行格式 JSONL：{"ts":..,"level":..,"tag":..,"action":..,"msg":..,"fields":{..}}
 ///   （ts 为 ISO 8601 本地时区；action 仅 user() 关键操作携带；msg 仅 log() 摘要携带）
 /// - 脱敏硬约束：fields 键名含 password/pwd/token/secret/text/content/body（大小写不敏感）
@@ -115,8 +117,9 @@ class SizeRotatingStorage implements LogStorage {
   }
 }
 
-/// 测试/断言用内存存储：收集行文本，便于逐行解析断言
-class MemoryStorage implements LogStorage {
+/// 测试/断言用内存存储：收集行文本，便于逐行解析断言；
+/// 同时实现读取面（双接口替身：测试注入一个对象即可覆盖写入+读取两 seam）
+class MemoryStorage implements LogStorage, LogReader {
   final List<String> lines = <String>[];
 
   @override
@@ -124,6 +127,23 @@ class MemoryStorage implements LogStorage {
 
   @override
   void clear() => lines.clear();
+
+  @override
+  LogReadResult readLatest({int maxLines = 2000}) {
+    final entries = <LogEntry>[];
+    for (final line in lines) {
+      final e = parseLogLine(line);
+      if (e != null) entries.add(e);
+    }
+    return sortAndTruncate(entries, maxLines);
+  }
+}
+
+/// 倒序排序 + 上限截断（读取面共用尾部逻辑）
+LogReadResult sortAndTruncate(List<LogEntry> entries, int maxLines) {
+  entries.sort((a, b) => b.ts.compareTo(a.ts)); // 时间倒序（最新在前）
+  final truncated = entries.length > maxLines;
+  return LogReadResult(truncated ? entries.sublist(0, maxLines) : entries, truncated);
 }
 
 /// 默认日志目录：macOS = ~/Library/Logs/Swallowdesk；Windows = %APPDATA%\Swallowdesk\logs
@@ -219,5 +239,100 @@ class AppLogger {
         debugPrint('[logger] 日志落盘失败：$e');
       }
     }
+  }
+}
+
+// ── 读取面（日志查看界面；spec 2026-12-08：与 LogStorage 读写分离的独立 seam）──
+
+/// 解析后的日志条目（查看界面渲染数据源；fields 已是落盘脱敏后的内容，不再二次处理）
+class LogEntry {
+  final DateTime ts;
+  final AppLogLevel level;
+  final String tag;
+  final String? action; // 仅 user() 行携带
+  final String? msg; // 仅 log() 行携带
+  final Map<String, Object?> fields;
+
+  const LogEntry({
+    required this.ts,
+    required this.level,
+    required this.tag,
+    this.action,
+    this.msg,
+    this.fields = const {},
+  });
+}
+
+/// 读取结果：倒序条目 + 是否发生截断（总条数超上限，界面据此显示「仅显示最近 N 行」）
+class LogReadResult {
+  final List<LogEntry> entries;
+  final bool truncated;
+  const LogReadResult(this.entries, this.truncated);
+}
+
+/// 默认读取上限（spec 决策：超量截断保最近，防大日志撑爆界面）
+const int logReadMaxLines = 2000;
+
+/// 日志读取 seam：倒序返回最近条目，覆盖当前文件与全部历史轮换文件
+abstract class LogReader {
+  LogReadResult readLatest({int maxLines = logReadMaxLines});
+}
+
+/// JSONL 行 → 日志条目（公开便于测试）；空行/脏行（JSON 破损、字段缺失）返回 null 跳过
+LogEntry? parseLogLine(String line) {
+  final s = line.trim();
+  if (s.isEmpty) return null;
+  try {
+    final j = jsonDecode(s) as Map<String, Object?>;
+    return LogEntry(
+      ts: DateTime.parse(j['ts'] as String),
+      level: AppLogLevel.values.byName(j['level'] as String),
+      tag: j['tag'] as String? ?? '',
+      action: j['action'] as String?,
+      msg: j['msg'] as String?,
+      fields: (j['fields'] as Map<String, Object?>?) ?? const <String, Object?>{},
+    );
+  } catch (_) {
+    return null;
+  }
+}
+
+/// 生产读取实现：与 SizeRotatingStorage 同目录同前缀的文件集（历史编号文件 +
+/// 当前文件），合并解析后按时间倒序；单文件读取失败跳过不阻断整体
+class SizeRotatingLogReader implements LogReader {
+  SizeRotatingLogReader({
+    required this.dir,
+    this.maxFiles = 5,
+    this.filePrefix = 'swallowdesk',
+  });
+
+  /// 日志目录（与写入实现保持同步：设置页切换目录时两者一并更换）
+  final String dir;
+  final int maxFiles;
+  final String filePrefix;
+
+  @override
+  LogReadResult readLatest({int maxLines = logReadMaxLines}) {
+    final d = Directory(dir);
+    if (!d.existsSync()) return const LogReadResult(<LogEntry>[], false);
+    // 目录下前缀匹配的日志文件按文件名排序：编号文件字典序在当前文件前
+    // （'swallowdesk.1.log' < 'swallowdesk.log'），恰好构成 旧 → 新 读取顺序
+    final files = d.listSync().whereType<File>().where((f) {
+      final n = f.uri.pathSegments.last;
+      return n.startsWith('$filePrefix.') && n.endsWith('.log');
+    }).toList()
+      ..sort((a, b) => a.path.compareTo(b.path));
+    final entries = <LogEntry>[];
+    for (final f in files) {
+      try {
+        for (final line in f.readAsStringSync().split('\n')) {
+          final e = parseLogLine(line);
+          if (e != null) entries.add(e);
+        }
+      } catch (_) {
+        // 单文件读失败跳过（权限/IO 异常），不阻断其余文件
+      }
+    }
+    return sortAndTruncate(entries, maxLines);
   }
 }

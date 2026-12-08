@@ -105,7 +105,7 @@ class _HomePageState extends State<HomePage> {
                 maxLines: 1, overflow: TextOverflow.ellipsis),
           ),
           _iconBtn(Icons.edit_outlined, '设置别名', onTap: () => _editAlias(context)),
-          _iconBtn(Icons.copy_outlined, '复制设备代码', onTap: () => copyText(context, formatSid(state.shortId), '设备代码已复制')),
+          _iconBtn(Icons.copy_outlined, '复制设备代码', onTap: () => copyText(context, formatSid(state.shortId), '设备代码已复制', action: 'sid.copy')),
         ]),
         const SizedBox(height: 14),
         // 设备代码行：27px 等宽 4-4 分段（3、4 段主蓝强调）；
@@ -133,6 +133,7 @@ class _HomePageState extends State<HomePage> {
           const SizedBox(width: 10),
           AppSwitch(on: state.allowConn, onChanged: (v) {
             state.allowConn = v;
+            state.logger.user('allowConn.set', fields: {'on': v, 'page': 'home'});
             state.commit();
           }),
           const SizedBox(width: 10),
@@ -182,7 +183,8 @@ class _HomePageState extends State<HomePage> {
       if (fixed) _iconBtn(Icons.key_outlined, '设置固定口令', onTap: () => _editFixedPwd(context)),
       _iconBtn(Icons.copy_outlined, '复制口令', onTap: () {
         if (!known) return showAppToast(context, hiddenTip);
-        copyText(context, plain, fixed ? '固定口令已复制' : '临时口令已复制');
+        // 只记动作不记内容（spec 复制域：口令明文严禁入日志）
+        copyText(context, plain, fixed ? '固定口令已复制' : '临时口令已复制', action: 'pwd.copy');
       }),
     ]);
   }
@@ -291,7 +293,9 @@ class _HomePageState extends State<HomePage> {
         ],
         const SizedBox(height: 14),
         MouseRegion(
-          cursor: SystemMouseCursors.click,
+          // 2026-12-08 修复：连接期间按钮无任何视觉反馈，用户误以为点击无效；
+          // busy 时文案切「连接中…」+ 按钮灰化 + 光标还原
+          cursor: state.connectBusy ? MouseCursor.defer : SystemMouseCursors.click,
           child: GestureDetector(
             onTap: state.connectBusy
                 ? null
@@ -304,11 +308,12 @@ class _HomePageState extends State<HomePage> {
               padding: const EdgeInsets.symmetric(vertical: 12),
               alignment: Alignment.center,
               decoration: BoxDecoration(
-                color: AppColors.accent,
+                color: state.connectBusy ? AppColors.accent.withValues(alpha: .55) : AppColors.accent,
                 borderRadius: BorderRadius.circular(12),
                 boxShadow: [BoxShadow(color: onColor(AppColors.accent, .3), offset: const Offset(0, 6), blurRadius: 16)],
               ),
-              child: const Text('连接', style: TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w700)),
+              child: Text(state.connectBusy ? '连接中…' : '连接',
+                  style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w700)),
             ),
           ),
         ),

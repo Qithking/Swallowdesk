@@ -7,8 +7,14 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../hotkeys.dart' show hotkeyLabel;
 import '../icons.dart';
-import '../logger.dart' show logDirPrefKey, logEnabledPrefKey, SizeRotatingStorage;
+import '../logger.dart'
+    show
+        logDirPrefKey,
+        logEnabledPrefKey,
+        SizeRotatingStorage,
+        SizeRotatingLogReader;
 import '../main.dart' show AppState, globalHotkeys;
+import 'log_viewer_page.dart';
 import '../theme.dart';
 import '../widgets.dart';
 
@@ -42,19 +48,22 @@ class _SettingsPageState extends State<SettingsPage> {
               AppSelect<String>(
                 value: lang,
                 items: const [('简体中文', '简体中文'), ('English', 'English')],
-                onChanged: (v) => setState(() => lang = v ?? lang),
+                onChanged: (v) {
+                  state.logger.user('lang.set', fields: {'lang': v ?? lang});
+                  setState(() => lang = v ?? lang);
+                },
               ), last: true),
         ]),
         const SizedBox(height: 14),
         _card('rocket', '启动', [
           _setRow('开机自启动', Text('登录系统后自动启动并最小化到托盘', style: _dStyle),
-              AppSwitch(on: state.autoStart, onChanged: (v) { state.autoStart = v; state.commit(); }),
+              AppSwitch(on: state.autoStart, onChanged: (v) { state.autoStart = v; state.logger.user('autostart.set', fields: {'on': v}); state.commit(); }),
               last: true),
         ]),
         const SizedBox(height: 14),
         _card('bell', '提醒', [
           _setRow('设备上下线提醒', Text('好友/最近设备上线或离线时弹出系统通知', style: _dStyle),
-              AppSwitch(on: state.notify, onChanged: (v) { state.notify = v; state.commit(); }),
+              AppSwitch(on: state.notify, onChanged: (v) { state.notify = v; state.logger.user('notify.set', fields: {'on': v}); state.commit(); }),
               last: true),
         ]),
         const SizedBox(height: 14),
@@ -69,6 +78,10 @@ class _SettingsPageState extends State<SettingsPage> {
           _setRow('记录开关', Text('关闭后不再写入新的日志行（开关与目录设置重启后保留）',
               style: _dStyle),
               AppSwitch(on: state.logger.enabled, onChanged: (v) => _toggleLog(state, v))),
+          // 查看日志（spec 2026-12-08）：应用内倒序查看界面，基座未加载也可用
+          _setRow('查看日志', Text('应用内倒序查看日志（最新在最上，含历史滚动文件）',
+              style: _dStyle),
+              ActButton('查看', onTap: () => _viewLogs(context, state))),
           _setRow('保存目录',
               // 日志分区②：展示当前生效目录（启动装配恢复用户上一次选择）
               _dCode(state.logDirPath, ' · 单文件 5MB 滚动，保留最近 5 个'),
@@ -108,7 +121,7 @@ class _SettingsPageState extends State<SettingsPage> {
         const SizedBox(height: 14),
         _card('antenna', '连接与发现（基座）', [
           _setRow('接受传入连接', Text('首页"本机代码"卡的开关与此同步（同一开关）', style: _dStyle),
-              AppSwitch(on: state.allowConn, onChanged: (v) { state.allowConn = v; state.commit(); })),
+              AppSwitch(on: state.allowConn, onChanged: (v) { state.allowConn = v; state.logger.user('allowConn.set', fields: {'on': v, 'page': 'settings'}); state.commit(); })),
           _setRow('局域网自动发现',
               _dCode('[discovery].mdns', ' —— 默认关闭，显式开启并重启后生效；应答仅含 PeerId + 地址（连接一律凭口令）'),
               AppSwitch(on: state.discover, onChanged: (v) => state.setDiscover(v))),
@@ -177,7 +190,7 @@ class _SettingsPageState extends State<SettingsPage> {
         child: Row(mainAxisSize: MainAxisSize.min, children: [
           for (final (lb, v) in const [('浅色', 0), ('深色', 1), ('跟随系统', 2)])
             GestureDetector(
-              onTap: () { setState(() => state.theme = v); state.commit(); },
+              onTap: () { setState(() => state.theme = v); state.logger.user('theme.set', fields: {'theme': v}); state.commit(); },
               child: Container(
                 padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                 decoration: BoxDecoration(
@@ -203,10 +216,20 @@ class _SettingsPageState extends State<SettingsPage> {
     await state.changeRecvDir(dir);
   }
 
-  // ---- 日志分区四项（spec 设置分区）：变更即时持久化，重启由启动装配恢复 ----
+  // ---- 日志分区五项（spec 设置分区）：变更即时持久化，重启由启动装配恢复 ----
 
-  /// ① 记录开关：切 AppLogger.enabled（关闭后 log/user 直接 no-op）+ 持久化
+  /// ⓪ 查看日志：应用内倒序查看界面（demoMode 不拦，日志是应用自身能力）；
+  /// 打开查看界面本身记录在案（spec 日志域 log.view）
+  Future<void> _viewLogs(BuildContext context, AppState state) async {
+    state.logger.user('log.view');
+    if (!context.mounted) return;
+    await Navigator.push(context, MaterialPageRoute(builder: (_) => LogViewerPage(state: state)));
+  }
+
+  /// ① 记录开关：切 AppLogger.enabled（关闭后 log/user 直接 no-op）+ 持久化。
+  /// 记录前置于切开关（spec 日志域 log.enabled.set：关闭后仍能留下「关闭」这一动作）
   Future<void> _toggleLog(AppState state, bool on) async {
+    state.logger.user('log.enabled.set', fields: {'on': on});
     state.logger.enabled = on;
     state.commit();
     final sp = await SharedPreferences.getInstance();
@@ -214,13 +237,15 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   /// ② 保存目录：file_selector 选目录（复用接收目录的目录选择器交互）→
-  /// 切换存储实现（新目录从空开始）+ 持久化
+  /// 切换存储实现 + 读取面（新目录从空开始）+ 持久化
   Future<void> _pickLogDir(BuildContext context, AppState state) async {
     final dir = await getDirectoryPath();
     if (dir == null || dir == state.logDirPath) return;
     state.logger.flush(); // 旧目录先收敛在途行，避免丢尾
     state.logger.storage = SizeRotatingStorage(dir: dir);
+    state.logReader = SizeRotatingLogReader(dir: dir); // 读取面与写入面同步切换
     state.logDirPath = dir;
+    state.logger.user('log.dir.set', fields: {'dir': dir});
     state.commit();
     final sp = await SharedPreferences.getInstance();
     await sp.setString(logDirPrefKey, dir);
@@ -229,11 +254,13 @@ class _SettingsPageState extends State<SettingsPage> {
 
   /// ③ 打开目录：macOS `open` / Windows `explorer`；目录不存在先创建
   Future<void> _openLogDir(BuildContext context, AppState state) async {
+    state.logger.user('log.openDir');
     try {
       await Directory(state.logDirPath).create(recursive: true);
       final cmd = Platform.isWindows ? 'explorer' : 'open';
       await Process.run(cmd, [state.logDirPath]);
     } catch (e) {
+      state.logger.warn('log', '打开日志目录失败：$e');
       if (context.mounted) showAppToast(context, '打开日志目录失败：$e');
     }
   }
@@ -258,6 +285,7 @@ class _SettingsPageState extends State<SettingsPage> {
     );
     if (ok != true) return;
     state.logger.flush();
+    state.logger.user('log.clear'); // 清空动作记录在案（查看界面清空同 action）
     state.logger.storage.clear();
     if (context.mounted) showAppToast(context, '日志已清空');
   }

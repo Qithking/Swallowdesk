@@ -52,6 +52,12 @@ class RcControlledView {
 }
 
 class AppState extends ChangeNotifier {
+  AppState() {
+    // 复制域记录钩子注册（spec 2026-12-08：copyText 无法反向依赖全局状态，
+    // 由本装配点把复制动作接进 logger.user，只记动作不记内容）
+    logCopyAction = (action) => logger.user(action);
+  }
+
   int page = 0; // 0 首页 … 5 设置
   int dtab = 0, gtab = 0, stab = 0; // 设备 / 分组 / 统计 页双子页签
   final Set<String> openShares = {}; // 设备树展开态（原型口径：默认收起）
@@ -109,6 +115,8 @@ class AppState extends ChangeNotifier {
   final AppLogger logger = AppLogger(storage: SizeRotatingStorage(dir: defaultLogDir()));
   /// 当前日志目录（设置页「日志」分区显示与切换用；与 logger.storage 保持同步）
   String logDirPath = defaultLogDir();
+  /// 日志读取面（查看界面数据源；与 logger.storage 同目录，目录切换时两者同步更换）
+  LogReader logReader = SizeRotatingLogReader(dir: defaultLogDir());
   void commit() => notifyListeners();
 
   /// 打开设备会话窗（ticket 01：AUTH 后/设备页入口跳转）：

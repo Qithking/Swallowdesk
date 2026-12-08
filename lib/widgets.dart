@@ -612,9 +612,14 @@ class Avatar extends StatelessWidget {
   }
 }
 
-/// 复制到剪贴板 + 吐司反馈
-void copyText(BuildContext context, String text, String tip) {
+/// 复制域记录钩子（spec 2026-12-08：复制设备代码/口令只记动作不记内容；
+/// AppState 装配时注册为 logger.user，UI 辅助函数不反向依赖全局状态）
+void Function(String action)? logCopyAction;
+
+/// 复制到剪贴板 + 吐司反馈；action 非空时记录复制动作（sid.copy / pwd.copy）
+void copyText(BuildContext context, String text, String tip, {String? action}) {
   Clipboard.setData(ClipboardData(text: text));
+  if (action != null) logCopyAction?.call(action);
   showAppToast(context, tip);
 }
 
@@ -626,7 +631,7 @@ class CopySidBtn extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return IconButton(
-      onPressed: () => copyText(context, formatSid(shortId), '设备代码已复制'),
+      onPressed: () => copyText(context, formatSid(shortId), '设备代码已复制', action: 'sid.copy'),
       tooltip: '复制设备代码',
       visualDensity: VisualDensity.compact,
       padding: EdgeInsets.zero,
