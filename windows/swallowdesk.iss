@@ -1,8 +1,12 @@
 ; Swallowdesk Windows 安装包脚本（Inno Setup 6）
 ; CI 调用（release.yml build-windows job，/O 覆盖输出目录）：
 ;   iscc /DAPP_VERSION=1.0.1 /DTAG=v1.0.1 /Orelease_dist windows\swallowdesk.iss
-; 版本口径：tag v*.*.* → APP_VERSION = tag 去掉 v 前缀（Inno 自动补版本第四段 .0）；
-; TAG 原样进资产名 swallowdesk-{TAG}-windows-x64-setup.exe
+; 版本口径：tag v*.*.* → APP_VERSION = tag 去掉 v 前缀；预发布 tag（v1.0.3-beta.1）
+; 原样保留（用户要求：是 1.0.3-beta.1 就是 1.0.3-beta.1，不做数字派生/回退）。
+; AppVersion 与「产品版本」文本（Inno 缺省取 AppVersion）= 完整 beta 语义。
+; 不设 VersionInfoVersion：Windows PE 文件版本字段只能 4 段纯数字、无法承载
+; beta 后缀；Inno 源码实证该指令缺省时不校验（2026-12-08 CI 失败根因 = 显式
+; 传了 1.0.3-beta.1.0）；TAG 原样进资产名 swallowdesk-{TAG}-windows-x64-setup.exe
 ; AppId 固定 GUID：升级/重装时识别同一产品（覆盖安装 + 卸载入口一致）
 
 #ifndef APP_VERSION
@@ -16,7 +20,6 @@
 AppId={{D4C1A8F3-92C1-4E7B-B3A2-1F0E5D6C7A89}
 AppName=Swallowdesk
 AppVersion={#APP_VERSION}
-VersionInfoVersion={#APP_VERSION}.0
 AppPublisher=Qithking
 ; {autopf} = C:\Program Files（64 位安装模式）
 DefaultDirName={autopf}\Swallowdesk

@@ -8,8 +8,9 @@
 #   两种工具链互不耦合——DLL 自足，无 msvc/gnu 链接口径冲突）
 #   Linux 暂未接入：linux/ Runner 尚未做基座适配，待后续按同口径扩展
 # 构建流程（与本地一致；2026-12-04 批次 4 起单仓自足，不再 checkout 基座源码）：
-#   1. 基座 FFI 静态库：取基座最新正式 release（releases/latest，不含 Pre-release）下载
-#      fabric-ffi-*-universal-apple-darwin.zip（lipo 合并 universal dylib+staticlib）
+#   1. 基座 FFI 静态库：取基座最新 release（含 Pre-release；2026-12-08 用户口径：
+#      基座最新是什么就是什么，不做任何回退——releases/latest 会排除 Pre-release，
+#      改取 release 列表首条）下载 fabric-ffi-*-universal-apple-darwin.zip（lipo 合并 universal dylib+staticlib）
 #      解压至 native/fabric_flutter/vendor/（build.rs 静态链接，缺文件 fail-fast）；
 #      构建前 cargo test --lib 校验 ffi_version ABI 号（DTO 契约对拍同批跑）
 #   2. dylib 归位 target/release/（pbxproj "Bundle Framework" phase 按
@@ -37,14 +38,15 @@ jobs:
       - uses: actions/checkout@v4
 
       # 基座 FFI 通用二进制（静态库 + fabric.h）：版本锚定下载，单仓自足构建
-      - name: 下载基座 fabric-ffi 资产（基座最新正式 release）
+      - name: 下载基座 fabric-ffi 资产（基座最新 release，含 Pre-release）
         env:
           # 基座为私有仓时本仓 GITHUB_TOKEN 无权读取（跨仓 404 release not found），
           # 需在本仓配置 BASE_REPO_TOKEN secret（fine-grained PAT：SwallowP2p 只读 Contents）
           GH_TOKEN: ${{ secrets.BASE_REPO_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
-          # 动态解析基座最新正式 release tag（releases/latest 语义，不含 Pre-release/beta）
-          FFI_TAG=$(gh api repos/Qithking/SwallowP2p/releases/latest --jq .tag_name)
+          # 基座最新 release（含 Pre-release，仅排除 draft）：releases/latest 会排除
+          # Pre-release，与"基于最新基座版本编译"不符（2026-12-08 用户口径）
+          FFI_TAG=$(gh api 'repos/Qithking/SwallowP2p/releases?per_page=10' --jq '[.[] | select(.draft == false)][0].tag_name')
           echo "基座 fabric-ffi 资产 tag = $FFI_TAG"
           mkdir -p vendor_dl native/fabric_flutter/vendor
           gh release download "$FFI_TAG" \
@@ -141,8 +143,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.BASE_REPO_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
-          # 动态解析基座最新正式 release tag（与 macOS job 同口径，两 job 独立解析）
-          $ffiTag = gh api repos/Qithking/SwallowP2p/releases/latest --jq .tag_name
+          # 动态解析基座最新 release tag（含 Pre-release，与 macOS job 同口径，两 job 独立解析）
+          $ffiTag = gh api 'repos/Qithking/SwallowP2p/releases?per_page=10' --jq '[.[] | select(.draft == false)][0].tag_name'
           Write-Host "基座 fabric-ffi 资产 tag = $ffiTag"
           New-Item -ItemType Directory -Force vendor_dl, native\fabric_flutter\vendor
           gh release download "$ffiTag" `
