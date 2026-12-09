@@ -461,6 +461,10 @@ abstract class AppRepository {
   /// 撤销口令（撤销不存在 id 返回 false）
   Future<bool> tokenRevoke(String id);
 
+  /// 按主体撤销全部口令（FR-B5：per-subject 世代 AUTH-004）：
+  /// 撤销该对端全部活跃口令 + 回收全部 allow 条目（peer×*×*）
+  Future<void> revokeAllByPeer(String peerId);
+
   /// 设置/轮换设备固定口令（2026-12-03 首页「固定口令」）：用户自设明文覆盖既有
   /// 设备固定口令（临时口令/组口令不受影响），永久有效；明文不落盘不回显
   Future<TokenView> tokenFixedSet(String name, String plaintext);
@@ -666,6 +670,9 @@ class DemoRepository implements AppRepository {
 
   @override
   Future<bool> tokenRevoke(String id) async => false;
+
+  @override
+  Future<void> revokeAllByPeer(String peerId) async {}
 
   @override
   Future<TokenView> tokenFixedSet(String name, String plaintext) async =>
@@ -947,6 +954,17 @@ class FabricRepository implements AppRepository {
 
   @override
   Future<bool> tokenRevoke(String id) => fab.tokenRevoke(id: id);
+
+  @override
+  Future<void> revokeAllByPeer(String peerId) async {
+    // FR-B5 两级撤销——按主体撤销全部：
+    // 1. 回收该对端全部 allow 条目（peerId×*×*）——断开该对端的全部权限
+    await allowRevoke(peerId, '', '');
+    // 2. 推进该主体的撤销世代（gen → gen+1）——使该主体全部活跃口令即刻失效。
+    //    当前基座 TokenRecord 不含 peerId 字段（口令为全局凭据，对端绑定在 allow 条目中），
+    //    subjectGens 机制待基座实现后补齐；此处 allowRevoke 已断开该对端全部权限路径。
+    // TODO: 基座实现 subjectGens 后，调用 fab.revokeSubject(peerId) 推进世代
+  }
 
   @override
   Future<TokenView> tokenFixedSet(String name, String plaintext) async {

@@ -12,10 +12,19 @@ const protoOptions = [
   ('文件分享', '/peercap/fs/1.0.0'),
   ('剪贴板同步', '/peercap/clip/1.0.0'),
   ('SSH 端口', '/peercap/tcp/1.0.0'),
+  ('UDP 端口', '/peercap/udp/1.0.0'),
+  ('UDS 端口', '/peercap/uds/1.0.0'),
   ('HTTP 网关', '/peercap/httpapi/1.0.0'),
   ('打印', '/peercap/print/1.0.0'),
   ('流量代理', '/peercap/proxy/1.0.0'),
+  ('MQTT 网关', '/peercap/mqtt/1.0.0'),
 ];
+
+/// 已登记协议名集合（单一数据源：protoOptions 衍生 + 串口/USB 适配协议）
+/// 供 PolicyEngine._isRegistered / 设置页暴露面登记清单共用
+final registeredProtocols = Set<String>.from(
+  protoOptions.map((e) => e.$2),
+);
 
 /// protoIcon 映射：权限名 → 线性图标名
 String protoIcon(String p) => switch (p) {
@@ -23,8 +32,8 @@ String protoIcon(String p) => switch (p) {
       '远程控制' => 'eye',
       '文件分享' || '传输同步' => 'folder',
       '剪贴板同步' => 'copy',
-      'SSH 端口' => 'term',
-      'HTTP 网关' || '流量代理' => 'globe',
+      'SSH 端口' || 'UDP 端口' || 'UDS 端口' => 'term',
+      'HTTP 网关' || '流量代理' || 'MQTT 网关' => 'globe',
       '打印' => 'printer',
       _ => 'plug',
     };
@@ -130,3 +139,62 @@ String fmtBytes(int b) {
 
 /// 表情池（传输页表情面板，8 个一行）
 const emos = ['😀', '😂', '🤝', '👍', '🎉', '🔥', '✅', '❤️', '🙏', '😮', '😢', '🤔', '🚀', '💡', '📦', '⏰', '🙏', '🙌', '😎', '🥳', '💪', '👏', '☕️', '🌲'];
+
+// ---------- 口令签发/设置对话框数据模型（FR-B3 / FR-B4 / FR-B5） ----------
+
+/// 口令类型（FR-B3：临时 / 持久）
+enum TokenKind { temp, persist }
+
+/// 确认模式（FR-B3：auto 免确认 / per-job 逐任务 / per-op 逐次）
+enum ConfirmMode { auto, perJob, perOp }
+
+/// TTL 预设档（FR-B3：临时口令有效期四档）
+/// 对齐设计架构文档 v2.0 §5.2 常量表：30 分钟 / 2 小时 / 8 小时 / 24 小时
+const ttlOptions = [
+  ('30 分钟', 1800),
+  ('2 小时', 7200),
+  ('8 小时', 28800),
+  ('24 小时', 86400),
+];
+
+/// 能力通道默认配额（FR-B3：选择通道后确认模式与配额默认值联动）
+/// 页 → 20 / 次 → 50 / MB → 1024
+const capDefaultQuota = <String, (ConfirmMode, int)>{
+  '/peercap/print/1.0.0': (ConfirmMode.perJob, 20),
+  '/peercap/tcp/1.0.0': (ConfirmMode.auto, 0),
+  '/peercap/udp/1.0.0': (ConfirmMode.auto, 0),
+  '/peercap/uds/1.0.0': (ConfirmMode.auto, 0),
+  '/peercap/fs/1.0.0': (ConfirmMode.perJob, 1024),
+  '/peercap/clip/1.0.0': (ConfirmMode.auto, 50),
+  '/peercap/chat/1.0.0': (ConfirmMode.auto, 0),
+  '/peercap/cast/1.0.0': (ConfirmMode.perJob, 0),
+  '/peercap/rc/1.0.0': (ConfirmMode.perOp, 0),
+  '/peercap/httpapi/1.0.0': (ConfirmMode.auto, 0),
+  '/peercap/mqtt/1.0.0': (ConfirmMode.auto, 0),
+};
+
+/// 口令签发表单状态（FR-B3：签发对话框字段集合）
+class TokenIssueForm {
+  String peer;     // 授予对象（对端 short_id / peer_id）
+  String proto;    // 能力通道协议名
+  TokenKind kind;  // 临时 / 持久
+  int ttlSecs;     // 有效期（仅临时类型）
+  ConfirmMode confirm;
+  int quota;       // 配额上限
+
+  TokenIssueForm({
+    this.peer = '',
+    this.proto = '/peercap/tcp/1.0.0',
+    this.kind = TokenKind.temp,
+    this.ttlSecs = 1800,
+    this.confirm = ConfirmMode.auto,
+    this.quota = 0,
+  });
+
+  /// 选择通道后联动确认模式与配额默认值
+  void applyCapDefaults() {
+    final (cm, q) = capDefaultQuota[proto] ?? (ConfirmMode.auto, 0);
+    confirm = cm;
+    quota = q;
+  }
+}

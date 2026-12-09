@@ -561,10 +561,18 @@ fn dirs_fabric_dir() -> PathBuf {
     PathBuf::from(home).join(".fabric")
 }
 
-/// 应用注册表创建（非内建：chat/fs/rc/cast 转换器经 ffi_registry_register_converter 注册）
+/// 应用注册表创建（内建传输转换器 tcp/udp/uds/serial/socks/mqtt + 应用层 chat/fs/rc/cast/clip + print）。
+/// 用 ffi_registry_new_no_cast 注册内建传输转换器（不含 StreamCast——cast 由绑定层自带 hub 注册）。
+/// PrintGw（/peercap/print/1.0.0）经 ffi_registry_register_print 注入 CUPS 后端（macOS/Linux）。
 fn new_registry() -> anyhow::Result<u64> {
     let mut h = 0u64;
-    ffi::check(unsafe { ffi::ffi_registry_new(0, &mut h) }, "ffi_registry_new")?;
+    ffi::check(unsafe { ffi::ffi_registry_new_no_cast(&mut h) }, "ffi_registry_new_no_cast")?;
+    // PrintGw 注册（macOS/Linux：CUPS 后端注入；Windows 桩返回 BAD_ARGS 静默跳过）
+    let rc = unsafe { ffi::ffi_registry_register_print(h) };
+    if rc != 0 && rc != -2 {
+        // 非 BAD_ARGS 的错误（如重名注册）需上报；BAD_ARGS（Windows 桩）静默跳过
+        ffi::check(rc, "ffi_registry_register_print")?;
+    }
     Ok(h)
 }
 

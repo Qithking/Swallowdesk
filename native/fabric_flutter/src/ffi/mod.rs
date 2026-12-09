@@ -87,6 +87,8 @@ extern "C" {
 
     // ---- 注册表 ----
     pub fn ffi_registry_new(builtin: i32, out: *mut u64) -> i32;
+    /// 创建注册表（内建转换器不含 StreamCast；供绑定层自行注册 cast converter）
+    pub fn ffi_registry_new_no_cast(out: *mut u64) -> i32;
     pub fn ffi_registry_free(registry: u64) -> i32;
 
     // ---- 节点生命周期 ----
@@ -172,6 +174,8 @@ extern "C" {
     // ---- 数据面：cast 本地共享面 ----
     pub fn ffi_cast_hub_new(out_hub: *mut u64) -> i32;
     pub fn ffi_registry_register_cast(registry: u64, hub: u64) -> i32;
+    /// 注册 PrintGw converter（注入 CUPS 后端，macOS/Linux）到注册表
+    pub fn ffi_registry_register_print(registry: u64) -> i32;
     pub fn ffi_cast_provide(hub: u64, channel: *const c_char, cbs: CastProvideCbs, ud: *mut c_void, out_sink: *mut u64) -> i32;
     /// 推送一帧进扇出通道（payload = 12B 帧头 + 裸帧数据）
     pub fn ffi_cast_sink_push(sink: u64, data: *const u8, len: u32) -> i32;

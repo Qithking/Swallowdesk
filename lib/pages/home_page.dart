@@ -1,9 +1,12 @@
 import 'package:flutter/material.dart' hide Badge;
 
+import '../data.dart' show TokenKind;
 import '../icons.dart';
 import '../main.dart' show AppState, RecentEntry;
+import '../policy.dart' show AuditDecision, AuditEvent;
 import '../repository.dart' show FabricOpError;
 import '../theme.dart';
+import 'token_dialogs.dart' show showIssueTokenDialog;
 import '../widgets.dart';
 
 /// 首页：本机设备代码 + 连接其他设备合并卡（ToDesk 形态）+ 最近连接
@@ -181,6 +184,8 @@ class _HomePageState extends State<HomePage> {
       // 随选中项的操作：临时=刷新+复制；固定=设置+复制（固定无刷新）
       if (!fixed) _iconBtn(Icons.refresh_outlined, '刷新临时口令', onTap: () => _rotateToken(context)),
       if (fixed) _iconBtn(Icons.key_outlined, '设置固定口令', onTap: () => _editFixedPwd(context)),
+      // FR-B3：签发口令入口（对特定对端签发能力令牌）
+      _iconBtn(Icons.add_circle_outline, '签发口令', onTap: () => _showIssueToken(context)),
       _iconBtn(Icons.copy_outlined, '复制口令', onTap: () {
         if (!known) return showAppToast(context, hiddenTip);
         // 只记动作不记内容（spec 复制域：口令明文严禁入日志）
@@ -268,6 +273,49 @@ class _HomePageState extends State<HomePage> {
     } catch (e) {
       state.logger.warn('auth', '固定口令设置失败：$e');
       if (context.mounted) showAppToast(context, '固定口令设置失败：$e');
+    }
+  }
+
+  /// 签发口令（FR-B3）：打开签发对话框 → 填写表单 → 调基座签发 + 审计 GRANT。
+  /// demoMode 拦截提示。已发现对端预填列表供选择。
+  Future<void> _showIssueToken(BuildContext context) async {
+    if (state.demoMode) return showAppToast(context, '基座未加载，无法连接基座服务');
+    // 构造已发现对端列表（shortId → 显示名）
+    final peers = [for (final p in state.peers) (p.shortId, state.devLabelOf(p.peerId, p.shortId))];
+    final form = await showIssueTokenDialog(context, peers: peers);
+    if (form == null || !context.mounted) return;
+    // 签发 = 调基座授权（allowAdd 写权限树）+ 审计 GRANT
+    try {
+      final peerId = state.peers.firstWhere(
+        (p) => p.shortId == form.peer,
+        orElse: () => state.peers.first,
+      ).peerId;
+      await state.repo.allowAdd(
+        peerId,
+        form.proto,
+        form.proto, // target 暂同 proto（v1 简化口径）
+        form.kind == TokenKind.temp ? form.ttlSecs : 0,
+        form.kind == TokenKind.temp ? form.ttlSecs : 0,
+      );
+      // 签发审计
+      state.policy?.audit(
+        decision: AuditDecision.allow,
+        event: AuditEvent.grant,
+        actor: form.peer,
+        detail: '签发口令：${form.proto} · ${form.kind.name} · 确认=${form.confirm.name} · 配额=${form.quota}',
+      );
+      state.logger.user('token.issue', fields: {
+        'peer': form.peer,
+        'proto': form.proto,
+        'kind': form.kind.name,
+      });
+      if (context.mounted) {
+        showAppToast(context, '口令已签发 · 对端在线后将收到通知');
+      }
+      await state.refreshDeviceTree();
+    } catch (e) {
+      state.logger.warn('auth', '签发口令失败：$e');
+      if (context.mounted) showAppToast(context, '签发口令失败：$e');
     }
   }
 

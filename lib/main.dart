@@ -17,6 +17,7 @@ import 'pages/home_page.dart';
 import 'pages/settings_page.dart';
 import 'pages/stats_page.dart';
 import 'pages/transfer_page.dart';
+import 'policy.dart';
 import 'repository.dart';
 import 'theme.dart';
 import 'widgets.dart';
@@ -115,6 +116,8 @@ class AppState extends ChangeNotifier {
   String logDirPath = defaultLogDir();
   /// 日志读取面（查看界面数据源；与 logger.storage 同目录，目录切换时两者同步更换）
   LogReader logReader = SizeRotatingLogReader(dir: defaultLogDir());
+  /// 策略引擎（L0 紧急切断 + L2 能力开关 + 审计链；init 后装配）
+  PolicyEngine? policy;
   void commit() => notifyListeners();
 
   /// 打开设备会话窗（ticket 01：AUTH 后/设备页入口跳转）：
@@ -536,6 +539,11 @@ class _SwallowdeskAppState extends State<SwallowdeskApp> with WidgetsBindingObse
       // 批次②：会话域事件桥（聊天/传输，演示源空流禁止订阅）
       _bridgeChat(repo);
       _bridgeTransfer(repo);
+      // 策略层装配（L0 紧急切断 + L2 能力开关 + 审计链；基座模式才启用）
+      if (!state.demoMode) {
+        state.policy = PolicyEngine(repo, state.logger);
+        await state.policy!.init();
+      }
       // 批次③：实时流域事件桥（观众接入/断开弹窗提示、采集错误引导）
       _bridgeCast(repo);
       // 批次③：远控事件桥（被控弹窗提示 + 一键断开、结束/注入引导 toast）

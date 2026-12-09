@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:hotkey_manager/hotkey_manager.dart' show HotKey, HotKeyRecorder;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../data.dart' show protoOptions;
 import '../hotkeys.dart' show hotkeyLabel;
 import '../icons.dart';
 import '../logger.dart'
@@ -16,6 +17,7 @@ import '../logger.dart'
         SizeRotatingLogReader;
 import '../main.dart' show AppState, globalHotkeys;
 import 'log_viewer_page.dart';
+import 'policy_views.dart' show GateChainView, PipelineStepsView;
 import '../theme.dart';
 import '../widgets.dart';
 
@@ -145,6 +147,56 @@ class _SettingsPageState extends State<SettingsPage> {
           _setRow('中继服务器',
               _dCode('relay_addrs', relayAddr.isEmpty ? ' —— 未设置（使用内置公共中继，重启后生效）' : ' —— $relayAddr（重启后生效）'),
               ActButton('设置', onTap: () => _editRelayAddr(context, state)), last: true),
+        ]),
+        const SizedBox(height: 14),
+        // 安全策略分区（FR-D1 四层总开关 + FR-E2 审计链）
+        _card('shield', '安全策略', [
+          // L0 全局总开关（紧急切断 / 恢复开放）
+          _setRow('L0 全局总开关',
+              Text(state.policy?.l0On ?? true
+                  ? '当前开放 · 点击紧急切断全部会话（重启后保持关闭）'
+                  : '当前已切断 · 全部会话已关闭，点击恢复开放',
+                  style: _dStyle),
+              ActButton(state.policy?.l0On ?? true ? '紧急切断' : '恢复开放',
+                  kind: state.policy?.l0On ?? true ? 'danger' : 'blue',
+                  onTap: () => _toggleL0(context, state))),
+          // L2 能力开关列表
+          for (final (name, proto) in protoOptions)
+            _setRow('L2 · $name',
+                Text(proto, style: mono(10, color: AppColors.faint)),
+                AppSwitch(
+                  on: state.policy?.capOn(proto) ?? true,
+                  onChanged: (v) => _toggleL2(context, state, proto, v),
+                )),
+          // 审计链校验
+          _setRow('审计链完整性',
+              Text('SHA-256 哈希链 · append-only JSONL（~/.fabric/swallowdesk/audit.jsonl）', style: _dStyle),
+              ActButton('校验', onTap: () => _verifyAudit(context, state))),
+          _setRow('审计条目数',
+              Text('${state.policy?.auditLog.length ?? 0} 条', style: _dStyle),
+              const Text(''), last: true),
+        ]),
+        const SizedBox(height: 14),
+        // 开关链 5 步 + 管线 12 步可视化（FR-C1 / FR-C2）
+        _card('list', '判定链可视化', [
+          // 开关链示例（以首个注册协议演示）
+          _setRow('开关链 5 步（FR-C1）',
+              Text('L0 → 登记检查 → L1 → L2 → L3', style: _dStyle),
+              const Text('')),
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: GateChainView(
+              result: state.policy?.gateRun('/peercap/chat/1.0.0'),
+            ),
+          ),
+          // 管线 12 步（当前态：未执行 / 仪表展示）
+          _setRow('管线 12 步（FR-C2）',
+              Text('解码 → 验签 → ... → 审计放行', style: _dStyle),
+              const Text(''), last: true),
+          Padding(
+            padding: const EdgeInsets.only(bottom: 4),
+            child: PipelineStepsView(),
+          ),
         ]),
       ]),
     );
@@ -384,5 +436,63 @@ class _SettingsPageState extends State<SettingsPage> {
     } catch (e) {
       if (context.mounted) showAppToast(context, '保存失败：$e');
     }
+  }
+
+  // ---- 安全策略分区方法（FR-D1 / FR-E2）----
+
+  /// L0 紧急切断 / 恢复开放
+  Future<void> _toggleL0(BuildContext context, AppState state) async {
+    final p = state.policy;
+    if (p == null) return showAppToast(context, '基座未加载，策略引擎不可用');
+    if (p.l0On) {
+      // 紧急切断：二次确认
+      final ok = await showAppDialog<bool>(context, builder: (ctx) => Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const DlgHead('紧急切断',
+              desc: '切断后全部活跃会话立即关闭（chat/rc/cast/clip/fs），重启后保持关闭状态。',
+              deny: '此操作不可自动恢复——恢复需手动在设置页点击"恢复开放"。'),
+          DlgActs(
+            onCancel: () => Navigator.pop(ctx, false),
+            okLabel: '确认切断',
+            onOk: () => Navigator.pop(ctx, true),
+          ),
+        ],
+      ));
+      if (ok != true) return;
+      await p.panicStop();
+    } else {
+      await p.restoreOpen();
+    }
+    state.commit();
+    if (context.mounted) {
+      showAppToast(context, p.l0On ? '总开关已恢复开放' : '已紧急切断 · 全部会话已关闭');
+    }
+  }
+
+  /// L2 能力开关切换
+  Future<void> _toggleL2(BuildContext context, AppState state, String proto, bool on) async {
+    final p = state.policy;
+    if (p == null) return;
+    await p.setCap(proto, on);
+    state.commit();
+    if (context.mounted) {
+      final name = protoOptions.where((e) => e.$2 == proto).first.$1;
+      showAppToast(context, '$name 已${on ? "开启" : "关闭"}');
+    }
+  }
+
+  /// 审计链完整性校验（FR-E2 / AC-12）
+  void _verifyAudit(BuildContext context, AppState state) {
+    final p = state.policy;
+    if (p == null) return showAppToast(context, '基座未加载，策略引擎不可用');
+    final (ok, breakSeq) = p.verifyChain();
+    if (ok) {
+      showAppToast(context, '链完整性校验通过：全部 hash 链接一致（${p.auditLog.length} 条）');
+    } else {
+      showAppToast(context, '链完整性校验失败：断点序号 #$breakSeq');
+    }
+    state.logger.user('audit.verify', fields: {'ok': ok, 'seq': breakSeq});
   }
 }
