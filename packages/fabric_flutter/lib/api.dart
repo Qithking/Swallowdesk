@@ -156,6 +156,14 @@ Future<String> getRendezvousAddr() =>
 Future<void> setRendezvousAddr({required String addr}) =>
     RustLib.instance.api.crateApiSetRendezvousAddr(addr: addr);
 
+/// 查询 relay 中继地址（设置页展示；"" = 未设置，使用内置公共中继列表）
+Future<String> getRelayAddr() =>
+    RustLib.instance.api.crateApiGetRelayAddr();
+
+/// 保存 relay 中继地址（校验失败 Err 带 UI 可示提示；空串 = 清除→回落内置公共列表；落盘后重启生效）
+Future<void> setRelayAddr({required String addr}) =>
+    RustLib.instance.api.crateApiSetRelayAddr(addr: addr);
+
 /// 应用数据目录（绑定层自管持久文件父目录；语音录音输出 voice-out/ 子目录）
 Future<String> getDataDir() => RustLib.instance.api.crateApiGetDataDir();
 

@@ -495,6 +495,9 @@ pub async fn init_with_ports(
         // 跨网段登记点（ticket 05）：rendezvous.toml 单条地址注入（重启生效；
         // 文件缺失/未设置 = 空集，仅 mDNS 发现——与批次③前行为一致）
         "rendezvous": rendezvous_load_from(&dir).into_iter().collect::<Vec<String>>(),
+        // relay 中继地址（设置页编辑，重启生效）：relay.toml 单条地址注入。
+        // 未设置 = 空集 → 基座回落内置 DEFAULT_RELAY_ADDRS 公共中继列表（用户自定义优先）
+        "relay_addrs": relay_load_from(&dir).into_iter().collect::<Vec<String>>(),
     });
 
     let _ = FABRIC_DIR.set(dir);
@@ -1404,6 +1407,53 @@ fn group_peers_load() -> Vec<GroupPeerRec> {
         .unwrap_or_default()
 }
 
+/// 单条地址配置文件（rendezvous.toml / relay.toml 共用骨架）：addr = "…" 或缺省
+#[flutter_rust_bridge::frb(ignore)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct SingleAddrFile {
+    addr: Option<String>,
+}
+
+/// 读取单条地址配置（rendezvous/relay load_from 共用骨架）：
+/// 文件缺失/损坏/空白 = None
+#[flutter_rust_bridge::frb(ignore)]
+fn single_addr_load_from(dir: &std::path::Path, filename: &str) -> Option<String> {
+    std::fs::read_to_string(dir.join(filename))
+        .ok()
+        .and_then(|raw| toml::from_str::<SingleAddrFile>(&raw).ok())
+        .and_then(|f| f.addr)
+        .filter(|a| !a.trim().is_empty())
+}
+
+/// 保存单条地址配置（rendezvous/relay set 共用骨架）：
+/// 校验由调用方提供（validate 闭包）；空串 = 清除；落盘 0600；重启生效
+fn single_addr_set(
+    filename: &str,
+    addr: String,
+    validate: impl Fn(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let dir = FABRIC_DIR
+        .get()
+        .ok_or_else(|| anyhow::anyhow!("基座节点未初始化，请先调用 init"))?;
+    let a = addr.trim().to_string();
+    if !a.is_empty() {
+        validate(&a)?;
+    }
+    write_self_cfg(
+        &dir.join(filename),
+        &toml::to_string_pretty(&SingleAddrFile { addr: (!a.is_empty()).then_some(a) })?,
+    )
+}
+
+/// 查询单条地址配置（rendezvous/relay get 共用骨架）：
+/// 基座未初始化 = Err；文件缺失/空 = ""
+fn single_addr_get(filename: &str) -> anyhow::Result<String> {
+    let dir = FABRIC_DIR
+        .get()
+        .ok_or_else(|| anyhow::anyhow!("基座节点未初始化，请先调用 init"))?;
+    Ok(single_addr_load_from(dir, filename).unwrap_or_default())
+}
+
 /// 绑定层自管配置落盘（group_peers.toml / rendezvous.toml 共用；unix 0600 收紧，
 /// 与 tokens.toml / fabric.toml 明文口径一致；Windows 无 mode 语义，由用户 profile
 /// 目录保护）
@@ -1435,21 +1485,10 @@ fn group_peers_save(recs: &[GroupPeerRec]) -> anyhow::Result<()> {
 // 运行期热更新需重拨号+重注册机制，v1 不做。持久化 = data_dir/rendezvous.toml（绑定层
 // 自管，与 group_peers.toml 同模式），init_with_ports 装配期读入 cfg JSON。
 
-#[flutter_rust_bridge::frb(ignore)]
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
-struct RendezvousFile {
-    /// 单条服务器地址（host:port 或含 /p2p 的 multiaddr）；None = 未设置
-    addr: Option<String>,
-}
-
 /// 读取登记点地址（显式 dir 版：init 装配期用；文件缺失/损坏/空 = None）
 #[flutter_rust_bridge::frb(ignore)]
 fn rendezvous_load_from(dir: &std::path::Path) -> Option<String> {
-    std::fs::read_to_string(dir.join("rendezvous.toml"))
-        .ok()
-        .and_then(|raw| toml::from_str::<RendezvousFile>(&raw).ok())
-        .and_then(|f| f.addr)
-        .filter(|a| !a.trim().is_empty())
+    single_addr_load_from(dir, "rendezvous.toml")
 }
 
 /// 地址格式校验（与基座 parse_rendezvous_addr 同源口径：multiaddr 或 host:port）：
@@ -1478,25 +1517,55 @@ fn rendezvous_addr_validate(addr: &str) -> anyhow::Result<()> {
 
 /// 查询登记点地址（设置页展示；"" = 未设置）
 pub fn get_rendezvous_addr() -> anyhow::Result<String> {
-    let dir = FABRIC_DIR
-        .get()
-        .ok_or_else(|| anyhow::anyhow!("基座节点未初始化，请先调用 init"))?;
-    Ok(rendezvous_load_from(dir).unwrap_or_default())
+    single_addr_get("rendezvous.toml")
 }
 
 /// 保存登记点地址（校验失败 Err 带 UI 可示提示；空串 = 清除；落盘后重启生效）
 pub fn set_rendezvous_addr(addr: String) -> anyhow::Result<()> {
-    let dir = FABRIC_DIR
-        .get()
-        .ok_or_else(|| anyhow::anyhow!("基座节点未初始化，请先调用 init"))?;
-    let a = addr.trim().to_string();
-    if !a.is_empty() {
-        rendezvous_addr_validate(&a)?;
-    }
-    write_self_cfg(
-        &dir.join("rendezvous.toml"),
-        &toml::to_string_pretty(&RendezvousFile { addr: (!a.is_empty()).then_some(a) })?,
-    )
+    single_addr_set("rendezvous.toml", addr, rendezvous_addr_validate)
+}
+
+// ---------- relay 中继地址（设置页编辑，重启生效口径） ----------
+//
+// 生效口径同 rendezvous：基座 relay 兜底在 runtime.rs 事件循环中按 NodeConfig.relay_addrs
+// 定型（relay_addrs_or_default() 取值），运行期热更新需重启。持久化 = data_dir/relay.toml
+// （绑定层自管，与 rendezvous.toml 同模式），init_with_ports 装配期读入 cfg JSON。
+// 用户未配置时（relay.toml 缺失/空）= 空集 → 基座回落内置 DEFAULT_RELAY_ADDRS 公共中继列表。
+
+/// 读取 relay 中继地址（显式 dir 版：init 装配期用；文件缺失/损坏/空 = None → 走内置公共列表）
+#[flutter_rust_bridge::frb(ignore)]
+fn relay_load_from(dir: &std::path::Path) -> Option<String> {
+    single_addr_load_from(dir, "relay.toml")
+}
+
+/// relay 地址格式校验（multiaddr 形态，须含 /p2p/<PeerId> 段）：
+/// 与 rendezvous_addr_validate 不同——relay 必须是完整 multiaddr（含 /p2p 段），
+/// 不接受 host:port 简写（circuit relay 拨号需 relay 节点的 PeerId 构造 /p2p-circuit 地址）
+fn relay_addr_validate(addr: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(!addr.is_empty() && !addr.chars().any(char::is_whitespace), "地址不能为空或含空白");
+    anyhow::ensure!(
+        addr.starts_with('/'),
+        "relay 地址须为 multiaddr 形态（如 /ip4/1.2.3.4/udp/4001/quic-v1/p2p/12D3KooW...）"
+    );
+    anyhow::ensure!(
+        addr.contains("/p2p/") && !addr.ends_with("/p2p"),
+        "relay 地址须携带 /p2p/<PeerId> 段（circuit relay 拨号需 relay 节点 PeerId）"
+    );
+    anyhow::ensure!(
+        !addr.contains("/p2p-circuit"),
+        "relay 地址不应含 /p2p-circuit 段（该段由基座拨号时自动拼接，请填写 relay 节点本体地址）"
+    );
+    Ok(())
+}
+
+/// 查询 relay 中继地址（设置页展示；"" = 未设置，使用内置公共中继列表）
+pub fn get_relay_addr() -> anyhow::Result<String> {
+    single_addr_get("relay.toml")
+}
+
+/// 保存 relay 中继地址（校验失败 Err 带 UI 可示提示；空串 = 清除→回落内置公共列表；落盘后重启生效）
+pub fn set_relay_addr(addr: String) -> anyhow::Result<()> {
+    single_addr_set("relay.toml", addr, relay_addr_validate)
 }
 
 /// 应用数据目录（绑定层自管持久文件父目录；语音录音输出 voice-out/ 子目录）
@@ -2161,5 +2230,34 @@ mod tests {
         }
         assert!(get_rendezvous_addr().is_err());
         assert!(set_rendezvous_addr("relay.example.com:4001".into()).is_err());
+    }
+
+    // ---------- relay 中继地址校验 ----------
+
+    /// relay 校验口径：必须是完整 multiaddr（含 /p2p/<PeerId>），不接受 host:port，拒绝 /p2p-circuit
+    #[test]
+    fn relay_addr_validate_shapes() {
+        assert!(relay_addr_validate("/ip4/1.2.3.4/udp/4001/quic-v1/p2p/12D3KooWX").is_ok());
+        assert!(relay_addr_validate("/dns4/relay.example.com/tcp/4001/p2p/12D3KooWX").is_ok());
+        assert!(relay_addr_validate("/dnsaddr/bootstrap.libp2p.io/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN").is_ok());
+        assert!(relay_addr_validate("").is_err()); // 空
+        assert!(relay_addr_validate("relay.example.com:4001").is_err()); // 不接受 host:port
+        assert!(relay_addr_validate("/ip4/1.2.3.4/udp/4001 extra").is_err()); // 空白
+        assert!(relay_addr_validate("/ip4/1.2.3.4/udp/4001").is_err()); // 缺 /p2p
+        assert!(relay_addr_validate("/dns4/h/tcp/4001/p2p").is_err()); // /p2p 无值
+        assert!(relay_addr_validate("/ip4/1.2.3.4/udp/4001/quic-v1/p2p/12D3KooWX/p2p-circuit").is_err()); // 含 /p2p-circuit
+    }
+
+    /// relay.toml 读写 roundtrip：有效值回读、未设置过滤、文件缺失 = None
+    #[test]
+    fn relay_file_roundtrip_and_missing() {
+        let dir = std::env::temp_dir().join(format!("fabric-relay-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(relay_load_from(&dir), None); // 文件缺失
+        std::fs::write(dir.join("relay.toml"), "addr = \"/ip4/1.2.3.4/udp/4001/quic-v1/p2p/12D3KooWX\"").unwrap();
+        assert_eq!(relay_load_from(&dir).as_deref(), Some("/ip4/1.2.3.4/udp/4001/quic-v1/p2p/12D3KooWX"));
+        std::fs::write(dir.join("relay.toml"), "addr = \"  \"").unwrap();
+        assert_eq!(relay_load_from(&dir), None); // 空白值按未设置
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

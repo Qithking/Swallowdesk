@@ -165,6 +165,8 @@ abstract class RustLibApi extends BaseApi {
 
   Future<String> crateApiGetRendezvousAddr();
 
+  Future<String> crateApiGetRelayAddr();
+
   Future<List<GrantDto>> crateApiGrants();
 
   Future<TokenCreated> crateApiGroupCreate();
@@ -233,6 +235,8 @@ abstract class RustLibApi extends BaseApi {
   Future<void> crateFilesSetRecvDir({required String dir});
 
   Future<void> crateApiSetRendezvousAddr({required String addr});
+
+  Future<void> crateApiSetRelayAddr({required String addr});
 
   Future<String> crateApiShortId();
 
@@ -2163,6 +2167,61 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   TaskConstMeta get kCrateApiUsageUseStatsConstMeta =>
       const TaskConstMeta(debugName: "usage_use_stats", argNames: []);
+
+  @override
+  Future<String> crateApiGetRelayAddr() {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 62,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_String,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiGetRelayAddrConstMeta,
+        argValues: [],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiGetRelayAddrConstMeta =>
+      const TaskConstMeta(debugName: "get_relay_addr", argNames: []);
+
+  @override
+  Future<void> crateApiSetRelayAddr({required String addr}) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(addr, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 63,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiSetRelayAddrConstMeta,
+        argValues: [addr],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSetRelayAddrConstMeta =>
+      const TaskConstMeta(debugName: "set_relay_addr", argNames: ["addr"]);
 
   @protected
   AnyhowException dco_decode_AnyhowException(dynamic raw) {

@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:file_selector/file_selector.dart';
+import 'package:fabric_flutter/fabric_flutter.dart' as fab;
 import 'package:flutter/material.dart';
 import 'package:hotkey_manager/hotkey_manager.dart' show HotKey, HotKeyRecorder;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -29,9 +30,25 @@ class SettingsPage extends StatefulWidget {
 
 class _SettingsPageState extends State<SettingsPage> {
   String lang = '简体中文'; // 语言选择（本地态演示）
+  String relayAddr = ''; // relay 中继地址（空 = 使用内置公共中继）
 
   /// 次级说明文字样式（set-row .d）—— AppColors 为运行时取色，须为实例 getter
   TextStyle get _dStyle => TextStyle(fontSize: 11, color: AppColors.dim, height: 1.5);
+
+  @override
+  void initState() {
+    super.initState();
+    _loadRelayAddr();
+  }
+
+  /// 加载 relay 地址（基座未加载时留空，UI 显示"未设置"）
+  Future<void> _loadRelayAddr() async {
+    if (widget.state.demoMode) return;
+    try {
+      final addr = await fab.getRelayAddr();
+      if (mounted) setState(() => relayAddr = addr);
+    } catch (_) {}
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -124,7 +141,10 @@ class _SettingsPageState extends State<SettingsPage> {
               AppSwitch(on: state.allowConn, onChanged: (v) { state.allowConn = v; state.logger.user('allowConn.set', fields: {'on': v, 'page': 'settings'}); state.commit(); })),
           _setRow('局域网自动发现',
               _dCode('[discovery].mdns', ' —— 默认开启（不通时自动落公共 DHT / 打洞 / 中继），显式关闭并重启后生效'),
-              AppSwitch(on: state.discover, onChanged: (v) => state.setDiscover(v)), last: true),
+              AppSwitch(on: state.discover, onChanged: (v) => state.setDiscover(v))),
+          _setRow('中继服务器',
+              _dCode('relay_addrs', relayAddr.isEmpty ? ' —— 未设置（使用内置公共中继，重启后生效）' : ' —— $relayAddr（重启后生效）'),
+              ActButton('设置', onTap: () => _editRelayAddr(context, state)), last: true),
         ]),
       ]),
     );
@@ -319,6 +339,50 @@ class _SettingsPageState extends State<SettingsPage> {
       setState(() {}); // 刷新表行绑定显示
     } catch (_) {
       if (context.mounted) showAppToast(context, '注册失败，可能与其他应用的快捷键冲突');
+    }
+  }
+
+  /// 编辑 relay 中继地址（对话框输入 → 校验落盘 → 重启生效）。
+  /// 空串 = 清除自建配置，回落内置公共中继列表。基座未加载时提示。
+  Future<void> _editRelayAddr(BuildContext context, AppState state) async {
+    if (state.demoMode) return showAppToast(context, '基座未加载，无法修改中继配置');
+    final ctrl = TextEditingController(text: relayAddr);
+    final saved = await showAppDialog<bool>(
+      context,
+      builder: (dctx) => Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const DlgHead('中继服务器',
+              desc: '自建 relay 的 multiaddr 地址（须含 /p2p/<PeerId> 段），如：\n/ip4/1.2.3.4/udp/4001/quic-v1/p2p/12D3KooW...\n\n留空 = 使用内置公共中继（无需设置即可用）。保存后重启应用生效。'),
+          const SizedBox(height: 16),
+          TextField(
+            controller: ctrl,
+            style: const TextStyle(fontSize: 13),
+            decoration: const InputDecoration(
+              hintText: '/ip4/服务器IP/udp/4001/quic-v1/p2p/12D3KooW...',
+              isDense: true,
+            ),
+          ),
+          const SizedBox(height: 16),
+          Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+            ActButton('取消', onTap: () => Navigator.pop(dctx, false)),
+            const SizedBox(width: 8),
+            ActButton('保存', onTap: () => Navigator.pop(dctx, true)),
+          ]),
+        ],
+      ),
+    );
+    if (saved != true) return;
+    final addr = ctrl.text.trim();
+    try {
+      await fab.setRelayAddr(addr: addr);
+      if (mounted) setState(() => relayAddr = addr);
+      if (context.mounted) {
+        showAppToast(context, addr.isEmpty ? '已清除，将使用内置公共中继（重启生效）' : '中继地址已保存（重启生效）');
+      }
+    } catch (e) {
+      if (context.mounted) showAppToast(context, '保存失败：$e');
     }
   }
 }
