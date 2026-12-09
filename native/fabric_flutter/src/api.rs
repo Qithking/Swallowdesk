@@ -268,8 +268,12 @@ pub(crate) fn json_call<T: serde::de::DeserializeOwned>(
             continue;
         }
         ffi::check(rc, what)?;
-        buf.truncate(buf.len() - 1); // 去掉 NUL
-        return Ok(serde_json::from_slice(&buf)?);
+        // 按首个 NUL 截断（而非固定去尾部 1 字节）：探容量与取数两次调用之间
+        // payload 可能收缩（连接抖动期对端清单变化），buf 尾部残留的是旧数据
+        // 之外的零填充，truncate(len-1) 会把残留字节当 payload 带入反序列化
+        // 报 "trailing characters"；首个 NUL 才是本调用真实 payload 的边界。
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        return Ok(serde_json::from_slice(&buf[..len])?);
     }
     anyhow::bail!("{what} 缓冲协商连续 3 次超限（payload 持续增长）")
 }
@@ -587,12 +591,14 @@ pub fn status() -> anyhow::Result<StatusDto> {
     Ok(status_dto(st))
 }
 
-/// 对端连接视图（传输页设备列表数据源）
+/// 对端连接视图（传输页设备列表数据源）。只保留已通过口令验证（grant = Some）
+/// 的设备：基座快照含 DHT/rendezvous 网格建立的数百个陌生对端（未 AUTH），
+/// 直接透出会导致 UI 列表闪烁抖动，且可被误点击触发无效拨号（口令验证超时）。
 pub fn peers() -> anyhow::Result<Vec<PeerDto>> {
     let node = node()?;
     let views: Vec<fdto::PeerView> =
         json_call("ffi_peers_snapshot", |o, c| unsafe { ffi::ffi_peers_snapshot(node, o, c) })?;
-    Ok(views.iter().map(PeerDto::from).collect())
+    Ok(views.iter().filter(|p| p.grant.is_some()).map(PeerDto::from).collect())
 }
 
 /// 轮换临时口令（批次③步骤1，首页「刷新口令」与启动签发共用）：
@@ -1079,13 +1085,15 @@ pub async fn allow_entries() -> anyhow::Result<Vec<ShareDto>> {
     Ok(shares_tree(&entries, &views, &starts))
 }
 
-/// 消费端树（设备页「连接设备」tab）：快照 out 方向对端 + 本端消费记账视图
+/// 消费端树（设备页「连接设备」tab）：快照 out 方向对端 + 本端消费记账视图。
+/// 与 peers() 同口径只保留 grant = Some 的已验证设备（网格陌生对端不进树）。
 pub async fn grants() -> anyhow::Result<Vec<GrantDto>> {
     let node = node()?;
     let views: Vec<fdto::PeerView> =
         json_call("ffi_peers_snapshot", |o, c| unsafe { ffi::ffi_peers_snapshot(node, o, c) })?;
+    let verified: Vec<fdto::PeerView> = views.into_iter().filter(|p| p.grant.is_some()).collect();
     let (_, consumer) = usage_views_of(node)?;
-    Ok(grants_tree(&views, &consumer))
+    Ok(grants_tree(&verified, &consumer))
 }
 
 /// usage 双视图（源端聚合[], 消费端聚合[]）
