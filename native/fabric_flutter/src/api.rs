@@ -356,8 +356,14 @@ async fn discover_peer(
         if due {
             last_dht = Some(tokio::time::Instant::now());
             // DHT 查询发起失败不中断发现（mDNS 仍可能命中；返回码忽略，原因排查走基座日志）
+            // 关键：ffi_dht_lookup 内部 block_on 会阻塞当前 tokio worker 线程，
+            // 在 FRB async 上下文中直接调用会导致 runtime 线程饥饿（block_on 嵌套）——
+            // spawn_blocking 隔离到独立阻塞线程，不占用 runtime worker
             let c = cstr(short_id)?;
-            unsafe { ffi::ffi_dht_lookup(node, c.as_ptr()) };
+            let _ = tokio::task::spawn_blocking(move || unsafe {
+                ffi::ffi_dht_lookup(node, c.as_ptr())
+            })
+            .await;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
